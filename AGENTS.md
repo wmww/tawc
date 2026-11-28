@@ -53,12 +53,11 @@ Tess's Android Wayland Compositor (TAWC) is an Android app plus rootfs/build scr
 - Do not write new plans unless asked.
 - Like issues, delete them and integrate their contents into your notes when they are complete.
 
-## Device Safety
-- The physical phone is precious: do not reboot it unless explicitly asked.
-- Emulator management is fair game, but always use `scripts/emulator.sh start|stop [rooted|rootless]`; never launch qemu/emulator directly.
-- The standing device target is `./.tawctarget` (`physical`, `emulator`, or `none`). Never edit it. For one command, use `TAWC_TARGET=physical|emulator` or `ANDROID_SERIAL=<serial>`.
+## Device management
+- Do not reboot phone/emulator without explicit permission.
+- When permission is given to manage the emulator, always use `scripts/emulator.sh start|stop [rooted|rootless]`; never launch qemu/emulator directly.
+- The standing device target is `./.tawctarget` (`physical`, `emulator`, or `none`). Never edit it, or override it without permission (other agents may be using other devices). With permission, use `TAWC_TARGET=physical|emulator` or `ANDROID_SERIAL=<serial>` to override the device.
 - Missing/`none` target means no device interaction. If a requested task needs a device, ask which target to use.
-- No silent target fallback: if `.tawctarget=emulator` and only a phone is connected, do not substitute the phone.
 - If `su` is available on a phone, prefer it over `adb root`.
 
 ## On-Device Files
