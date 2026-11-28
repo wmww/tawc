@@ -640,7 +640,13 @@ static long exec_run(struct exec_scratch *s, const char *path,
 	 * never put back a mode it widened to open the binary (a 4111
 	 * sudo). Restore first; no-op when nothing was widened. */
 	tawcroot_rescue_restore();
-	return commit(&prep);
+	/* A vfork child's exec never comes back to clear its entry in the
+	 * memory it shares with the parent. */
+	int tid = (int)TAWC_RAW(TAWC_SYS_gettid, 0, 0, 0, 0, 0, 0);
+	if (sigmask & SIGSYS_BIT) tawc_sigshadow_blocked_set(tid, 0);
+	r = commit(&prep);
+	if (sigmask & SIGSYS_BIT) tawc_sigshadow_blocked_set(tid, 1);
+	return r;
 }
 
 /* The guest's mask survives execve. The real mask never holds SIGSYS;

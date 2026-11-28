@@ -379,30 +379,16 @@ static long handle_sigaltstack(const tawcroot_syscall_args *args,
 				  tawc_sigalt_apply_kernel);
 }
 
-/* exit(2) — per-thread exit (kills only the calling thread, not the
- * process; that's exit_group). Trapped purely so we can clear the
- * dying thread's blocked-shadow slot before the kernel reaps the tid;
- * otherwise a future thread that reuses this tid would read the previous
- * owner's stale "SIGSYS blocked" bit until its own first rt_sigprocmask.
- * (signal_shadow.c has the full rationale.) Also frees the thread's
- * altstack slot — which, SA_ONSTACK, we are running on, so the
- * release is the last store before the exit instruction, with SP
- * already moved off the slot: once another thread can claim it, this
- * one never touches it again.
- *
- * exit_group is not hooked: it kills every thread and the OS reclaims
- * everything, so per-slot cleanup would be wasted work. Involuntary
- * thread death (SIGKILL of one thread, fatal signals that bypass exit(2))
- * still leaves a stale slot; uncommon, and the failure mode is bounded
- * to one wrong-mask read on tid reuse.
- *
- * The forwarded exit(2) doesn't return; the __builtin_unreachable() is
- * the bottom of the signal-handler control flow on the trapping thread. */
+/* exit(2), per-thread. Trapped to drop the thread's state before the
+ * kernel can reuse its tid: the blocked shadow and its altstack slot.
+ * We run on that slot (SA_ONSTACK), so the release is the last store,
+ * made by the off-stack exit itself. Threads that die without exit(2)
+ * (SIGKILL, fatal signals) leave stale entries behind; bounded. */
 static long handle_exit(const tawcroot_syscall_args *args, ucontext_t *uc)
 {
 	long code = args->a;
 	long tid = TAWC_RAW(TAWC_SYS_gettid, 0, 0, 0, 0, 0, 0);
-	tawc_sigshadow_blocked_clear((int)tid);
+	tawc_sigshadow_blocked_set((int)tid, 0);
 	uint8_t *slot = tawc_sigalt_thread_exit(&uc->uc_stack, (int)tid);
 	tawcroot_raw_syscall_off_stack(TAWC_SYS_exit, code, 0, slot);
 	__builtin_unreachable();
