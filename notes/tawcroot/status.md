@@ -409,6 +409,11 @@ covered by unit/hosted/smoke tests.)
   kernel's cross-mount flavor would be `EXDEV`; and
   `open(missing, O_CREAT)` under an RO bind reports `EROFS` even
   when the *parent* is missing (kernel: `ENOENT`).
+- **Exec loader limits.** More than 16 PT_LOADs, a program-header
+  table over 4 KiB, or an ET_EXEC `PT_INTERP` are `ENOEXEC` (the
+  kernel runs them); the guest stack is 8 MiB whatever
+  `RLIMIT_STACK` says; scripts on a `noexec` mount still run (only
+  what the loader maps is checked; the kernel says `EACCES`).
 - **`execveat(AT_SYMLINK_NOFOLLOW)` → `-ENOSYS`.** Honest placeholder
   in exec_handler.c. Nothing we run uses the flag (`fexecve(3)` is
   AT_EMPTY_PATH), and -ENOSYS is safer than silently following the

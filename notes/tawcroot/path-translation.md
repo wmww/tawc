@@ -702,27 +702,24 @@ ld.so:        opens /lib/libc.so.6 etc. via openat(AT_FDCWD, …)
               → recursive case is self-healing
 ```
 
-The `--exec-child` manual-load step (replaces the rejected
-"execveat into ld.so" path):
-
-1. Translate `/bin/bash` → `<rootfs>/bin/bash`.
-2. Open the binary with `openat(rootfs_fd, "bin/bash", O_RDONLY)`.
-3. Read the ELF header.
-4. If it's dynamically linked, read `PT_INTERP` (typically
-   `/lib64/ld-linux-x86-64.so.2` or `/lib/ld-linux-aarch64.so.1`),
-   translate, and open it via the rootfs fd. For static binaries,
-   skip this step.
-5. `mmap` the PT_LOAD segments of binary and (if applicable)
-   ld.so into the address space. Use kernel-chosen addresses
-   (PIE) plus `MAP_FIXED_NOREPLACE` to avoid clobbering tawcroot's
-   own text/data/heap. Set permissions per segment via `mprotect`.
-6. Build the SysV ABI initial stack: argv (with original argv[0]
-   restored — no `--argv0` trick needed since we're not running
-   ld.so as a CLI), envp (guest's verbatim), auxv (synthesize
-   `AT_PHDR`, `AT_PHENT`, `AT_PHNUM`, `AT_BASE`, `AT_ENTRY`,
-   `AT_EXECFN`, etc. against the binary we just loaded).
-7. Set the stack pointer and jump to ld.so's entry (or the
-   binary's `e_entry` for static ELFs). No syscall.
+Before the commit `execveat`, the handler (`exec_handler.c`) does
+everything that can fail like `execve(2)` would: opens and checks the
+target in the view, walks the `#!` chain (`fs/binfmt_script.c`
+semantics, five levels before `ELOOP`), parses the final ELF's headers
+with the loader's own reader, and validates its `PT_INTERP` (exists,
+NUL-terminated, a plain ET_DYN for this machine; `noexec` mount →
+`EACCES` for what gets mapped). The exec_state then carries the
+probed ELF as an inherited fd, the final post-shebang argv, the exec
+path (`AT_EXECFN`, comm, `/proc/self/exe`), the guest's signal mask
+and virtual identity, and the view (rootfs, every bind, shm table,
+linkstore). `--exec-child` maps that fd (re-opening only ld.so, by
+path), builds the stack (forwarding every host auxv entry it does not
+own) and jumps. The top-level `-- CMD` takes the same path via
+`tawcroot_exec_handler_perform`, so it fails like a shell's exec (127
+/ 126). `fexecve` of an fd with no path in the view (memfd, unlinked
+file) execs the fd itself as `/dev/fd/N`. Per-exec staging is one
+anonymous mapping, unmapped before the commit (no statics, no lock:
+handlers run concurrently and a vfork child shares our memory).
 
 The cost of one guest `execve` is *one* host exec (the re-exec of
 ourselves) plus an in-process load. The in-process load is
@@ -746,8 +743,8 @@ real errno; the re-exec into self needs about the same kernel budget
 (the title pieces replace argv, see below), so it fits whenever the
 pre-check passed, and a borderline mismatch surfaces as a clean
 `E2BIG` from `commit()`. Every post-commit stage (exec-child pointer
-arrays, the loader's effective argv, the stack synthesizer, the
-proctitle bounce) is sized from the actual argc/byte counts — a fixed
+arrays, the stack synthesizer, the proctitle bounce) is sized from
+the actual argc/byte counts — a fixed
 cap there doesn't produce an errno, it destroys the already-committed
 process with a bare loader exit code (this bit twice when caps
 existed). `prepare()` collects strings straight into the state memfd's
