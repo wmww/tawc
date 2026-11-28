@@ -102,6 +102,7 @@ test(translate_table)
 	mklink(test_ctx, &v, "/usr/bin", "bin");
 	mklink(test_ctx, &v, "bin", "usr/sbin");
 	mklink(test_ctx, &v, "../run", "var/run");
+	mklink(test_ctx, &v, "/proc", "procesc");
 	/* c40 -> etc/probe, c39 -> c40, ...: /c1 is 40 links (the kernel
 	 * limit), /c0 is 41. */
 	for (int i = 0; i <= 40; i++) {
@@ -154,6 +155,8 @@ test(translate_table)
 		{ "/lnk/",                  D, R, 0, -1, "lnk/", 0 },
 		{ "/lnk/",                  C, R, 0, -1, "lnk/", 0 },
 		{ "/lib/",                  N, R, 0, -1, "usr/lib/", 0 },
+		/* The forced leaf follow stays clamped (host /proc exists). */
+		{ "/procesc/",              N, R, 0, -1, "proc/", 0 },
 		{ "/procb/self/",           N, R, 0, 5, "self/", 0 },
 		{ "/procb/",                N, R, 0, 5, "", 0 },
 		{ "/",                      N, R, 0, -1, "", 0 },

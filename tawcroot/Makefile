@@ -111,10 +111,13 @@ CLEAT_C := $(sort $(wildcard $(CLEAT)/stc/src/*.c $(CLEAT)/src/*.c))
 TEST_C  := $(sort $(wildcard $(addprefix $(TS)/,$(addsuffix /*.c,unit hosted handler integration))))
 TESTS_SRC := $(CLEAT_C) $(PROD_C) $(TEST_C) $(T)/src/arch/$(ARCH)_loader_jump.S
 
-# Fixtures: <name>_$(ARCH).S is a static fixture, <name>.c a dynamic one.
+# Fixtures: static_<name>.c is freestanding C (programs/fixture.h),
+# static_<name>_$(ARCH).S hand asm, any other <name>.c a dynamic one.
 FIXTURES := $(sort $(patsubst $(PROG)/%_$(ARCH).S,%,$(wildcard $(PROG)/*_$(ARCH).S)) \
                    $(patsubst $(PROG)/%.c,%,$(wildcard $(PROG)/*.c)))
 FIX_FLAGS_dynamic_big_stack := -fstack-clash-protection
+FIX_C_FLAGS := -static -nostdlib -ffreestanding -fno-builtin -fno-stack-protector \
+    -fno-asynchronous-unwind-tables -fno-pie -O2 -Wall -Wextra -Werror
 
 # --- test runner flags ---
 
@@ -131,7 +134,6 @@ TESTS_CFLAGS := -std=c23 -O2 -fno-strict-aliasing -D_GNU_SOURCE \
     -I$(T)/include -ffile-prefix-map=$(REPO)/= \
     -DTAWCROOT_TESTHOST_BIN=\"$(RUN_DIR)/tawcroot-testhost\" \
     -DTAWCROOT_PROD_BIN=\"$(RUN_DIR)/tawcroot\" \
-    -DTAWCROOT_PROD_OBJ_DIR=\"$(OBJ)/prod/tawcroot/src\" \
     -DTAWCROOT_ANDROID_FILTER_WRAP=\"$(RUN_DIR)/programs/wrap\" \
     -DTAWCROOT_TEST_TMPDIR=\"$(TEST_TMPDIR)\" \
     $(FIX_DEFINES)
@@ -156,7 +158,7 @@ TESTS_CC_STAMP    := $(call stamp,tests-cc,$(CC) $(TESTS_CFLAGS))
 PROD_LD_STAMP     := $(call stamp,prod-ld,$(TAWC_LDFLAGS) $(STRIP),$(PROD_OBJS))
 TESTHOST_LD_STAMP := $(call stamp,testhost-ld,$(TAWC_LDFLAGS) $(STRIP),$(TESTHOST_OBJS))
 TESTS_LD_STAMP    := $(call stamp,tests-ld,$(TESTS_LDFLAGS),$(TESTS_OBJS))
-FIX_STAMP         := $(call stamp,fixtures,$(CC) $(FIX_FLAGS_dynamic_big_stack))
+FIX_STAMP         := $(call stamp,fixtures,$(CC) $(FIX_FLAGS_dynamic_big_stack) $(FIX_C_FLAGS))
 
 ifeq ($(ABI),host)
 # test.sh wipes this dir around each run.
@@ -213,7 +215,13 @@ $(OBJ)/tests/%.S.o: $(REPO)/%.S $(TESTS_CC_STAMP)
 	@mkdir -p $(@D)
 	$(CC) -c $< -o $@
 
-FIX_DEP = -MMD -MP -MF $(OBJ)/programs/$(@F).d
+# Named after the source, and included only for sources that exist, so a
+# fixture moving between .S and .c never trips over a stale dep file.
+FIX_DEP = -MMD -MP -MF $(OBJ)/programs/$(<F).d
+
+$(OUT)/programs/static_%: $(PROG)/static_%.c $(FIX_STAMP)
+	@mkdir -p $(@D) $(OBJ)/programs
+	$(CC) $(FIX_C_FLAGS) -Wl,--build-id=none $(FIX_DEP) $< -o $@
 
 $(OUT)/programs/%: $(PROG)/%_$(ARCH).S $(FIX_STAMP)
 	@mkdir -p $(@D) $(OBJ)/programs
@@ -229,4 +237,5 @@ $(OUT)/programs/wrap: $(TS)/handler/androidfilter/wrap.c $(FIX_STAMP)
 	$(CC) -O2 -Wall -Wextra -Werror -Wl,--build-id=none $(FIX_DEP) $< -o $@
 
 -include $(PROD_OBJS:.o=.d) $(TESTHOST_OBJS:.o=.d) $(TESTS_OBJS:.o=.d) \
-         $(wildcard $(OBJ)/programs/*.d)
+         $(patsubst $(PROG)/%,$(OBJ)/programs/%.d,$(wildcard $(PROG)/*_$(ARCH).S $(PROG)/*.c)) \
+         $(OBJ)/programs/wrap.c.d

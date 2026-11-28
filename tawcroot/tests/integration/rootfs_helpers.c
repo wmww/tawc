@@ -2,6 +2,9 @@
 
 #include "rootfs_helpers.h"
 
+#include <cleat/subproc.h>
+#include <stc/cstr.h>
+
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -66,16 +69,6 @@ bool rh_copy_file(const char *src, const char *dst, mode_t mode)
 {
 	int s = open(src, O_RDONLY);
 	if (s < 0) {
-		/* Loud about WHICH path is missing. Without this, every
-		 * caller's failure surfaces as a generic
-		 * `test_true(build_rootfs())` panic and the operator has
-		 * to diff fixture lists by hand to find the missing one.
-		 * Common cause on device: build-fixtures bailed mid-list
-		 * (e.g. an aarch64 .S that doesn't assemble), so a fixture
-		 * was never built / pushed. (See test_prod_features.c's
-		 * shared build_rootfs — one missing fixture takes out
-		 * every test in the file regardless of whether the test
-		 * itself uses it.) */
 		fprintf(stderr,
 		        "rh_copy_file: open src=\"%s\" failed: %s\n",
 		        src, strerror(errno));
@@ -124,6 +117,34 @@ bool rh_write_text(const char *path, const char *contents)
 	bool ok = (write(fd, contents, n) == (ssize_t)n);
 	close(fd);
 	return ok;
+}
+
+bool rh_build_rootfs(const char *root, const char *const *bins)
+{
+	char p[PATH_MAX];
+	static const char *const dirs[] = { "bin", "etc", "run" };
+	for (size_t i = 0; i < sizeof dirs / sizeof dirs[0]; i++) {
+		snprintf(p, sizeof p, "%s/%s", root, dirs[i]);
+		if (!rh_mkdir_p(p, 0755)) return false;
+	}
+	for (; *bins; bins++) {
+		const char *base = strrchr(*bins, '/');
+		snprintf(p, sizeof p, "%s/bin/%s", root, base ? base + 1 : *bins);
+		if (!rh_copy_file(*bins, p, 0755)) return false;
+	}
+	return true;
+}
+
+int rh_run(const char *bin, const char *const *args)
+{
+	VecStr cmd = c_init(vec_str, {bin});
+	for (; *args; args++) vec_str_push(&cmd, *args);
+	int rc = -1;
+	FailableResult res = run_subproc((SubprocArgs){
+		.vec_cmd = cmd, .exit_code = &rc
+	});
+	failable_result_drop(&res);
+	return rc;
 }
 
 bool rh_make_marker_path(char *out, size_t cap, const char *tag)

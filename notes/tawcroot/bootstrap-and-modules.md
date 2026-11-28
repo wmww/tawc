@@ -216,8 +216,8 @@ tawcroot/                            # everything tawcroot-specific lives here
     ├── handler/             # cleat tests that fork tawcroot-testhost
     │   ├── steps.{c,h}      # parse [ok ]/[FAIL] lines from testhost stdout and
     │   │                    #   register one cleat test per check (dynamic)
-    │   ├── test_foundation_smoke.c      # one dynamic test per foundation step
-    │   └── test_rootfs_syscalls_smoke.c # builds fake rootfs, then rootfs smokes
+    │   ├── test_foundation_smoke.c # one dynamic test per foundation step
+    │   └── test_rootfs_smoke.c     # fake rootfs, rootfs smoke per filter stack
     └── integration/         # cleat tests that fork production tawcroot
         └── programs/        # tiny C guests built by the runner and exec'd under tawcroot
 ```

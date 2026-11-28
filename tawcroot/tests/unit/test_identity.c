@@ -15,6 +15,7 @@
 #include "errno_neg.h"
 #include "identity.h"
 #include "sysnr.h"
+#include "usercopy.h"
 
 static long ident_sys(TestCtx *test_ctx, long nr, long a, long b, long c)
 {
@@ -130,6 +131,52 @@ test(identity_setuid_minus_one_is_einval)
 	/* All-keep setre/setres are no-op successes. */
 	test_int_eq((int)isys(TAWC_SYS_setreuid, -1, -1, 0), 0);
 	test_int_eq((int)isys(TAWC_SYS_setresuid, -1, -1, -1), 0);
+	tawcroot_identity_reset();
+}
+
+/* Virtual root may set any id; after a full drop nothing reacquires 0. */
+test(identity_root_may_set_anything_dropped_may_not)
+{
+	tawcroot_dispatch_init();
+	tawcroot_identity_reset();
+	static const long nrs[] = { TAWC_SYS_setuid, TAWC_SYS_setgid,
+		TAWC_SYS_setreuid, TAWC_SYS_setregid, TAWC_SYS_setresuid,
+		TAWC_SYS_setresgid, TAWC_SYS_setfsuid, TAWC_SYS_setfsgid };
+	for (size_t i = 0; i < sizeof nrs / sizeof nrs[0]; i++)
+		test_int_eq((int)isys(nrs[i], 0, 0, 0), 0);
+
+	unsigned int grp[1] = { 994 };
+	test_int_eq((int)isys(TAWC_SYS_setresgid, 994, 994, 994), 0);
+	test_int_eq((int)isys(TAWC_SYS_setgroups, 1, grp, 0), 0);
+	test_int_eq((int)isys(TAWC_SYS_setresuid, 994, 994, 994), 0);
+	test_int_eq((int)isys(TAWC_SYS_setreuid, -1, 0, 0), TAWC_EPERM);
+	test_int_eq((int)isys(TAWC_SYS_setgroups, 1, grp, 0), TAWC_EPERM);
+	tawcroot_identity_reset();
+}
+
+/* getgroups answers from the shadow (initially {0}) — the kernel would
+ * leak the app's Android gids into `id`. */
+test(identity_groups_shadow)
+{
+	tawcroot_dispatch_init();
+	tawcroot_identity_reset();
+	test_true(tawc_usercopy_init() >= 0);
+	unsigned int buf[TAWC_IDENTITY_NGROUPS + 1] = { 77 };
+	test_int_eq((int)isys(TAWC_SYS_getgroups, 0, 0, 0), 1);
+	test_int_eq((int)isys(TAWC_SYS_getgroups, TAWC_IDENTITY_NGROUPS, buf,
+			      0), 1);
+	test_int_eq((int)buf[0], 0);
+
+	unsigned int two[2] = { 5, 7 };
+	test_int_eq((int)isys(TAWC_SYS_setgroups, 2, two, 0), 0);
+	test_int_eq((int)isys(TAWC_SYS_getgroups, 1, buf, 0), TAWC_EINVAL);
+	test_int_eq((int)isys(TAWC_SYS_getgroups, 2, buf, 0), 2);
+	test_true(buf[0] == 5 && buf[1] == 7);
+	/* Over the fixed shadow: kernel-plausible ENOMEM. */
+	test_int_eq((int)isys(TAWC_SYS_setgroups, TAWC_IDENTITY_NGROUPS + 1,
+			      buf, 0), TAWC_ENOMEM);
+	test_int_eq((int)isys(TAWC_SYS_setgroups, 0, 0, 0), 0);
+	test_int_eq((int)isys(TAWC_SYS_getgroups, 0, 0, 0), 0);
 	tawcroot_identity_reset();
 }
 

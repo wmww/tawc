@@ -1,11 +1,9 @@
 /* Helper: turn the existing in-binary `tawc_io_step` output into one cleat
  * test per [ok ]/[FAIL] line.
  *
- * The testhost binary already prints `  [ok ] LABEL` / `  [FAIL] LABEL` for
- * each individual check (~80+ across the foundation + rootfs smokes). Re-running the
- * testhost per check would be silly; instead each test file's
- * `register_dynamic_tests` block runs the testhost ONCE, parses the output,
- * and registers one cleat test per parsed step under its module.
+ * The testhost prints `  [ok ] LABEL` / `  [FAIL] LABEL` / `  [skip] LABEL`
+ * per check. Each test file's `register_dynamic_tests` block runs it once,
+ * parses the output, and registers one cleat test per step.
  *
  * Each registered test:
  *   - PASS if its line was `[ok ]`

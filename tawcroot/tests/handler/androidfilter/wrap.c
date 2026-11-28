@@ -1,78 +1,29 @@
-/* Synthesized Android-`untrusted_app`-shape seccomp prefilter wrapper.
+/* Android-untrusted_app-shape seccomp prefilter for the rootfs smoke
+ * (tests/handler/test_rootfs_smoke.c):
  *
- * Reproduces the parts of Android's stacked seccomp filter that have caused
- * production tawcroot bugs (see notes/tawcroot/testing.md "Bugs found and fixed
- * during phase-5b" and similar). On plain host Linux this lets us run the
- * existing handler-layer test surface against the same filter shape we'd
- * see under run-as on a real device, without needing adb / a phone /
- * emulator.
+ *   wrap [--include-legacy-x86_64] [--xperm-tcgets2] [--no-statx] -- CHILD...
  *
- * Usage:
+ * Sets NO_NEW_PRIVS, installs the filter, execs CHILD; the filter
+ * stacks under tawcroot's own. No SIGSYS handler is installed, so a
+ * trapped syscall before tawcroot's handler is up (or from tawcroot's
+ * own raw calls, which bypass its IP allowlist only for its own filter)
+ * kills the process, as on Android.
  *
- *   wrap [--include-legacy-x86_64] [--xperm-tcgets2] [--no-statx] -- <child> [args...]
+ *   always                    RET_TRAP openat2, faccessat2, clone3,
+ *                             close_range (absent from policies older
+ *                             than the kernel/API that added them)
+ *   --include-legacy-x86_64   RET_TRAP the lp64 legacy NRs bionic only
+ *                             allows for lp32 (a modelled subset; the
+ *                             real filter is covered by prodenv)
+ *   --xperm-tcgets2           RET_ERRNO(EACCES) for the termios2 ioctls,
+ *                             like untrusted_app's devpts ioctl xperms
+ *   --no-statx                RET_ERRNO(ENOSYS) for statx: a pre-4.11
+ *                             kernel (wmww/tawc#30); guest statx still
+ *                             reaches tawcroot because TRAP outranks
+ *                             ERRNO
  *
- * Installs PR_SET_NO_NEW_PRIVS + a seccomp BPF filter, then execve()s the
- * child with the original args. The filter inherits across exec, so the
- * child runs under it.
- *
- * Filter shape (default = ALLOW, RET_TRAP on the listed syscall numbers):
- *
- *   - openat2     (437)  // RET_TRAPed on Android 16; tawcroot probe must
- *                        // route to handler -> -ENOSYS fallback.
- *   - faccessat2  (439)  // Likewise; handlers must NOT issue NR 439
- *                        // recursively (the bug fixed in handle_access).
- *   - clone3      (435)  // tawcroot must explicitly trap and -ENOSYS so
- *                        // glibc 2.34+'s probe falls back to clone(2).
- *   - close_range (436)  // Every Android policy older than API 34 predates
- *                        // NR 436 (bionic gained close_range at 34), so the
- *                        // zygote filter TRAPs it. tawcroot's handler must
- *                        // therefore EMULATE close_range, never re-issue it
- *                        // — a raw 436 from inside the handler nests SIGSYS
- *                        // while ours is auto-masked and the kernel
- *                        // force-kills (wmww/tawc#14).
- *   - With --include-legacy-x86_64 (only meaningful on x86_64): also TRAP
- *     access (21), open (2), chmod (90), chown (92), mkdir (83),
- *     rmdir (84), unlink (87), symlink (88), link (86), rename (82),
- *     readlink (89), stat (4), lstat (6), epoll_wait (232). These are
- *     the lp64 legacy syscalls Android RET_TRAPs because bionic's
- *     allowlist only grants them to lp32 — see notes/proot.md "Why
- *     upstream proot doesn't work on Android x86_64". tawcroot routes
- *     them all through *at variants (or for epoll_wait, through
- *     epoll_pwait) in the handler. (No-op on aarch64; those NRs aren't
- *     allocated.)
- *   - With --xperm-tcgets2: simulate Android's untrusted_app_all_devpts
- *     ioctl xperm whitelist gap by RET_ERRNO|EACCES'ing
- *     ioctl(_, TCGETS2|TCSETS2|TCSETSW2|TCSETSF2, _). This is the
- *     real-world bug shape that breaks bash/lxterminal/wezterm — the
- *     SELinux ioctl xperm check returns EACCES instead of the
- *     ENOTTY/EINVAL glibc would fall back from. tawcroot's ioctl
- *     handler must intercept these four cmds and route them through
- *     the legacy TCGETS family. Unlike the RET_TRAP rules above this
- *     is a RET_ERRNO action, applied unconditionally — there's no
- *     handler in the wrapper, the child just sees -EACCES from
- *     userspace's POV until tawcroot's handler intervenes.
- *   - With --no-statx: RET_ERRNO|ENOSYS for statx, the shape of a
- *     pre-4.11 kernel (wmww/tawc#30). tawcroot's own filter TRAPs guest
- *     statx and TRAP outranks ERRNO, so guest calls still reach the
- *     handler; only tawcroot's raw statx sees ENOSYS.
- *
- * Deliberately NOT trapped:
- *
- *   - execve / execveat: the wrapper itself uses execve to launch the
- *     child. Trapping would SIGSYS the wrapper (no handler installed) and
- *     kill it before exec. tawcroot's handler internally uses execveat
- *     to re-exec self for the --exec-child handoff; trapping that would
- *     re-enter the SIGSYS handler, which the design explicitly avoids
- *     (see "faccessat2 recursive SIGSYS" in notes/tawcroot/phasing.md).
- *   - Any syscall the wrapper itself uses during init (read, write,
- *     mmap, prctl, seccomp). Same reason — kills the wrapper.
- *
- * The wrapper does NOT install a SIGSYS handler. SIGSYS for any trapped
- * syscall delivers default-action process termination — exactly Android's
- * behavior pre-tawcroot. Once the child execs and installs its own
- * SIGSYS handler, the inherited filter will route trapped syscalls
- * through that handler instead of killing.
- */
+ * execve/execveat and the wrapper's own setup syscalls are never
+ * trapped (the wrapper would die before exec). */
 
 #define _GNU_SOURCE
 #include <errno.h>
@@ -90,7 +41,6 @@
 #include <linux/filter.h>
 #include <linux/seccomp.h>
 
-/* Match notes/tawcroot/testing.md naming. */
 #if defined(__aarch64__)
 # define WRAP_AUDIT_ARCH      AUDIT_ARCH_AARCH64
 # define WRAP_NR_openat2      437
@@ -107,13 +57,8 @@
 # define WRAP_NR_close_range  436
 # define WRAP_NR_ioctl         16
 # define WRAP_NR_statx        332
-/* Legacy lp64-x86_64 RET_TRAP set (Android allows these only for lp32).
- * This is a MODELED SUBSET, not the full list — the authoritative set
- * is the empirical prod-env audit (notes/tawcroot/status.md), which
- * also confirmed select/pipe/eventfd/signalfd/epoll_create/
- * inotify_init/time/alarm trap. Those aren't modeled here
- * (kept minimal to avoid perturbing existing synth-run guests); their
- * handlers are covered by hosted tests + the prod-env real-filter test. */
+/* Legacy lp64 subset; select/pipe/eventfd/... traps are covered by
+ * hosted tests and prodenv instead. */
 # define WRAP_NR_access       21
 # define WRAP_NR_open         2
 # define WRAP_NR_chmod        90
@@ -149,10 +94,6 @@ static long sys_seccomp(unsigned int op, unsigned int flags, void *args)
 static bool install_filter(bool include_legacy_x86_64,
                            bool xperm_tcgets2, bool no_statx)
 {
-	/* Cap mirrors the production trap_nrs[256] in main.c. The current
-	 * trap set fits comfortably in 64 slots, but the array+guard pair
-	 * is the cheap defense against silent truncation as the set
-	 * grows — see the same pattern in main.c and rootfs_smoke.c. */
 	int trap_nrs[64];
 	const size_t trap_cap = sizeof trap_nrs / sizeof trap_nrs[0];
 	size_t n = 0;
@@ -194,31 +135,8 @@ static bool install_filter(bool include_legacy_x86_64,
 #endif
 #undef WRAP_PUSH
 
-	/* Prologue: arch != ours -> KILL_PROCESS. Then load nr at offset 0
-	 * once and run a linear JEQ chain. This mimics Android's bionic
-	 * allowlist generator (see SECCOMP_PRIVATE_ALLOWLIST_APP.TXT) but
-	 * only for the syscalls we want to model.
-	 *
-	 *   load arch
-	 *   jeq <ours>, +1, 0     ; if matches skip kill
-	 *   ret KILL_PROCESS
-	 *   load nr
-	 *   [optional --xperm-tcgets2 block: ioctl + cmd in {TCGETS2,
-	 *    TCSETS2, TCSETSW2, TCSETSF2} -> RET_ERRNO|EACCES, mimicking
-	 *    Android's untrusted_app_all_devpts:chr_file ioctl xperm
-	 *    whitelist that allows the legacy TCGETS family but not the
-	 *    termios2 variants. Without this block tests run on the host
-	 *    can't exercise the EACCES path our handler is supposed to
-	 *    bypass — the kernel just lets TCGETS2 through.]
-	 *   for each trap_nr:
-	 *     jeq nr, 0, +1
-	 *     ret TRAP
-	 *   ret ALLOW
-	 *
-	 * Kernel BPF instruction limit is 4096; with trap_cap=64 plus
-	 * the xperm block (~10 instructions) the worst case is ~145.
-	 * prog[] is sized comfortably above that.
-	 */
+	/* arch check, load nr, optional ERRNO blocks, then a JEQ/TRAP pair
+	 * per trapped nr, default ALLOW. */
 	struct sock_filter prog[256];
 	size_t i = 0;
 	prog[i++] = BPF_S(BPF_LD | BPF_W | BPF_ABS, 4);
@@ -227,49 +145,12 @@ static bool install_filter(bool include_legacy_x86_64,
 	prog[i++] = BPF_S(BPF_LD | BPF_W | BPF_ABS, 0);
 
 	if (xperm_tcgets2) {
-		/* If nr != ioctl, skip the whole xperm block. The block is:
-		 *   LD args[1] low half (offset 24)
-		 *   JEQ TCGETS2,  jt -> RET_ERRNO   ; computed below
-		 *   JEQ TCSETS2,  jt -> RET_ERRNO
-		 *   JEQ TCSETSW2, jt -> RET_ERRNO
-		 *   JEQ TCSETSF2, jt -> RET_ERRNO
-		 *   LD nr (reload — trap loop expects A == nr)
-		 *   ; fall through to trap loop
-		 *   RET_ERRNO|EACCES        <-- target of the JEQ-true branches
-		 *
-		 * The fall-through reload-nr is needed because A is clobbered
-		 * by the LD args[1] above; the trap loop reads A as the nr.
-		 *
-		 * Layout (relative offsets from the JEQ TCGETS2 instruction):
-		 *   +0  JEQ TCGETS2   (instr A)
-		 *   +1  JEQ TCSETS2
-		 *   +2  JEQ TCSETSW2
-		 *   +3  JEQ TCSETSF2
-		 *   +4  LD nr (reload)
-		 *   +5  RET ERRNO|EACCES   <-- jt target
-		 * So jt offsets from each JEQ are 4, 3, 2, 1 respectively.
-		 *
-		 * The "if not ioctl, skip 7" jump skips: LD args, 4*JEQ,
-		 * LD nr, RET_ERRNO = 7 instructions. Wait — we WANT to
-		 * skip the LD nr too if not ioctl (since A still holds nr
-		 * from before). So skip everything up to and including the
-		 * RET_ERRNO. After the skip, we're at the start of the
-		 * trap loop with A still holding nr. */
-		/* Internal numbering of the 9-instruction xperm block:
-		 *   0  JEQ ioctl, jt=0, jf=8       ; not-ioctl -> trap loop
-		 *   1  LD args[1] low (offset 24)
-		 *   2  JEQ TCGETS2,  jt=5, jf=0    ; match -> RET ERRNO at +8
-		 *   3  JEQ TCSETS2,  jt=4
-		 *   4  JEQ TCSETSW2, jt=3
-		 *   5  JEQ TCSETSF2, jt=2
-		 *   6  LD nr (reload — A was clobbered by LD args)
-		 *   7  JA +1                       ; skip RET ERRNO on no-match
-		 *   8  RET ERRNO|EACCES            ; only reached via xperm jt
-		 *   9  (trap loop continues here)
-		 *
-		 * The JA at slot 7 is the difference-maker: without it, every
-		 * non-matching ioctl falls into RET ERRNO and the wrapper
-		 * EACCES'es every ioctl, not just the four termios2 cmds. */
+		/*   0  JEQ ioctl, jt=0, jf=8   ; not ioctl -> trap loop
+		 *   1  LD args[1] low
+		 *   2-5 JEQ TC*2 -> slot 8
+		 *   6  LD nr (A was clobbered)
+		 *   7  JA +1
+		 *   8  RET ERRNO|EACCES */
 		uint32_t eacces = SECCOMP_RET_ERRNO | (13U & SECCOMP_RET_DATA);
 		prog[i++] = BPF_J(BPF_JMP | BPF_JEQ | BPF_K,
 		                  (uint32_t)WRAP_NR_ioctl, 0, 8);

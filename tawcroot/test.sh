@@ -1,14 +1,16 @@
 #!/bin/bash
-# Run the cleat tawcroot test runner (layers: notes/tawcroot/testing.md).
+# Run the cleat tawcroot test binary: unit, hosted (handlers in-process
+# under ASan+UBSan), handler (testhost smoke under the real filter, plain
+# and under androidfilter/wrap.c) and integration (prod binary + guest
+# fixtures). Layers: notes/tawcroot/testing.md.
 #
 #   tawcroot/test.sh [--host|--device] [--no-build] [FILTER...]
 #
 # FILTERs are full-match regexes on `module`, `name` or `module::name`,
-# OR-combined (e.g. `handler/test_foundation_smoke`, `.*smoke.*`).
-# --device cross-builds runner, binaries and fixtures, pushes them to
-# $TAWC_SCRATCH and runs there as the shell uid; the device comes from
-# scripts/lib/select-device.sh. TAWC_TARGET=physical|emulator also selects
-# device mode unless --host is given.
+# OR-combined (e.g. `androidfilter`, `fsx_.*`). Host is the default.
+# --device cross-builds, pushes to $TAWC_SCRATCH and runs there as the
+# shell uid, on the device scripts/lib/select-device.sh picks (honours
+# TAWC_TARGET / ANDROID_SERIAL).
 
 set -euo pipefail
 
@@ -17,25 +19,15 @@ REPO_DIR="$(cd "$TAWCROOT_DIR/.." && pwd)"
 
 BUILD=1
 MODE=host
-MODE_EXPLICIT=0
 PASSTHROUGH=()
 for arg in "$@"; do
     case "$arg" in
         --no-build) BUILD=0 ;;
-        --host)     MODE=host;   MODE_EXPLICIT=1 ;;
-        --device)   MODE=device; MODE_EXPLICIT=1 ;;
+        --host)     MODE=host ;;
+        --device)   MODE=device ;;
         *)          PASSTHROUGH+=("$arg") ;;
     esac
 done
-
-# `TAWC_TARGET=physical|emulator` flips device mode on without `--device`,
-# matching the convention other TAWC scripts use. An explicit
-# `--host` / `--device` flag wins over the env var.
-if [ "$MODE_EXPLICIT" = "0" ]; then
-    case "${TAWC_TARGET:-}" in
-        physical|emulator)  MODE=device ;;
-    esac
-fi
 
 # ---- host mode -----------------------------------------------------------
 if [ "$MODE" = "host" ]; then
