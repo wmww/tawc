@@ -159,7 +159,7 @@ static void assert_invariants_ex(TestCtx *test_ctx, th_view *v,
 		/* Token name → object must exist (no dangling names).
 		 * Exception, only when guest renames raced the crash
 		 * window: a moved rollback symlink is a content-safe
-		 * strand the plan accepts — the data never left the
+		 * strand, accepted — the data never left the
 		 * source. */
 		char op[4600];
 		snprintf(op, sizeof op, "%s/link/%s", g_store, tok);

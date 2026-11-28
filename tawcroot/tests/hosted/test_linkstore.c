@@ -101,6 +101,21 @@ static void make_pair(TestCtx *test_ctx, const char *src, const char *dst)
 	tawcroot_test_raw_hook = NULL;
 }
 
+/* A test with a fresh rootfs view and a LATENT store at `g_store`. */
+#define ls_test(name)                                                   \
+	static void ls_##name(TestCtx *test_ctx, th_view *v);           \
+	test(name)                                                      \
+	{                                                               \
+		th_view view;                                           \
+		th_setup(&view, "ls");                                  \
+		store_setup(&view);                                     \
+		ls_##name(test_ctx, &view);                             \
+		store_teardown();                                       \
+		th_teardown(&view);                                     \
+	}                                                               \
+	static void ls_##name([[maybe_unused]] TestCtx *test_ctx,       \
+			      [[maybe_unused]] th_view *v)
+
 /* Make the pair in a forked "other process" so this one stays LATENT —
  * a shell whose `ln` child creates the store. */
 static void mint_pair_in_sibling(TestCtx *test_ctx, const char *src,
@@ -126,17 +141,13 @@ static void mint_pair_in_sibling(TestCtx *test_ctx, const char *src,
 /* ------------------------------------------------------------------ */
 /* Core fidelity                                                       */
 
-test(linkstore_first_link_shared_inode_and_nlink)
+ls_test(linkstore_first_link_shared_inode_and_nlink)
 {
-	th_view v;
-	th_setup(&v, "ls-first");
-	store_setup(&v);
-
 	write_file(test_ctx, "/run/f", "payload\n");
 	make_pair(test_ctx, "/run/f", "/run/l1");
 
 	/* Both names: NOFOLLOW stats report a regular file, shared
-	 * st_ino, st_nlink 2 (gaps 1+2 closed). */
+	 * st_ino, st_nlink 2 */
 	struct stat a, b;
 	test_int_eq(lstat_guest("/run/f", &a), 0);
 	test_int_eq(lstat_guest("/run/l1", &b), 0);
@@ -158,7 +169,7 @@ test(linkstore_first_link_shared_inode_and_nlink)
 	check_content(test_ctx, "/run/f", "payload\n");
 	check_content(test_ctx, "/run/l1", "payload\n");
 
-	/* readlink says "regular file" (gap 5). */
+	/* readlink says "regular file". */
 	char lnk[64];
 	test_int_eq(th_sys(TAWC_SYS_readlinkat, AT_FDCWD, "/run/f",
 			   lnk, sizeof lnk, 0, 0), TAWC_EINVAL);
@@ -169,17 +180,10 @@ test(linkstore_first_link_shared_inode_and_nlink)
 	char ip[4400];
 	snprintf(ip, sizeof ip, "%s/intent", g_store);
 	test_int_eq(access(ip, F_OK), -1);
-
-	store_teardown();
-	th_teardown(&v);
 }
 
-test(linkstore_shared_write_visible_through_other_name)
+ls_test(linkstore_shared_write_visible_through_other_name)
 {
-	th_view v;
-	th_setup(&v, "ls-write");
-	store_setup(&v);
-
 	write_file(test_ctx, "/run/f", "old\n");
 	make_pair(test_ctx, "/run/f", "/run/l1");
 
@@ -187,17 +191,10 @@ test(linkstore_shared_write_visible_through_other_name)
 	 * the copy-on-link alternative gets this wrong. */
 	write_file(test_ctx, "/run/l1", "new-bytes\n");
 	check_content(test_ctx, "/run/f", "new-bytes\n");
-
-	store_teardown();
-	th_teardown(&v);
 }
 
-test(linkstore_publish_pattern_git)
+ls_test(linkstore_publish_pattern_git)
 {
-	th_view v;
-	th_setup(&v, "ls-pub");
-	store_setup(&v);
-
 	/* git object finalize: link(tmp, final); unlink(tmp). */
 	write_file(test_ctx, "/tmp/obj", "objectdata\n");
 	make_pair(test_ctx, "/tmp/obj", "/run/final");
@@ -210,17 +207,10 @@ test(linkstore_publish_pattern_git)
 	test_true(S_ISREG(st.st_mode));
 	test_int_eq((long)st.st_nlink, 1);
 	check_content(test_ctx, "/run/final", "objectdata\n");
-
-	store_teardown();
-	th_teardown(&v);
 }
 
-test(linkstore_any_order_unlink_and_object_reclaim)
+ls_test(linkstore_any_order_unlink_and_object_reclaim)
 {
-	th_view v;
-	th_setup(&v, "ls-farm");
-	store_setup(&v);
-
 	/* cp -al-style farm: one file, three extra names. */
 	write_file(test_ctx, "/run/f", "farm\n");
 	make_pair(test_ctx, "/run/f", "/run/l1");
@@ -235,7 +225,7 @@ test(linkstore_any_order_unlink_and_object_reclaim)
 	test_int_eq(lstat_guest("/run/l2", &st), 0);
 	test_int_eq((long)st.st_nlink, 4);
 
-	/* Unlink in "wrong" order: the original name first (gap 3). */
+	/* Unlink in "wrong" order: the original name first. */
 	test_int_eq(th_sys(TAWC_SYS_unlinkat, AT_FDCWD, "/run/f",
 			   0, 0, 0, 0), 0);
 	check_content(test_ctx, "/run/l2", "farm\n");
@@ -254,17 +244,10 @@ test(linkstore_any_order_unlink_and_object_reclaim)
 	test_int_eq(th_sys(TAWC_SYS_unlinkat, AT_FDCWD, "/run/l1",
 			   0, 0, 0, 0), 0);
 	test_int_eq(store_link_entries(), 0);
-
-	store_teardown();
-	th_teardown(&v);
 }
 
-test(linkstore_link_dst_eexist)
+ls_test(linkstore_link_dst_eexist)
 {
-	th_view v;
-	th_setup(&v, "ls-eexist");
-	store_setup(&v);
-
 	write_file(test_ctx, "/run/f", "x\n");
 	write_file(test_ctx, "/run/occupied", "y\n");
 	install_eperm_linkat();
@@ -283,17 +266,10 @@ test(linkstore_link_dst_eexist)
 	test_true(S_ISREG(st.st_mode));
 	test_int_eq((long)st.st_nlink, 2);
 	check_content(test_ctx, "/run/occupied", "y\n");
-
-	store_teardown();
-	th_teardown(&v);
 }
 
-test(linkstore_backup_pattern_rename_over)
+ls_test(linkstore_backup_pattern_rename_over)
 {
-	th_view v;
-	th_setup(&v, "ls-backup");
-	store_setup(&v);
-
 	/* backup idiom: link(f, f.bak); rename(new, f). */
 	write_file(test_ctx, "/run/f", "v1\n");
 	make_pair(test_ctx, "/run/f", "/run/f.bak");
@@ -301,8 +277,7 @@ test(linkstore_backup_pattern_rename_over)
 	test_int_eq(th_sys(TAWC_SYS_renameat2, AT_FDCWD, "/run/new",
 			   AT_FDCWD, "/run/f", 0, 0), 0);
 
-	/* Old name reads the new bytes; the backup keeps the old bytes
-	 * (gap 6). */
+	/* Old name reads the new bytes; the backup keeps the old bytes. */
 	check_content(test_ctx, "/run/f", "v2\n");
 	check_content(test_ctx, "/run/f.bak", "v1\n");
 	struct stat st;
@@ -317,17 +292,10 @@ test(linkstore_backup_pattern_rename_over)
 			   AT_FDCWD, "/run/f.bak", 0, 0), 0);
 	check_content(test_ctx, "/run/f.bak", "v3\n");
 	test_int_eq(store_link_entries(), 0);
-
-	store_teardown();
-	th_teardown(&v);
 }
 
-test(linkstore_same_token_rename_is_noop)
+ls_test(linkstore_same_token_rename_is_noop)
 {
-	th_view v;
-	th_setup(&v, "ls-samet");
-	store_setup(&v);
-
 	write_file(test_ctx, "/run/f", "z\n");
 	make_pair(test_ctx, "/run/f", "/run/l1");
 
@@ -345,17 +313,10 @@ test(linkstore_same_token_rename_is_noop)
 	test_int_eq(th_sys(TAWC_SYS_renameat2, AT_FDCWD, "/run/f",
 			   AT_FDCWD, "/run/l1", RENAME_NOREPLACE, 0),
 		    TAWC_EEXIST);
-
-	store_teardown();
-	th_teardown(&v);
 }
 
-test(linkstore_rename_moves_emulated_name)
+ls_test(linkstore_rename_moves_emulated_name)
 {
-	th_view v;
-	th_setup(&v, "ls-mv");
-	store_setup(&v);
-
 	write_file(test_ctx, "/run/f", "m\n");
 	make_pair(test_ctx, "/run/f", "/run/l1");
 
@@ -371,17 +332,10 @@ test(linkstore_rename_moves_emulated_name)
 	test_int_eq(th_sys(TAWC_SYS_renameat2, AT_FDCWD, "/etc/sub",
 			   AT_FDCWD, "/run/subdir", 0, 0), 0);
 	check_content(test_ctx, "/run/subdir/l1-moved", "m\n");
-
-	store_teardown();
-	th_teardown(&v);
 }
 
-test(linkstore_rename_exchange_passthrough)
+ls_test(linkstore_rename_exchange_passthrough)
 {
-	th_view v;
-	th_setup(&v, "ls-xchg");
-	store_setup(&v);
-
 	write_file(test_ctx, "/run/f", "one\n");
 	make_pair(test_ctx, "/run/f", "/run/l1");
 	write_file(test_ctx, "/run/plain", "two\n");
@@ -402,17 +356,10 @@ test(linkstore_rename_exchange_passthrough)
 			   AT_FDCWD, "/run/gl", RENAME_EXCHANGE, 0), 0);
 	check_content(test_ctx, "/run/plain", "gee\n");
 	check_content(test_ctx, "/run/gl", "one\n");
-
-	store_teardown();
-	th_teardown(&v);
 }
 
-test(linkstore_open_nofollow_semantics)
+ls_test(linkstore_open_nofollow_semantics)
 {
-	th_view v;
-	th_setup(&v, "ls-nofollow");
-	store_setup(&v);
-
 	write_file(test_ctx, "/run/f", "nf\n");
 	make_pair(test_ctx, "/run/f", "/run/l1");
 
@@ -427,17 +374,10 @@ test(linkstore_open_nofollow_semantics)
 			 O_RDONLY | O_CREAT, 0644, 0, 0);
 	test_true(fd >= 0);
 	test_int_eq(close((int)fd), 0);
-
-	store_teardown();
-	th_teardown(&v);
 }
 
-test(linkstore_dangling_token_degrades_safely)
+ls_test(linkstore_dangling_token_degrades_safely)
 {
-	th_view v;
-	th_setup(&v, "ls-dangle");
-	store_setup(&v);
-
 	write_file(test_ctx, "/run/f", "d\n");
 	make_pair(test_ctx, "/run/f", "/run/l1");
 
@@ -464,17 +404,10 @@ test(linkstore_dangling_token_degrades_safely)
 	test_int_eq(lstat_guest("/run/l1", &st), TAWC_ENOENT);
 	test_int_eq(th_sys(TAWC_SYS_unlinkat, AT_FDCWD, "/run/f",
 			   0, 0, 0, 0), 0);
-
-	store_teardown();
-	th_teardown(&v);
 }
 
-test(linkstore_forgery_guard)
+ls_test(linkstore_forgery_guard)
 {
-	th_view v;
-	th_setup(&v, "ls-forge");
-	store_setup(&v);
-
 	/* Guests can never author a target in the tawcroot: namespace. */
 	test_int_eq(th_sys(TAWC_SYS_symlinkat, "tawcroot:link:1234",
 			   AT_FDCWD, "/run/forged", 0, 0, 0), TAWC_EPERM);
@@ -488,17 +421,10 @@ test(linkstore_forgery_guard)
 			   AT_FDCWD, "/run/ok1", 0, 0, 0), 0);
 	test_int_eq(th_sys(TAWC_SYS_symlinkat, "/etc/probe",
 			   AT_FDCWD, "/run/ok2", 0, 0, 0), 0);
-
-	store_teardown();
-	th_teardown(&v);
 }
 
-test(linkstore_dirent_dtype_rewrite)
+ls_test(linkstore_dirent_dtype_rewrite)
 {
-	th_view v;
-	th_setup(&v, "ls-dtype");
-	store_setup(&v);
-
 	write_file(test_ctx, "/run/f", "t\n");
 	write_file(test_ctx, "/run/regular", "r\n");
 	make_pair(test_ctx, "/run/f", "/run/l1");
@@ -513,40 +439,19 @@ test(linkstore_dirent_dtype_rewrite)
 	test_true(n > 0);
 	test_int_eq(close((int)dfd), 0);
 
-	/* Every DT_LNK in a rootfs-view dir is rewritten to DT_UNKNOWN —
-	 * emulated names must not advertise symlink-ness to type-trusting
-	 * walkers, at the accepted cost of degrading plain symlinks too. */
-	int saw_l1 = 0, saw_plain = 0;
-	long in = 0;
-	while (in < n) {
-		unsigned short reclen;
-		memcpy(&reclen, buf + in + 16, 2);
-		test_true(reclen > 19);
-		const char *name = (const char *)(buf + in + 19);
-		unsigned char d_type = buf[in + 18];
-		if (strcmp(name, "l1") == 0)        { saw_l1 = 1;    test_int_eq(d_type, 0); }
-		if (strcmp(name, "plainlink") == 0) { saw_plain = 1; test_int_eq(d_type, 0); }
-		/* Both names of the pair are emulated (NEW converts the
-		 * source too) → flipped. A genuinely regular file keeps
-		 * its type. */
-		if (strcmp(name, "f") == 0)         test_int_eq(d_type, 0);
-		if (strcmp(name, "regular") == 0)   test_int_eq(d_type, DT_REG);
-		in += reclen;
-	}
-	test_true(saw_l1);
-	test_true(saw_plain);
-
-	store_teardown();
-	th_teardown(&v);
+	/* Every DT_LNK in a rootfs-view dir becomes DT_UNKNOWN — emulated
+	 * names (both, NEW converts the source too) must not advertise
+	 * symlink-ness to type-trusting walkers, at the accepted cost of
+	 * degrading plain symlinks too. */
+	test_int_eq(th_dirent_type(buf, n, "l1", 0), DT_UNKNOWN);
+	test_int_eq(th_dirent_type(buf, n, "f", 0), DT_UNKNOWN);
+	test_int_eq(th_dirent_type(buf, n, "plainlink", 0), DT_UNKNOWN);
+	test_int_eq(th_dirent_type(buf, n, "regular", 0), DT_REG);
 }
 
 #if defined(__x86_64__)
-test(linkstore_dirent_dtype_rewrite_legacy_getdents)
+ls_test(linkstore_dirent_dtype_rewrite_legacy_getdents)
 {
-	th_view v;
-	th_setup(&v, "ls-ldtype");
-	store_setup(&v);
-
 	/* Same contract as linkstore_dirent_dtype_rewrite, through legacy
 	 * getdents(2): the DT flip must survive the repack into legacy
 	 * layout, where d_name starts at 18 and d_type is the record's
@@ -564,33 +469,14 @@ test(linkstore_dirent_dtype_rewrite_legacy_getdents)
 	test_true(n > 0);
 	test_int_eq(close((int)dfd), 0);
 
-	int saw_l1 = 0, saw_reg = 0;
-	long in = 0;
-	while (in < n) {
-		unsigned short reclen;
-		memcpy(&reclen, buf + in + 16, 2);
-		test_true(reclen > 18 && in + reclen <= n);
-		const char *name = (const char *)(buf + in + 18);
-		unsigned char d_type = buf[in + reclen - 1];
-		if (strcmp(name, "l1") == 0)      { saw_l1 = 1;  test_int_eq(d_type, 0); }
-		if (strcmp(name, "f") == 0)       test_int_eq(d_type, 0);
-		if (strcmp(name, "regular") == 0) { saw_reg = 1; test_int_eq(d_type, DT_REG); }
-		in += reclen;
-	}
-	test_true(saw_l1);
-	test_true(saw_reg);
-
-	store_teardown();
-	th_teardown(&v);
+	test_int_eq(th_dirent_type(buf, n, "l1", 1), DT_UNKNOWN);
+	test_int_eq(th_dirent_type(buf, n, "f", 1), DT_UNKNOWN);
+	test_int_eq(th_dirent_type(buf, n, "regular", 1), DT_REG);
 }
 #endif
 
-test(linkstore_dirent_dtype_rewrite_in_bind)
+ls_test(linkstore_dirent_dtype_rewrite_in_bind)
 {
-	th_view v;
-	th_setup(&v, "ls-dtypebind");
-	store_setup(&v);
-
 	/* Same-fs bind dirs need the rewrite too: the NOFOLLOW stat
 	 * fixups apply there, so a symlink advertising DT_LNK while
 	 * fstatat can say S_IFREG would make type-trusting walkers skip
@@ -599,7 +485,7 @@ test(linkstore_dirent_dtype_rewrite_in_bind)
 	write_file(test_ctx, "/run/f", "b\n");
 	make_pair(test_ctx, "/run/f", "/run/l1");
 
-	const char *bind_src = th_add_bind(&v, "/usr/share/tawc");
+	const char *bind_src = th_add_bind(v, "/usr/share/tawc");
 	char hp[4400];
 	snprintf(hp, sizeof hp, "%s/lnk", bind_src);
 	test_int_eq(symlink("somewhere", hp), 0);
@@ -612,30 +498,12 @@ test(linkstore_dirent_dtype_rewrite_in_bind)
 	test_true(n > 0);
 	test_int_eq(close((int)dfd), 0);
 
-	int saw_lnk = 0;
-	long in = 0;
-	while (in < n) {
-		unsigned short reclen;
-		memcpy(&reclen, buf + in + 16, 2);
-		test_true(reclen > 19);
-		const char *name = (const char *)(buf + in + 19);
-		unsigned char d_type = buf[in + 18];
-		if (strcmp(name, "lnk") == 0) { saw_lnk = 1; test_int_eq(d_type, 0); }
-		if (strcmp(name, "probe.txt") == 0) test_int_eq(d_type, DT_REG);
-		in += reclen;
-	}
-	test_true(saw_lnk);
-
-	store_teardown();
-	th_teardown(&v);
+	test_int_eq(th_dirent_type(buf, n, "lnk", 0), DT_UNKNOWN);
+	test_int_eq(th_dirent_type(buf, n, "probe.txt", 0), DT_REG);
 }
 
-test(linkstore_version_gate_newer_store_goes_degraded)
+ls_test(linkstore_version_gate_newer_store_goes_degraded)
 {
-	th_view v;
-	th_setup(&v, "ls-vergate");
-	store_setup(&v);
-
 	write_file(test_ctx, "/run/f", "vg\n");
 	make_pair(test_ctx, "/run/f", "/run/l1");
 
@@ -667,22 +535,15 @@ test(linkstore_version_gate_newer_store_goes_degraded)
 	test_int_eq(lstat_guest("/run/l1", &st), TAWC_ENOENT);
 	/* Object leaked, count untouched: nothing in the store changed. */
 	test_int_eq(store_link_entries(), entries_before);
-
-	store_teardown();
-	th_teardown(&v);
 }
 
-test(linkstore_v1_artifacts_keep_working)
+ls_test(linkstore_v1_artifacts_keep_working)
 {
-	th_view v;
-	th_setup(&v, "ls-v1");
-	store_setup(&v);
-
 	/* A legacy v1 fallback symlink (guest-absolute path target)
 	 * from an existing rootfs: no token, no misdetection — ordinary
 	 * symlink behavior. */
 	char p[4400];
-	snprintf(p, sizeof p, "%s/run/legacy", v.root);
+	snprintf(p, sizeof p, "%s/run/legacy", v->root);
 	test_int_eq(symlink("/etc/probe", p), 0);
 
 	check_content(test_ctx, "/run/legacy", "from-rootfs\n");
@@ -694,40 +555,10 @@ test(linkstore_v1_artifacts_keep_working)
 			lnk, sizeof lnk - 1, 0, 0);
 	test_true(n > 0);
 	test_str_eq(lnk, "/etc/probe");
-
-	store_teardown();
-	th_teardown(&v);
 }
 
-test(linkstore_no_store_keeps_v1_fallback)
+ls_test(linkstore_store_survives_reconfigure)
 {
-	th_view v;
-	th_setup(&v, "ls-nostore");
-	/* No store configured at all: the EPERM fallback is the v1
-	 * rename+symlink emulation, byte-for-byte today's behavior. */
-	write_file(test_ctx, "/run/f", "v1beh\n");
-	install_eperm_linkat();
-	test_int_eq(th_sys(TAWC_SYS_linkat, AT_FDCWD, "/run/f",
-			   AT_FDCWD, "/run/l1", 0, 0), 0);
-	tawcroot_test_raw_hook = NULL;
-
-	struct stat st;
-	test_int_eq(lstat_guest("/run/f", &st), 0);
-	test_true(S_ISLNK(st.st_mode));
-	char lnk[64] = {0};
-	test_true(th_sys(TAWC_SYS_readlinkat, AT_FDCWD, "/run/f",
-			 lnk, sizeof lnk - 1, 0, 0) > 0);
-	test_str_eq(lnk, "/run/l1");
-
-	th_teardown(&v);
-}
-
-test(linkstore_store_survives_reconfigure)
-{
-	th_view v;
-	th_setup(&v, "ls-reopen");
-	store_setup(&v);
-
 	write_file(test_ctx, "/run/f", "persist\n");
 	make_pair(test_ctx, "/run/f", "/run/l1");
 
@@ -747,9 +578,6 @@ test(linkstore_store_survives_reconfigure)
 	test_int_eq(th_sys(TAWC_SYS_unlinkat, AT_FDCWD, "/run/l1",
 			   0, 0, 0, 0), 0);
 	test_int_eq(store_link_entries(), 0);
-
-	store_teardown();
-	th_teardown(&v);
 }
 
 /* A store restored onto fresh inodes (distro export/import, any host
@@ -757,19 +585,15 @@ test(linkstore_store_survives_reconfigure)
  * new file's inode can name an existing object. NEW must pick a
  * suffixed token instead of clobbering it, and must not trust the
  * stale sidecar. */
-test(linkstore_new_token_collision_after_copy)
+ls_test(linkstore_new_token_collision_after_copy)
 {
-	th_view v;
-	th_setup(&v, "ls-collide");
-	store_setup(&v);
-
 	write_file(test_ctx, "/run/old", "old\n");
 	make_pair(test_ctx, "/run/old", "/run/old2");
 
 	/* Plant a "baked" object at the token the next file will get. */
 	write_file(test_ctx, "/run/f", "fresh\n");
 	char host[4400];
-	snprintf(host, sizeof host, "%s/run/f", v.root);
+	snprintf(host, sizeof host, "%s/run/f", v->root);
 	struct stat hst;
 	test_int_eq(stat(host, &hst), 0);
 	char obj[4600];
@@ -788,7 +612,7 @@ test(linkstore_new_token_collision_after_copy)
 	snprintf(want, sizeof want, "tawcroot:link:%lu-1",
 		 (unsigned long)hst.st_ino);
 	char hl1[4400];
-	snprintf(hl1, sizeof hl1, "%s/run/l1", v.root);
+	snprintf(hl1, sizeof hl1, "%s/run/l1", v->root);
 	long n = readlink(hl1, lnk, sizeof lnk - 1);
 	test_true(n > 0);
 	lnk[n > 0 ? n : 0] = 0;
@@ -809,34 +633,18 @@ test(linkstore_new_token_collision_after_copy)
 		fclose(fp);
 	}
 	test_str_eq(buf, "baked\n");
-
-	store_teardown();
-	th_teardown(&v);
 }
 
-test(linkstore_missing_sidecar_reports_two_never_deletes)
+ls_test(linkstore_missing_sidecar_reports_two_never_deletes)
 {
-	th_view v;
-	th_setup(&v, "ls-nocnt");
-	store_setup(&v);
-
 	write_file(test_ctx, "/run/f", "sc\n");
 	make_pair(test_ctx, "/run/f", "/run/l1");
 
 	/* Torn/partial host copy: sidecar gone. */
 	char lp[4400];
 	snprintf(lp, sizeof lp, "%s/link", g_store);
-	int had = rh_count_dir_entries(lp);
-	test_int_eq(had, 2);  /* object + sidecar */
-	{
-		/* Remove just the .cnt entry. */
-		char cmd_p[4400];
-		struct stat st;
-		snprintf(cmd_p, sizeof cmd_p, "%s/link", g_store);
-		/* Find the sidecar by suffix. */
-		test_true(rh_unlink_by_suffix(cmd_p, ".cnt"));
-		(void)st;
-	}
+	test_int_eq(rh_count_dir_entries(lp), 2);  /* object + sidecar */
+	test_true(rh_unlink_by_suffix(lp, ".cnt"));
 
 	/* Degraded but data-safe: st_nlink reports 2, unlink never
 	 * deletes the object. */
@@ -849,20 +657,13 @@ test(linkstore_missing_sidecar_reports_two_never_deletes)
 			   0, 0, 0, 0), 0);
 	/* Object survives (leaked, never lost). */
 	test_int_eq(store_link_entries(), 1);
-
-	store_teardown();
-	th_teardown(&v);
 }
 
 /* ------------------------------------------------------------------ */
-/* Stage 3: symlink objects, NOFOLLOW surfaces, fd-shaped sources      */
+/* Symlink objects, NOFOLLOW surfaces, fd-shaped sources              */
 
-test(linkstore_hardlink_of_symlink_absolute)
+ls_test(linkstore_hardlink_of_symlink_absolute)
 {
-	th_view v;
-	th_setup(&v, "ls-hlsym");
-	store_setup(&v);
-
 	write_file(test_ctx, "/run/real", "target-data\n");
 	test_int_eq(th_sys(TAWC_SYS_symlinkat, "/run/real",
 			   AT_FDCWD, "/run/s", 0, 0, 0), 0);
@@ -903,17 +704,10 @@ test(linkstore_hardlink_of_symlink_absolute)
 	test_int_eq(th_sys(TAWC_SYS_unlinkat, AT_FDCWD, "/run/s2",
 			   0, 0, 0, 0), 0);
 	test_int_eq(store_link_entries(), 0);
-
-	store_teardown();
-	th_teardown(&v);
 }
 
-test(linkstore_hardlink_of_symlink_relative_target)
+ls_test(linkstore_hardlink_of_symlink_relative_target)
 {
-	th_view v;
-	th_setup(&v, "ls-hlrel");
-	store_setup(&v);
-
 	/* A RELATIVE object target resolves against each NAME's parent
 	 * directory — real hardlinked-symlink semantics. */
 	test_int_eq(th_sys(TAWC_SYS_mkdirat, AT_FDCWD, "/run/a",
@@ -946,17 +740,10 @@ test(linkstore_hardlink_of_symlink_relative_target)
 	test_int_eq(lstat_guest("/run/c/s3", &st), 0);
 	test_true(S_ISLNK(st.st_mode));
 	test_int_eq((long)st.st_nlink, 2);
-
-	store_teardown();
-	th_teardown(&v);
 }
 
-test(linkstore_nofollow_and_opath_opens_hit_object)
+ls_test(linkstore_nofollow_and_opath_opens_hit_object)
 {
-	th_view v;
-	th_setup(&v, "ls-nfopen");
-	store_setup(&v);
-
 	write_file(test_ctx, "/run/f", "nf-data\n");
 	make_pair(test_ctx, "/run/f", "/run/l1");
 	struct stat want;
@@ -1001,17 +788,10 @@ test(linkstore_nofollow_and_opath_opens_hit_object)
 	test_int_eq(th_sys(TAWC_SYS_fstat, sfd, &pst, 0, 0, 0, 0), 0);
 	test_true(S_ISLNK(pst.st_mode));
 	test_int_eq(close((int)sfd), 0);
-
-	store_teardown();
-	th_teardown(&v);
 }
 
-test(linkstore_nofollow_utimensat_lands_on_object)
+ls_test(linkstore_nofollow_utimensat_lands_on_object)
 {
-	th_view v;
-	th_setup(&v, "ls-nftime");
-	store_setup(&v);
-
 	write_file(test_ctx, "/run/f", "t\n");
 	make_pair(test_ctx, "/run/f", "/run/l1");
 
@@ -1028,16 +808,10 @@ test(linkstore_nofollow_utimensat_lands_on_object)
 	test_int_eq(th_sys(TAWC_SYS_fstatat, AT_FDCWD, "/run/l1",
 			   &st, 0, 0, 0), 0);
 	test_int_eq((long)st.st_mtime, 222222);
-
-	store_teardown();
-	th_teardown(&v);
 }
 
-test(linkstore_proc_fd_spelled_linkat_source)
+ls_test(linkstore_proc_fd_spelled_linkat_source)
 {
-	th_view v;
-	th_setup(&v, "ls-procfd");
-	store_setup(&v);
 	/* Identity /proc bind: the fd-spelling routes through a bind, so
 	 * the resolver never sees the token — the O_PATH backstop must. */
 	test_int_eq(tawcroot_path_add_bind("/proc", "/proc", 0), 0);
@@ -1066,17 +840,10 @@ test(linkstore_proc_fd_spelled_linkat_source)
 	/* One cluster: the backstop must ADD, never NEW (a NEW would have
 	 * renamed the object out of link/, dangling the others). */
 	test_int_eq(store_link_entries(), 2);
-
-	store_teardown();
-	th_teardown(&v);
 }
 
-test(linkstore_empty_path_linkat_object_fd_adds)
+ls_test(linkstore_empty_path_linkat_object_fd_adds)
 {
-	th_view v;
-	th_setup(&v, "ls-emptyadd");
-	store_setup(&v);
-
 	write_file(test_ctx, "/run/f", "ea\n");
 	make_pair(test_ctx, "/run/f", "/run/l1");
 
@@ -1096,17 +863,10 @@ test(linkstore_empty_path_linkat_object_fd_adds)
 	test_int_eq((long)st.st_nlink, 3);
 	check_content(test_ctx, "/run/l3", "ea\n");
 	test_int_eq(store_link_entries(), 2);
-
-	store_teardown();
-	th_teardown(&v);
 }
 
-test(linkstore_empty_path_linkat_named_source_news)
+ls_test(linkstore_empty_path_linkat_named_source_news)
 {
-	th_view v;
-	th_setup(&v, "ls-emptynew");
-	store_setup(&v);
-
 	write_file(test_ctx, "/run/g", "en\n");
 	long fd = th_sys(TAWC_SYS_openat, AT_FDCWD, "/run/g",
 			 O_RDONLY, 0, 0, 0);
@@ -1137,17 +897,10 @@ test(linkstore_empty_path_linkat_named_source_news)
 	test_int_eq(th_sys(TAWC_SYS_fstat, fd, &fst, 0, 0, 0, 0), 0);
 	test_true(fst.st_ino == a.st_ino);
 	test_int_eq(close((int)fd), 0);
-
-	store_teardown();
-	th_teardown(&v);
 }
 
-test(linkstore_empty_path_linkat_memfd_exdev)
+ls_test(linkstore_empty_path_linkat_memfd_exdev)
 {
-	th_view v;
-	th_setup(&v, "ls-memfd");
-	store_setup(&v);
-
 	/* A nameless source (memfd: nlink 0) is a deliberate EXDEV until
 	 * the tmp/ stage lands. Raw syscall: bionic doesn't declare
 	 * memfd_create at our API level. */
@@ -1163,16 +916,10 @@ test(linkstore_empty_path_linkat_memfd_exdev)
 
 	struct stat st;
 	test_int_eq(lstat_guest("/run/m", &st), TAWC_ENOENT);
-
-	store_teardown();
-	th_teardown(&v);
 }
 
-test(linkstore_latent_session_upgrades_on_token_read)
+ls_test(linkstore_latent_session_upgrades_on_token_read)
 {
-	th_view v;
-	th_setup(&v, "ls-latent");
-	store_setup(&v);  /* dir absent → LATENT */
 	test_int_eq(tawcroot_linkstore_state(), TAWCROOT_STORE_LATENT);
 
 	write_file(test_ctx, "/run/f", "lat\n");
@@ -1191,9 +938,6 @@ test(linkstore_latent_session_upgrades_on_token_read)
 	test_int_eq(lstat_guest("/run/l1", &st), 0);
 	test_true(S_ISREG(st.st_mode));
 	test_int_eq((long)st.st_nlink, 2);
-
-	store_teardown();
-	th_teardown(&v);
 }
 
 /* A LATENT process must treat a sibling-minted name as emulated on
@@ -1248,13 +992,8 @@ test(linkstore_latent_nofollow_surfaces)
 			n = th_sys(TAWC_SYS_getdents64, dfd, buf, sizeof buf,
 				   0, 0, 0);
 			test_int_eq(close((int)dfd), 0);
-			for (long in = 0; in < n;) {
-				unsigned short reclen;
-				memcpy(&reclen, buf + in + 16, 2);
-				if (strcmp((char *)buf + in + 19, "l1") == 0)
-					test_int_eq(buf[in + 18], DT_UNKNOWN);
-				in += reclen;
-			}
+			test_int_eq(th_dirent_type(buf, n, "l1", 0),
+				    DT_UNKNOWN);
 			break;
 		}
 		test_int_eq(tawcroot_linkstore_state(), TAWCROOT_STORE_READY);
@@ -1270,12 +1009,8 @@ test(linkstore_latent_nofollow_surfaces)
 
 /* l*xattr on an emulated name acts on the shared object, like utimensat
  * and fchownat — not on the token symlink (user.* there is EPERM). */
-test(linkstore_lxattr_hits_object)
+ls_test(linkstore_lxattr_hits_object)
 {
-	th_view v;
-	th_setup(&v, "ls-lxattr");
-	store_setup(&v);
-
 	write_file(test_ctx, "/run/f", "x\n");
 	write_file(test_ctx, "/run/probe", "p\n");
 	long probe = th_sys(TAWC_SYS_setxattr, "/run/probe", "user.k", "v", 1,
@@ -1302,23 +1037,17 @@ test(linkstore_lxattr_hits_object)
 			   0, 0, 0),
 		    th_sys(TAWC_SYS_listxattr, "/", list, sizeof list,
 			   0, 0, 0));
-
-	store_teardown();
-	th_teardown(&v);
 }
 
 /* The store path is canonical from configure on, LATENT included:
- * store_open used to rewrite it under lock-free readers. */
-test(linkstore_store_path_canonical_at_configure)
+ * no later open may rewrite it under lock-free readers. */
+ls_test(linkstore_store_path_canonical_at_configure)
 {
-	th_view v;
-	th_setup(&v, "ls-canon");
-	store_setup(&v);
 	char want[4400];
 	snprintf(want, sizeof want, "%s", g_store);
 
 	char alias[4400];
-	snprintf(alias, sizeof alias, "%s-alias", v.root);
+	snprintf(alias, sizeof alias, "%s-alias", v->root);
 	char *slash = strrchr(want, '/');
 	*slash = 0;
 	test_int_eq(symlink(want, alias), 0);
@@ -1345,16 +1074,10 @@ test(linkstore_store_path_canonical_at_configure)
 	test_int_eq(close((int)fd), 0);
 
 	test_int_eq(unlink(alias), 0);
-	store_teardown();
-	th_teardown(&v);
 }
 
-test(linkstore_latent_linkat_of_token_name_adds)
+ls_test(linkstore_latent_linkat_of_token_name_adds)
 {
-	th_view v;
-	th_setup(&v, "ls-latlink");
-	store_setup(&v);  /* dir absent → LATENT */
-
 	write_file(test_ctx, "/run/f", "ll\n");
 
 	/* Sibling process mints the store + first cluster; this process
@@ -1377,8 +1100,151 @@ test(linkstore_latent_linkat_of_token_name_adds)
 	check_content(test_ctx, "/run/l2", "ll\n");
 	/* One cluster: object + sidecar, no nested token object. */
 	test_int_eq(store_link_entries(), 2);
+}
 
-	store_teardown();
+/* ------------------------------------------------------------------ */
+/* v1 fallback (no store configured)                                   */
+
+test(linkstore_v1_fallback_publish_pattern)
+{
+	th_view v;
+	th_setup(&v, "l2s-pub");
+
+	install_eperm_linkat();
+	test_int_eq(th_sys(TAWC_SYS_linkat, AT_FDCWD, "/etc/probe",
+			   AT_FDCWD, "/run/published", 0, 0), 0);
+	tawcroot_test_raw_hook = NULL;
+
+	/* The real file must land at the destination; the source becomes
+	 * a guest-absolute symlink to it. */
+	struct stat st;
+	test_int_eq(th_sys(TAWC_SYS_fstatat, AT_FDCWD, "/run/published",
+			   &st, AT_SYMLINK_NOFOLLOW, 0, 0), 0);
+	test_true(S_ISREG(st.st_mode));
+	char lnk[64] = {0};
+	test_true(th_sys(TAWC_SYS_readlinkat, AT_FDCWD, "/etc/probe",
+			 lnk, sizeof lnk - 1, 0, 0) > 0);
+	test_str_eq(lnk, "/run/published");
+
+	/* Publish idiom (git object finalize): unlink the source; the
+	 * data must survive at the destination. */
+	test_int_eq(th_sys(TAWC_SYS_unlinkat, AT_FDCWD, "/etc/probe",
+			   0, 0, 0, 0), 0);
+	long fd = th_sys(TAWC_SYS_openat, AT_FDCWD, "/run/published",
+			 O_RDONLY, 0, 0, 0);
+	test_true(fd >= 0);
+	char buf[32] = {0};
+	test_true(read((int)fd, buf, sizeof buf - 1) > 0);
+	test_str_eq(buf, "from-rootfs\n");
+	test_int_eq(close((int)fd), 0);
+
+	th_teardown(&v);
+}
+
+test(linkstore_v1_fallback_existing_dst_eexist)
+{
+	th_view v;
+	th_setup(&v, "l2s-eexist");
+
+	long fd = th_sys(TAWC_SYS_openat, AT_FDCWD, "/run/occupied",
+			 O_WRONLY | O_CREAT, 0644, 0, 0);
+	test_true(fd >= 0);
+	test_int_eq(close((int)fd), 0);
+
+	install_eperm_linkat();
+	test_int_eq(th_sys(TAWC_SYS_linkat, AT_FDCWD, "/etc/probe",
+			   AT_FDCWD, "/run/occupied", 0, 0), TAWC_EEXIST);
+	tawcroot_test_raw_hook = NULL;
+
+	/* RENAME_NOREPLACE refused the clobber — source untouched. */
+	struct stat st;
+	test_int_eq(th_sys(TAWC_SYS_fstatat, AT_FDCWD, "/etc/probe",
+			   &st, AT_SYMLINK_NOFOLLOW, 0, 0), 0);
+	test_true(S_ISREG(st.st_mode));
+
+	th_teardown(&v);
+}
+
+test(linkstore_v1_fallback_directory_source_stays_eperm)
+{
+	th_view v;
+	th_setup(&v, "l2s-dir");
+
+	/* A directory source is the kernel's own EPERM for link(2); the
+	 * fallback must not rename the directory away. */
+	install_eperm_linkat();
+	test_int_eq(th_sys(TAWC_SYS_linkat, AT_FDCWD, "/etc/sub",
+			   AT_FDCWD, "/run/sub-link", 0, 0), TAWC_EPERM);
+	tawcroot_test_raw_hook = NULL;
+
+	struct stat st;
+	test_int_eq(th_sys(TAWC_SYS_fstatat, AT_FDCWD, "/etc/sub",
+			   &st, AT_SYMLINK_NOFOLLOW, 0, 0), 0);
+	test_true(S_ISDIR(st.st_mode));
+	test_int_eq(th_sys(TAWC_SYS_fstatat, AT_FDCWD, "/run/sub-link",
+			   &st, 0, 0, 0), TAWC_ENOENT);
+
+	th_teardown(&v);
+}
+
+/* Fail linkat AND the fallback's symlinkat: the rename must roll back
+ * so a failed link leaves the tree unchanged. */
+static bool fail_link_and_symlink_hook(long nr, const long args[6],
+				       long *ret)
+{
+	(void)args;
+	if (nr == TAWC_SYS_linkat)    { *ret = TAWC_EPERM;  return true; }
+	if (nr == TAWC_SYS_symlinkat) { *ret = TAWC_EACCES; return true; }
+	return false;
+}
+
+test(linkstore_v1_fallback_symlink_failure_rolls_back)
+{
+	th_view v;
+	th_setup(&v, "l2s-undo");
+
+	tawcroot_test_raw_hook = fail_link_and_symlink_hook;
+	test_int_eq(th_sys(TAWC_SYS_linkat, AT_FDCWD, "/etc/probe",
+			   AT_FDCWD, "/run/published", 0, 0), TAWC_EPERM);
+	tawcroot_test_raw_hook = NULL;
+
+	/* Source is a regular file again; nothing at the destination. */
+	struct stat st;
+	test_int_eq(th_sys(TAWC_SYS_fstatat, AT_FDCWD, "/etc/probe",
+			   &st, AT_SYMLINK_NOFOLLOW, 0, 0), 0);
+	test_true(S_ISREG(st.st_mode));
+	test_int_eq(th_sys(TAWC_SYS_fstatat, AT_FDCWD, "/run/published",
+			   &st, 0, 0, 0), TAWC_ENOENT);
+
+	th_teardown(&v);
+}
+
+/* Cross-device rename during the fallback surfaces as EXDEV — the
+ * same errno a real cross-device link(2) yields. */
+static bool fail_link_rename_exdev_hook(long nr, const long args[6],
+					long *ret)
+{
+	(void)args;
+	if (nr == TAWC_SYS_linkat)    { *ret = TAWC_EPERM; return true; }
+	if (nr == TAWC_SYS_renameat2) { *ret = TAWC_EXDEV; return true; }
+	return false;
+}
+
+test(linkstore_v1_fallback_cross_device_exdev)
+{
+	th_view v;
+	th_setup(&v, "l2s-exdev");
+
+	tawcroot_test_raw_hook = fail_link_rename_exdev_hook;
+	test_int_eq(th_sys(TAWC_SYS_linkat, AT_FDCWD, "/etc/probe",
+			   AT_FDCWD, "/run/published", 0, 0), TAWC_EXDEV);
+	tawcroot_test_raw_hook = NULL;
+
+	struct stat st;
+	test_int_eq(th_sys(TAWC_SYS_fstatat, AT_FDCWD, "/etc/probe",
+			   &st, AT_SYMLINK_NOFOLLOW, 0, 0), 0);
+	test_true(S_ISREG(st.st_mode));
+
 	th_teardown(&v);
 }
 
@@ -1409,12 +1275,9 @@ test(linkstore_v1_fallback_bind_dst_symlink_target)
 	th_teardown(&v);
 }
 
-test(linkstore_bind_operands_degrade)
+ls_test(linkstore_bind_operands_degrade)
 {
-	th_view v;
-	th_setup(&v, "ls-bindop");
-	store_setup(&v);
-	(void)th_add_bind(&v, "/usr/share/tawc");
+	(void)th_add_bind(v, "/usr/share/tawc");
 
 	/* NEW with a bind destination: v1, never a token symlink in the
 	 * bind (the resolver skips binds — the data would be marooned). */
@@ -1437,9 +1300,6 @@ test(linkstore_bind_operands_degrade)
 	struct stat st;
 	test_int_eq(lstat_guest("/run/g", &st), 0);
 	test_int_eq((long)st.st_nlink, 2);
-
-	store_teardown();
-	th_teardown(&v);
 }
 
 /* EPERM host linkat; EMFILE every sidecar open with accmode
@@ -1498,18 +1358,14 @@ test(linkstore_add_fails_when_count_cannot_land)
 /* NEW over a stale sidecar (recycled inode) whose count write fails
  * must roll back: the stale 1 would delete the object on the first
  * unlink. */
-test(linkstore_new_fails_when_count_cannot_land)
+ls_test(linkstore_new_fails_when_count_cannot_land)
 {
-	th_view v;
-	th_setup(&v, "ls-newcnt");
-	store_setup(&v);
-
 	write_file(test_ctx, "/run/g", "g\n");
 	make_pair(test_ctx, "/run/g", "/run/g2");  /* creates the store */
 
 	write_file(test_ctx, "/run/f", "nc\n");
 	char host[4400];
-	snprintf(host, sizeof host, "%s/run/f", v.root);
+	snprintf(host, sizeof host, "%s/run/f", v->root);
 	struct stat hst;
 	test_int_eq(stat(host, &hst), 0);
 	char cnt[4700];
@@ -1534,9 +1390,6 @@ test(linkstore_new_fails_when_count_cannot_land)
 	test_int_eq(th_sys(TAWC_SYS_unlinkat, AT_FDCWD, "/run/l1",
 			   0, 0, 0, 0), 0);
 	check_content(test_ctx, "/run/f", "nc\n");
-
-	store_teardown();
-	th_teardown(&v);
 }
 
 /* Simulate a lock-free rename racing DEL: swap a DIRECTORY over the
@@ -1557,21 +1410,17 @@ static bool dirswap_on_lock_hook(long nr, const long args[6], long *ret)
 	return false;
 }
 
-test(linkstore_unlink_racing_dir_swap_returns_eisdir)
+ls_test(linkstore_unlink_racing_dir_swap_returns_eisdir)
 {
-	th_view v;
-	th_setup(&v, "ls-dirswap");
-	store_setup(&v);
-
 	write_file(test_ctx, "/run/f", "ds\n");
 	make_pair(test_ctx, "/run/f", "/run/l1");
 
-	snprintf(g_swap_name, sizeof g_swap_name, "%s/run/l1", v.root);
-	snprintf(g_swap_aside, sizeof g_swap_aside, "%s/run/l1.aside", v.root);
+	snprintf(g_swap_name, sizeof g_swap_name, "%s/run/l1", v->root);
+	snprintf(g_swap_aside, sizeof g_swap_aside, "%s/run/l1.aside", v->root);
 	g_swapped = 0;
 	tawcroot_test_raw_hook = dirswap_on_lock_hook;
 	/* The kernel's unlink of a directory is EISDIR and leaves it
-	 * intact — the old code vanished the directory into work/. */
+	 * intact; it must not vanish into work/. */
 	test_int_eq(th_sys(TAWC_SYS_unlinkat, AT_FDCWD, "/run/l1",
 			   0, 0, 0, 0), TAWC_EISDIR);
 	tawcroot_test_raw_hook = NULL;
@@ -1588,17 +1437,10 @@ test(linkstore_unlink_racing_dir_swap_returns_eisdir)
 	char wp[4400];
 	snprintf(wp, sizeof wp, "%s/work", g_store);
 	test_int_eq(rh_count_dir_entries(wp), 0);
-
-	store_teardown();
-	th_teardown(&v);
 }
 
-test(linkstore_store_open_reserve_failure_leaks_no_fds)
+ls_test(linkstore_store_open_reserve_failure_leaks_no_fds)
 {
-	th_view v;
-	th_setup(&v, "ls-resvfail");
-	store_setup(&v);  /* LATENT */
-
 	write_file(test_ctx, "/run/f", "rf\n");
 
 	/* Force every tawcroot_fd_reserve to fail (table "full"): the
@@ -1621,13 +1463,10 @@ test(linkstore_store_open_reserve_failure_leaks_no_fds)
 	test_int_eq(rv, 0);
 	check_content(test_ctx, "/run/l1", "rf\n");
 	test_int_eq(tawcroot_linkstore_state(), TAWCROOT_STORE_OFF);
-
-	store_teardown();
-	th_teardown(&v);
 }
 
 /* ------------------------------------------------------------------ */
-/* Stage 4: linkable O_TMPFILE objects (tmp/) + publish                */
+/* Linkable O_TMPFILE objects (tmp/) + publish                        */
 
 #ifndef O_TMPFILE
 # define O_TMPFILE (020000000 | O_DIRECTORY)
@@ -1640,11 +1479,8 @@ static int store_tmp_entries(void)
 	return rh_count_dir_entries(p);
 }
 
-test(linkstore_tmpfile_excl_passthrough)
+ls_test(linkstore_tmpfile_excl_passthrough)
 {
-	th_view v;
-	th_setup(&v, "ls-tmpexcl");
-	store_setup(&v);
 	test_int_eq(tawcroot_path_add_bind("/proc", "/proc", 0), 0);
 
 	/* O_EXCL = "will never link": pure passthrough, nlink 0 exact. */
@@ -1679,16 +1515,10 @@ test(linkstore_tmpfile_excl_passthrough)
 	test_int_eq(th_sys(TAWC_SYS_fstatat, AT_FDCWD, "/run/out",
 			   &ost, AT_SYMLINK_NOFOLLOW, 0, 0), TAWC_ENOENT);
 	test_int_eq(close((int)fd), 0);
-
-	store_teardown();
-	th_teardown(&v);
 }
 
-test(linkstore_tmpfile_publish)
+ls_test(linkstore_tmpfile_publish)
 {
-	th_view v;
-	th_setup(&v, "ls-tmppub");
-	store_setup(&v);
 	test_int_eq(tawcroot_path_add_bind("/proc", "/proc", 0), 0);
 
 	long fd = th_sys(TAWC_SYS_openat, AT_FDCWD, "/run",
@@ -1732,16 +1562,10 @@ test(linkstore_tmpfile_publish)
 	test_true(a.st_ino == b.st_ino);
 	test_int_eq((long)a.st_nlink, 2);
 	test_int_eq(close((int)fd), 0);
-
-	store_teardown();
-	th_teardown(&v);
 }
 
-test(linkstore_tmpfile_publish_magic_link_spelling)
+ls_test(linkstore_tmpfile_publish_magic_link_spelling)
 {
-	th_view v;
-	th_setup(&v, "ls-tmpmag");
-	store_setup(&v);
 	test_int_eq(tawcroot_path_add_bind("/proc", "/proc", 0), 0);
 
 	long fd = th_sys(TAWC_SYS_openat, AT_FDCWD, "/run",
@@ -1756,17 +1580,10 @@ test(linkstore_tmpfile_publish_magic_link_spelling)
 	test_int_eq(close((int)fd), 0);
 	test_int_eq(store_tmp_entries(), 0);
 	check_content(test_ctx, "/run/out", "mag\n");
-
-	store_teardown();
-	th_teardown(&v);
 }
 
-test(linkstore_tmpfile_open_error_shape)
+ls_test(linkstore_tmpfile_open_error_shape)
 {
-	th_view v;
-	th_setup(&v, "ls-tmperr");
-	store_setup(&v);
-
 	/* Kernel contract: O_TMPFILE needs write access... */
 	test_int_eq(th_sys(TAWC_SYS_openat, AT_FDCWD, "/run",
 			   O_TMPFILE | O_RDONLY, 0600, 0, 0), TAWC_EINVAL);
@@ -1778,17 +1595,10 @@ test(linkstore_tmpfile_open_error_shape)
 			   O_TMPFILE | O_RDWR, 0600, 0, 0), TAWC_ENOENT);
 	/* No stray store entries from the failures. */
 	test_true(store_tmp_entries() <= 0);
-
-	store_teardown();
-	th_teardown(&v);
 }
 
-test(linkstore_tmpfile_sweep_age_gated)
+ls_test(linkstore_tmpfile_sweep_age_gated)
 {
-	th_view v;
-	th_setup(&v, "ls-tmpsweep");
-	store_setup(&v);
-
 	/* A stray from a "previous session": entry aged out. */
 	long stray = th_sys(TAWC_SYS_openat, AT_FDCWD, "/run",
 			    O_TMPFILE | O_RDWR, 0600, 0, 0);
@@ -1823,7 +1633,4 @@ test(linkstore_tmpfile_sweep_age_gated)
 	test_int_eq(th_sys(TAWC_SYS_linkat, live, "",
 			   AT_FDCWD, "/run/kept", AT_EMPTY_PATH, 0), 0);
 	test_int_eq(close((int)live), 0);
-
-	store_teardown();
-	th_teardown(&v);
 }
