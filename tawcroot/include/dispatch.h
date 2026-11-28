@@ -22,19 +22,26 @@
 #include <ucontext.h>
 
 #include "arch.h"
+#include "filter_build.h"
 
-/* Sized to fit the largest syscall number we'll touch on either arch.
- * Today's max is x86_64 faccessat2 (439); aarch64 close_range is 436.
- * Bumped to 1024 (review finding D5) to cover Linux's ongoing additions
- * in the 500-600 range without silent install-failure when a future
- * handler picks a high number. tawcroot_dispatch_install asserts that
- * `nr` fits — see review finding D6. */
+/* Above every syscall number either arch has; install aborts on a
+ * larger one rather than silently never trapping it. */
 #define TAWCROOT_DISPATCH_MAX 1024
 
 typedef long (*tawcroot_handler_fn)(const tawcroot_syscall_args *args,
 				    ucontext_t *uc);
 
 void tawcroot_dispatch_install(int nr, tawcroot_handler_fn fn);
+
+/* Narrow when an installed `nr` traps: only when the low 32 bits of
+ * args[arg] are >= k (TAWC_TRAP_ARG_GE) or == k (TAWC_TRAP_ARG_EQ).
+ * Several predicates on one nr trap when any holds. The filter
+ * evaluates them; the handler still gets every shape the stacked
+ * Android filter traps, so it must handle all arguments. */
+void tawcroot_dispatch_trap_if(int nr, int op, int arg, uint32_t k);
+
+/* The filter's view of `nr`: its predicates, none if unconditional. */
+void tawcroot_dispatch_trap(int nr, struct tawcroot_trap *out);
 
 /* Stock handlers for trapped-and-denied syscalls. -ENOSYS makes
  * callers fall back to an older syscall we do translate (openat2,

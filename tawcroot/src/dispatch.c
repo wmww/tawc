@@ -7,6 +7,7 @@
  */
 
 #include <stddef.h>
+#include <stdint.h>
 
 #include "chroot.h"
 #include "dispatch.h"
@@ -19,8 +20,16 @@
 #include "exec_handler.h"
 #include "syscalls_fs.h"
 #include "syscalls_socket.h"
+#include "sysnr.h"
 
 static tawcroot_handler_fn g_dispatch[TAWCROOT_DISPATCH_MAX];
+
+#define MAX_PREDS 16
+static struct {
+	int                nr;
+	tawcroot_trap_pred p;
+} g_preds[MAX_PREDS];
+static size_t g_n_preds;
 
 long tawcroot_deny_enosys(const tawcroot_syscall_args *args, ucontext_t *uc)
 {
@@ -36,29 +45,50 @@ long tawcroot_deny_eperm(const tawcroot_syscall_args *args, ucontext_t *uc)
 	return TAWC_EPERM;
 }
 
+static void die(const char *what, int nr, int code)
+{
+	tawc_io_str("tawcroot: dispatch: ");
+	tawc_io_str(what);
+	tawc_io_str(" ");
+	tawc_io_dec(nr);
+	tawc_io_str("\n");
+	tawc_exit_group(code);
+}
+
 void tawcroot_dispatch_install(int nr, tawcroot_handler_fn fn)
 {
-	/* Out-of-range (review finding D5): abort loudly so a future handler
-	 * with `nr >= TAWCROOT_DISPATCH_MAX` doesn't silently never trap. */
-	if (nr < 0 || nr >= TAWCROOT_DISPATCH_MAX) {
-		tawc_io_str("tawcroot: dispatch_install: nr out of range: ");
-		tawc_io_dec(nr);
-		tawc_io_str(" (max=");
-		tawc_io_dec(TAWCROOT_DISPATCH_MAX);
-		tawc_io_str(")\n");
-		tawc_exit_group(70);
-	}
-	/* Collision (review finding D6): two registrars asking for the same
-	 * slot is a programming error. Today's groups are disjoint; abort if
-	 * that ever stops being true so the cause shows up at startup, not
-	 * via an obscurely-misbehaving handler later. */
-	if (g_dispatch[nr] && g_dispatch[nr] != fn) {
-		tawc_io_str("tawcroot: dispatch_install: collision on nr ");
-		tawc_io_dec(nr);
-		tawc_io_str("\n");
-		tawc_exit_group(71);
-	}
+	if (nr < 0 || nr >= TAWCROOT_DISPATCH_MAX) die("nr out of range", nr, 70);
+	/* Two registrars for one number is a programming error. */
+	if (g_dispatch[nr] && g_dispatch[nr] != fn) die("collision on", nr, 71);
 	g_dispatch[nr] = fn;
+}
+
+void tawcroot_dispatch_trap_if(int nr, int op, int arg, uint32_t k)
+{
+	tawcroot_trap_pred p = { (uint8_t)op, (uint8_t)arg, k };
+	int per_nr = 0;
+	for (size_t i = 0; i < g_n_preds; i++) {
+		if (g_preds[i].nr != nr) continue;
+		if (g_preds[i].p.op == p.op && g_preds[i].p.arg == p.arg &&
+		    g_preds[i].p.k == p.k)
+			return;  /* re-registration */
+		per_nr++;
+	}
+	if (!tawcroot_dispatch_get(nr) || per_nr >= TAWCROOT_TRAP_PREDS ||
+	    g_n_preds >= MAX_PREDS || arg < 0 || arg > 5)
+		die("bad trap predicate for", nr, 72);
+	g_preds[g_n_preds].nr = nr;
+	g_preds[g_n_preds].p  = p;
+	g_n_preds++;
+}
+
+void tawcroot_dispatch_trap(int nr, struct tawcroot_trap *out)
+{
+	out->nr = nr;
+	out->n_preds = 0;
+	for (size_t i = 0; i < g_n_preds; i++)
+		if (g_preds[i].nr == nr)
+			out->preds[out->n_preds++] = g_preds[i].p;
 }
 
 tawcroot_handler_fn tawcroot_dispatch_get(int nr)
@@ -76,6 +106,14 @@ void tawcroot_dispatch_init(void)
 	tawcroot_exec_register();
 	tawcroot_socket_register();
 	tawcroot_chroot_register();
+
+	/* close traps only at or above the reserved floor (fdtab.h): the
+	 * closefrom loops of fork+exec callers stay off the handler, and
+	 * fds reserved after install are still covered. Fds are unsigned
+	 * int to the kernel, so a negative one traps too (and gets EBADF
+	 * from the forwarded close). */
+	tawcroot_dispatch_trap_if(TAWC_SYS_close, TAWC_TRAP_ARG_GE, 0,
+				  TAWCROOT_RESERVED_FD_BASE);
 }
 
 size_t tawcroot_dispatch_trap_list(int *out, size_t out_cap)
