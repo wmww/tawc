@@ -131,7 +131,6 @@ TESTS_CFLAGS := -std=c23 -O2 -fno-strict-aliasing -D_GNU_SOURCE \
     -I$(T)/include -ffile-prefix-map=$(REPO)/= \
     -DTAWCROOT_TESTHOST_BIN=\"$(RUN_DIR)/tawcroot-testhost\" \
     -DTAWCROOT_PROD_BIN=\"$(RUN_DIR)/tawcroot\" \
-    -DTAWCROOT_PROD_OBJ_DIR=\"$(OBJ)/prod/tawcroot/src\" \
     -DTAWCROOT_ANDROID_FILTER_WRAP=\"$(RUN_DIR)/programs/wrap\" \
     -DTAWCROOT_TEST_TMPDIR=\"$(TEST_TMPDIR)\" \
     $(FIX_DEFINES)
