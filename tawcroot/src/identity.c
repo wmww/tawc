@@ -261,8 +261,15 @@ static long handle_setgroups(const tawcroot_syscall_args *args, ucontext_t *uc)
 	if (id.euid != 0) {
 		rv = TAWC_EPERM;
 	} else {
+		/* Sorted, like the kernel's groups_sort: getgroups reports
+		 * them in ascending order. */
 		id.ngroups = count;
-		for (uint32_t i = 0; i < count; i++) id.groups[i] = local[i];
+		for (uint32_t i = 0; i < count; i++) {
+			uint32_t g = local[i], j = i;
+			for (; j > 0 && id.groups[j - 1] > g; j--)
+				id.groups[j] = id.groups[j - 1];
+			id.groups[j] = g;
+		}
 	}
 	ident_writer_release(seq, &id);
 	return rv;

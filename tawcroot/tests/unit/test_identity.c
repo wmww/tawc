@@ -26,6 +26,17 @@ static long ident_sys(TestCtx *test_ctx, long nr, long a, long b, long c)
 #define isys(nr, a, b, c) ident_sys(test_ctx, (long)(nr), (long)(a), \
 				    (long)(b), (long)(c))
 
+test(identity_getgroups_sorted)
+{
+	tawcroot_dispatch_init();
+	uint32_t in[] = { 27, 4, 100, 4, 0 }, out[8];
+	test_int_eq(isys(TAWC_SYS_setgroups, 5, in, 0), 0);
+	test_int_eq(isys(TAWC_SYS_getgroups, 8, out, 0), 5);
+	const uint32_t want[] = { 0, 4, 4, 27, 100 };
+	for (int i = 0; i < 5; i++) test_int_eq(out[i], want[i]);
+	tawcroot_identity_reset();
+}
+
 test(identity_drop_is_irreversible)
 {
 	tawcroot_dispatch_init();
