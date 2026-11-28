@@ -81,12 +81,10 @@ int tawcroot_shm_seal_fcntl(int fd, int op, long arg, long *ret);
  * its dup. */
 long tawcroot_shm_unlink(const char *name);
 
-/* Synthesize a stat for /dev/shm itself or for /dev/shm/<name>.
- * struct stat layout follows the kernel `newfstatat` output, same
- * as `decorate_stat` callers in syscalls_stat.c. */
+/* Synthesize a stat for /dev/shm itself or for /dev/shm/<name>
+ * (struct stat: the kernel newfstatat layout). */
 struct stat;
 struct statx;
-void tawcroot_shm_stat_dir(struct stat *out);
 void tawcroot_shm_statx_dir(struct statx *out, unsigned int mask);
 long tawcroot_shm_stat_name(const char *name, struct stat *out);
 long tawcroot_shm_statx_name(const char *name, struct statx *out,

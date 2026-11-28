@@ -562,19 +562,10 @@ static void zero_statx(struct statx *out)
 	for (size_t i = 0; i < sizeof *out; i++) p[i] = 0;
 }
 
-void tawcroot_shm_stat_dir(struct stat *out)
-{
-	zero_stat(out);
-	out->st_mode = S_IFDIR | 01777;  /* world-RWX with sticky, like /tmp */
-	out->st_nlink = 2;
-	out->st_uid = 0;
-	out->st_gid = 0;
-}
-
 void tawcroot_shm_statx_dir(struct statx *out, unsigned int mask)
 {
 	zero_statx(out);
-	out->stx_mode = (uint16_t)(S_IFDIR | 01777);
+	out->stx_mode = (uint16_t)(S_IFDIR | 01777);  /* like /tmp */
 	out->stx_nlink = 2;
 	out->stx_uid = 0;
 	out->stx_gid = 0;
