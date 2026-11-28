@@ -2,28 +2,25 @@
 
 ## Language: C, with cleat for tests only
 
-Plain C (C11), compiled with NDK clang for arm64-v8a and x86_64. The
-production tawcroot binary has **no third-party deps**. It links
+Plain C, compiled with NDK clang for arm64-v8a and x86_64 (gcc for the
+host test build). The production tawcroot binary has **no third-party deps**. It links
 nothing but the kernel ABI: hand-rolled raw-syscall stubs, hand-rolled
 io helpers (`tawc_io_*`), no libc, no cleat, no STC.
 
 [cleat](https://codeberg.org/sphi/cleat) — Sophie's C library that
 bundles a unit-test framework and wraps [STC](https://github.com/stclib/STC)'s
-generic containers — is used **only by the host-side test orchestrator**
-(`build/tawcroot-host/tests`). It is a hosted glibc binary that forks
-the tawcroot binaries as subprocesses; cleat / STC code never runs
-inside `libtawcroot.so` or `tawcroot-testhost`.
+generic containers — is used **only by the test runner** (`build/tawcroot-<abi>/tests`, a
+hosted-libc binary); cleat / STC code never runs inside
+`libtawcroot.so` or `tawcroot-testhost`.
 
-cleat lives in `./deps/cleat/`, cloned at a pinned commit and `.gitignore`d
-(same pattern as `deps/libhybris/`, `deps/libxkbcommon/`, `deps/proot/`). The
-build script clones it on first run for `--abi=host`; nothing to
-package separately. Cross-builds (aarch64/x86_64) never reference
-cleat.
+cleat lives in `./deps/cleat/`, pinned in `deps/deps.list` and
+`.gitignore`d like the other deps; `build.sh` `dep_ensure`s it whenever
+it builds `tests`. Production builds never reference it.
 
 **Containers in production code:** if/when production needs a
 container (bind table, BPF generator's program buffer, …), use
 hand-rolled fixed-size C arrays / open-coded structures. The
-constraints (`-static -nostdlib -no-pie -ffreestanding`, no malloc,
+constraints (`-static -nostdlib -ffreestanding`, non-PIE, no malloc,
 no glibc) mean STC isn't reachable anyway. The bind table is built
 once at init from a flat C array; the handler walks the array
 directly. Anything that requires growing-on-demand allocation
@@ -53,43 +50,43 @@ Why C, not C++ or Rust:
   the things C is bad at (managed strings, regex, generic
   containers) we don't actually need *inside production* — the
   bind table is a flat array, paths are fixed-size buffers, the BPF
-  program is a static `struct sock_filter[]`. Where we *do* want
-  those niceties (test setup, path-translation unit tests once
-  extracted, BPF generator validation), they live in the cleat
-  test runner outside `libtawcroot.so`.
+  program is a fixed `struct sock_filter[]`. Where we *do* want
+  those niceties (test setup, BPF interpretation, table-driven unit
+  tests), they live in the cleat test runner.
 
 Constraints baked into the design:
 - **Production binary (`libtawcroot.so` / host `tawcroot`):** no
   libc, no malloc, no cleat, no STC, no stdio, no third-party deps
-  at all. `-static -nostdlib -nostartfiles -no-pie -ffreestanding`.
+  at all. `-static -nostdlib -nostartfiles -ffreestanding`, ET_EXEC at a
+  fixed `--image-base`.
   All syscalls go through the raw stub in `arch/<arch>_stub.S`;
   all formatted output goes through `tawc_io_*`. The seccomp filter
   + handler structure relies on this — see §"Why non-PIE".
 - **In the SIGSYS handler specifically:** no allocation, no stdio,
   nothing that takes a lock, no libc calls at all unless we have
-  audited the generated code. Path buffers are fixed-size on the
-  handler's stack (`char buf[PATH_MAX]`). The bind table is a flat
-  C array built at init.
+  audited the generated code. PATH_MAX buffers come from a lock-free
+  scratch pool (`path_scratch.h`), never the stack, which has a
+  1 KiB-per-frame cap (sigsys-handler.md §"Handler stack budget"). The
+  bind table is a flat C array built at init.
 - **Testhost binary (`tawcroot-testhost`):** same constraints as
   production — it's the same `_start`, same raw-syscall stub, same
   filter, same handler. The only difference is `-DTAWCROOT_TESTHOST`
   routes argv-dispatch in `main.c` to `tawcroot_testhost_main()`
-  (defined under `tawcroot/tests/testhost/src/`). cleat / STC are NOT linked
+  (defined under `tawcroot/tests/testhost/src/`) or the testhost-only
+  `--exec-via-handler`. cleat / STC are NOT linked
   here either; the smoke driver uses the same `tawc_io_*` helpers.
-- **Cleat test runner (`tests`):** hosted glibc binary, fully
-  cleat-using. Forks the tawcroot binaries as subprocesses; never
-  shares an address space with them. This is the *only* place cleat
+- **Cleat test runner (`tests`):** hosted libc binary, fully
+  cleat-using. It forks the tawcroot binaries as subprocesses, and also
+  links the production sources (with a hosted raw-syscall shim) to
+  call handlers in-process (testing.md). This is the *only* place cleat
   / STC code ever runs in this project.
-- Compile with `-O2 -fno-strict-aliasing -fvisibility=hidden
-  -fno-stack-protector -static -no-pie`. Strip hard. No global
-  constructors, sanitizers, profiling instrumentation, or implicit
-  runtime hooks in handler/runtime objects. Static linking is
-  mandatory — see §"Build integration" and "Known gaps" #1 for why.
-  **Non-PIE is mandatory** — see §"Why non-PIE" for the
-  filter-stacking constraint that forces this.
-  Under static non-PIE linking, `-Wl,-z,now` and PLT-related
-  flags are moot (no PLT exists), but `-fvisibility=hidden`
-  still helps the linker drop unused symbols.
+- Flags live in `tawcroot/Makefile` (`TAWC_CFLAGS`/`TAWC_LDFLAGS`;
+  build-and-install.md). Android builds are stripped, with no global
+  constructors or instrumentation; the host build adds trap-mode UBSan.
+  Static linking is mandatory (no dynamic linker may run under the
+  inherited filter before `_start`, seccomp-filter.md §"Approach A:
+  re-exec into ourselves first"), and so is **non-PIE**
+  (sigsys-handler.md §"Why non-PIE").
 
 The "Language" decision is reviewable if the constraints that
 produced it stop holding — e.g. we want real ADTs for syscall results
@@ -114,12 +111,17 @@ Several reasons, all pulling in the same direction:
   several proot corners we currently work around or live with:
   the separate loader-extract binary and the tracer/tracee fork race
   documented in proot's bug tracker. Some compatibility behavior is
-  still required — notably `/proc/self/exe` synthesis,
-  hardlink-as-symlink fallback, and fake-root uid/stat behavior —
+  still required — notably `/proc/self/exe` synthesis, hardlink
+  emulation, and fake-root uid/stat behavior —
   but those become local syscall handlers rather than ptrace-era
   machinery. The handler runs in the tracee thread with full access
   to its saved registers, so a lot of proot's accidental complexity
   just isn't needed.
+- **References, not ports.** Behaviour is checked against the kernel
+  (`fs/binfmt_elf.c`, `fs/binfmt_script.c`), musl's
+  `map_library` and glibc's startup, and `deps/proot/` for
+  Android quirks, but no code is copied: proot is GPLv2 and its
+  tracer/tracee architecture doesn't fit a single-process model.
 - **A codebase we own.** proot is a vendored Termux fork of an
   upstream that doesn't fit Android well; its code quality is uneven
   and its architecture is shaped by ptrace constraints we don't
@@ -129,68 +131,46 @@ Several reasons, all pulling in the same direction:
   binder-fd rewriting).
 - **No surprise pessimization on hot paths.** ptrace traps *every*
   syscall the tracer asks to see; even with seccomp pre-filtering,
-  there's a per-trap fixed cost. RET_TRAP only fires for the ~30
-  syscalls we actually care about, and the BPF evaluation on the
-  ~320 we don't is sub-microsecond. There's no equivalent of "proot
+  there's a per-trap fixed cost. RET_TRAP only fires for the syscalls
+  we handle (about a hundred numbers, several with argument
+  predicates), and untrapped ones skip our filter entirely on 5.11+
+  (seccomp-filter.md). There's no equivalent of "proot
   got slower because we taught it about a new syscall."
 
-`pacman -Syu` is the most legible benchmark — ~7 minutes today on a
-fresh ALARM install on the emulator, almost all of it syscall-bound —
-so it's the headline number we'll quote when measuring. But the win
-is general; pacman is just where it's most obvious.
+`pacman -Syu` is the most legible end-to-end benchmark (almost all
+syscall-bound); `tawcroot/perf/` has the per-syscall micro-benchmarks
+against native and proot (`results.md`).
 
 ## Designed for expansion
 
-Today's scope is the proot-replacement minimum: path translation,
-fake-root uid/stat behavior, hardlink-as-symlink fallback,
-`/proc/self/exe` synthesis, `getcwd` reverse-translate, ELF
-loader-injection. Most of what mature proot does beyond that
-(fake-`mknod`, mount-namespace shims, finer `/proc` synthesis — including
-`/proc/<pid>/maps` reverse-translation since post-manual-load
-mappings show host-side rootfs paths there — full `io_uring` SQE
-rewriting, perhaps in time binder-fd rewriting) we'll likely end
-up wanting too as we feed more workloads through tawcroot. Add on
-demand, not proactively.
+Scope is the proot-replacement envelope plus what workloads have needed:
+path translation with binds and RO binds, fake-root identity and
+`CAP_DAC_OVERRIDE` emulation, hardlink emulation (link-emulation.md),
+`/proc/self/exe` and `/proc` shadows, `getcwd`/fd reverse translation,
+`chroot(2)`, `/dev/shm`, netlink stubs, and the in-process ELF loader.
+Add more on demand, not proactively (status.md §"Future work").
 
-`chroot(2)` is implemented (see §"chroot emulation"). The
-emulation uses `tawcroot_rootfs_fd` + `tawcroot_rootfs_host_path`
-+ `active`-flagged bind entries as the "current root view";
-chroot swaps all of them in place and rebuilds the symlink memo
-cache. The handler lives in `src/chroot.c`, plus a pure helper
-(`tawcroot_path_binds_reanchor` in `path.c`).
+What keeps additions cheap:
 
-The architecture is therefore deliberately structured to make adding
-those things later cheap, not just to ship MVP fast:
-
-- **Per-subsystem handler files** (`src/syscalls_fs.c` plus its
-  `syscalls_stat.c` / `syscalls_link.c` / `syscalls_xattr.c` /
-  `syscalls_legacy_x86.c` siblings sharing `syscalls_fs_internal.h`,
-  `syscalls_fd.c`, `exec_handler.c`, `syscalls_socket.c`,
-  `syscalls_control.c`, plus `chroot.c` / `shm.c` / `linkstore.c` for
-  the bigger features) so a new feature is "add a `.c` and a dispatch
-  entry," not "edit one giant file." Each file ends in a
+- **Per-subsystem handler files** (`syscalls_fs.c` and its
+  `syscalls_{stat,link,xattr,ioctl,legacy_x86}.c` siblings sharing
+  `syscalls_fs_internal.h`, `syscalls_fd.c`, `exec_handler.c`,
+  `syscalls_socket.c`, `syscalls_control.c`, `identity.c`, plus
+  `chroot.c` / `shm.c` / `linkstore.c` / `rtnl_emu.c` /
+  `proc_shadow.c` for the bigger features). Each has a
   `tawcroot_*_register()` that fills its dispatch slots.
 - **The dispatch table is a fixed array indexed by syscall number**,
-  with `NULL` for unhandled. Adding a syscall means filling a
-  slot and adding it to the BPF allowlist — no ordering hazards.
-- **The BPF filter is generated from the dispatch table** at
-  runtime (in `prod_rootfs_init`, via
-  `tawcroot_dispatch_trap_list`). The dispatch table — populated by
-  per-subsystem `..._register()` calls — is the single source of
-  truth shared between handler routing and the BPF allowlist.
-- **Path translation, ELF parsing, bind-table lookup, and fake-root
-  metadata decoration are separate from the handler dispatch**, so
-  new policy (e.g. more complete xattr or device-node emulation)
-  drops in as another decoration on the dispatch entry, not a
-  rewrite.
-- **The "Open questions" section below is a living list.** Items
-  there (sandboxing, `io_uring`, USER_NOTIF fallback) get promoted
-  to real work when the need shows up.
+  `NULL` for unhandled. `tawcroot_dispatch_init` fills it at startup,
+  and the BPF filter is generated from it (`tawcroot_dispatch_trap_list`
+  plus per-number `tawcroot_dispatch_trap_if` predicates), so adding a
+  syscall is one registration with no second list to keep in sync.
+- **Path translation, ELF loading, bind lookup and metadata decoration
+  are separate from dispatch**, so new policy drops in as a decoration
+  on a handler, not a rewrite.
 
-The bar for "do we add this now" is "is it needed for the workloads
-we're shipping?" The bar for design decisions is "would this make
-the future-needed thing harder?" Don't bake in assumptions that
-foreclose future expansion.
+The bar for adding something is "is it needed for the workloads we
+ship?"; the bar for a design decision is "would this make the
+future-needed thing harder?"
 
 ## What it explicitly is not
 
@@ -225,13 +205,10 @@ foreclose future expansion.
   wide before every path syscall; we do the same thing only on the
   error path. When a handler returns EACCES at virtual euid 0, the
   dispatch wrapper widens the app-owned inodes along the routes the
-  translator recorded, re-runs the handler once, and restores the old
+  translator recorded, re-runs the handler, and restores the old
   modes — so the guest keeps seeing the mode it set (`pacman -Qkk`,
   sudo's 0440 sudoers check, ssh StrictModes all stay clean). See
-  notes/tawcroot/path-translation.md §"DAC override" for the rules
-  and limits; the one that bites in practice is a directory with no
-  owner *search* bit, which fails inside path translation before a
-  route exists.
+  path-translation.md §"DAC override" for the rules and limits.
 
   **The identity is cosmetic in both directions, and that matters
   for multi-user guests.** `set*id` writes a shadow struct
@@ -259,7 +236,8 @@ foreclose future expansion.
   access, no marshalling" win. If signal-safety bites, the answer
   is "fix the signal-safety bug," not "switch architectures."
 
-So the libhybris / GPU / binder story is unchanged. ioctls on
-`/dev/kgsl-3d0` etc. are `RET_ALLOW`'d and reach the host kernel
-directly, which is exactly what we want.
+So the libhybris / GPU / binder story is unchanged: their ioctls reach
+the host kernel untouched. (`ioctl` itself traps unconditionally for the
+termios2 and netdevice fallbacks, so each one costs a SIGSYS round-trip
+and is forwarded verbatim; see `syscalls_ioctl.c`.)
 

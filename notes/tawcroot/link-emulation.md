@@ -4,9 +4,7 @@ Android `untrusted_app` SELinux denies `link(2)` on `app_data_file` —
 both the `file` and `lnk_file` classes (verified on the enforcing
 emulator, Android 16 / kernel 6.6). tawcroot emulates hardlinks fully:
 shared inode, live `st_nlink`, any-order unlink, regular-file
-NOFOLLOW/readlink semantics. This note records the shipped design,
-format, and behavior (distilled from the completed — and since
-deleted — plans/tawcroot-full-link-emulation.md).
+NOFOLLOW/readlink semantics.
 Code: `src/linkstore.c`, `include/linkstore.h`; handler integration in
 `src/syscalls_link.c` (linkat/renameat2/unlinkat/symlinkat),
 `src/syscalls_stat.c`, `src/syscalls_fs.c` (openat/readlinkat/
@@ -38,7 +36,7 @@ The resolver detects the prefix and re-bases at the store's `link/` fd;
 `symlinkat` refuses guest targets starting with `tawcroot:` (forgery
 guard — a forged token symlink would be a phantom referrer). The store
 is discovered ONLY at top-level prod entry (`<rootfs>/../tawcroot`) and
-ferried to `--exec-child` via exec_state (v5 `store_host_off`), because
+ferried to `--exec-child` via exec_state (`store_host_off`), because
 a guest chroot changes the rootfs view but never the store.
 
 **Backup/export invariant: `distros/<id>/` is the unit.** Distro
@@ -144,13 +142,12 @@ form and keep behaving as plain symlinks; no migration.
    the object's real S_IFLNK mode; readlink forwards the object's
    target; plain O_NOFOLLOW opens still ELOOP.
 
-## Accepted deviations (beyond plans/, observed in the field)
+## Accepted deviations
 
 - fd-based stats (fstat / AT_EMPTY_PATH) of an open object DO report
-  the sidecar nlink — the plan first accepted kernel nlink 1 there,
-  but GNU tar CREATE registers hardlinks from the fstat of the fd it
-  opens, which silently dissolved hardlink structure at archive time
-  (found in the stage-5 tar round-trip). Cost gate: only
+  the sidecar nlink: GNU tar CREATE registers hardlinks from the fstat
+  of the fd it opens, so kernel nlink 1 there would dissolve hardlink
+  structure at archive time. Cost gate: only
   S_ISREG/S_ISLNK fds with kernel nlink 1 while a store is open pay
   one `/proc/self/fd` readlink.
 - Non-O_EXCL O_TMPFILE: fstat nlink 1 (not 0); `/proc/self/fd` shows a
@@ -160,10 +157,9 @@ form and keep behaving as plain symlinks; no migration.
   be unresolvable on FOLLOW opens (data marooned). linkat degrades
   instead — NEW with either operand on a bind takes the v1 fallback
   (both names real/openable), ADD with a bind destination returns
-  EXDEV (tools fall back to copy). Legacy token names inside binds
-  (from before this gate) still kernel-chase the literal → ENOENT;
-  their d_type is rewritten and NOFOLLOW stats fixed up like rootfs
-  names.
+  EXDEV (tools fall back to copy). A token name that does end up in a
+  bind (e.g. copied there) kernel-chases the literal → ENOENT; its
+  d_type is rewritten and NOFOLLOW stats fixed up like rootfs names.
 - A process started before the store existed (LATENT) opens it the
   first time it MEETS a token: FOLLOW walks via the resolver, every
   NOFOLLOW surface via `tawcroot_fs_emulated_leaf` (the one emulated-

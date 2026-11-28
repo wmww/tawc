@@ -2,192 +2,130 @@
 
 ## Architecture overview
 
-One process, one address space. Three layers, in dependency order:
+One process, one address space. Three layers:
 
 ```
 +----------------------------------------------------------+
 |  guest program (bash, pacman, firefox, …)                |
-|  uses normal libc — its syscalls are intercepted          |
+|  normal libc; some of its syscalls trap                  |
 +----------------------------------------------------------+
-|  trampoline / SIGSYS handler                              |
-|  reads syscall args from ucontext, *emulates* the syscall |
-|  via the trusted stub, writes only the return value back  |
+|  SIGSYS handler                                          |
+|  reads args from the ucontext, emulates the syscall via  |
+|  the raw stub, writes the return value back              |
 +----------------------------------------------------------+
-|  bootstrap                                                |
-|  parses argv, builds seccomp filter, installs handler,    |
-|  re-execs itself as --exec-child, then manual-loads guest  |
+|  bootstrap                                               |
+|  parses argv, sets up the view, installs handler and     |
+|  filter, re-execs itself as --exec-child, loads the guest |
 +----------------------------------------------------------+
 ```
 
-The "trusted stub" is a small piece of code at a known address that
-the seccomp filter `RET_ALLOW`s by an instruction-pointer check (see
-"Issuing host syscalls from the handler" for the exact predicate).
-The filter allowlists the stub's syscall-instruction address. The
-handler issues all its own syscalls through that stub, so the filter
-doesn't recurse.
+The raw stub (`src/arch/<arch>_stub.S`) is the one syscall instruction
+the seccomp filter always allows, by instruction pointer
+(sigsys-handler.md §"Issuing host syscalls from the handler"). Every
+syscall tawcroot itself issues goes through it, so the filter never
+recurses.
 
 ### Why one process is correct here
 
-In ptrace-land you need two processes because the tracer's signal
-handlers and memory aren't accessible from the tracee. systrap
-collapses that: the handler runs in the tracee thread, with full
-access to its own data segment, heap, and the saved register frame.
-There's no marshalling, no `process_vm_readv`, no `PTRACE_GETREGS`.
-You read `info->si_call_addr`, you write `uc->uc_mcontext.gregs[…]`,
-you return.
-
-This also fixes one of proot's longest-standing bugs: the "tracee
-forks while the tracer is in the middle of handling its syscall"
-race. There's no tracer, so there's no race.
+Under ptrace the tracer's memory and handlers aren't in the tracee.
+systrap runs the handler in the trapping thread, with direct access to
+its registers (`ucontext`) and to tawcroot's globals: no marshalling,
+no `PTRACE_GETREGS`, and no "tracee forks while the tracer is
+mid-syscall" race.
 
 ## Process layout
 
-A `tawcroot` invocation is a single Linux process. Its lifecycle:
+A `tawcroot` invocation is one Linux process:
 
-1. **Parse argv** — `tawcroot [-r <rootfs>] [-w <cwd>] [-b <src>:<dst>]… -- <cmd> <args…>`.
-   Top-level entries (not `--exec-child`) also arm `PDEATHSIG` and
-   reset SIGHUP to default: Android apps inherit it ignored from
-   zygote, which would make every guest immune to terminal hangups.
-   `--exec-child` keeps whatever the guest set (`nohup`).
-2. **Open the rootfs** with `O_PATH | O_DIRECTORY` and stash the fd in
-   global state. All path translation will resolve through this fd
-   via `*at` syscalls (no string concatenation, no TOCTOU windows).
-3. **Materialize bind-mount table** — each `-b src:dst` becomes a
-   pre-opened `O_PATH` fd of `src`, plus the in-rootfs path of
-   `dst`. Lookups walk longest-prefix-match first.
-4. **Set `PR_SET_NO_NEW_PRIVS`**.
-5. **Install the SIGSYS handler** (`SA_SIGINFO`, no `SA_NODEFER` —
-   see "Why the handler is async-signal-safe" below).
-6. **Install the seccomp filter** via `seccomp(SECCOMP_SET_MODE_FILTER, …)`.
-7. **Launch the guest through the exec handler path**: re-exec
-   ourselves as `--exec-child`, reinstall the handler, then
-   manual-load the guest ELF + interpreter and jump to its entry.
-   There is no direct `execve` into the guest because caught signal
-   handlers are reset across `execve` (see §"execve handling in
-   detail").
+1. **Parse argv** — `tawcroot [-s] -r ROOTFS [-b SRC:DST[:ro]]... -- CMD
+   [ARGS...]` (`main.c`; `-s` calls `setsid()` first). The top-level
+   entry also arms `PDEATHSIG` against its launcher and resets SIGHUP to
+   default: Android apps inherit it ignored from zygote, which would
+   make every guest immune to hangups. `--exec-child` keeps whatever the
+   guest set (`nohup`).
+2. **`tawcroot_supervisor_init`** (`supervisor.c`, shared with
+   `--exec-child`): open the rootfs `O_PATH|O_DIRECTORY` and reserve the
+   fd (below), canonicalise its host path through `/proc/self/fd`, probe
+   usercopy, open each bind source, re-register an inherited `/dev/shm`
+   table, configure the link store, memoise well-known links, fill the
+   dispatch table, install the SIGSYS handler, set the signal mask, and
+   stash our own `/proc/self/exe`. Failures exit 90–95.
+3. **`PR_SET_NO_NEW_PRIVS`**, then **the seccomp filter**, generated
+   from the dispatch table (seccomp-filter.md). Both survive `execve`, so
+   only the top-level entry does this.
+4. **Run CMD exactly like a guest `execve`**
+   (`tawcroot_exec_handler_perform`): probe the target, write an
+   exec-state memfd, `execveat` ourselves as `--exec-child <fd>`. The
+   child runs step 2 again, then manual-loads the guest ELF and its
+   interpreter and jumps to it (path-translation.md §"execve handling in
+   detail"). There is no direct `execve` into the guest because caught
+   signal handlers reset across `execve`. An unrunnable CMD exits 127
+   (not found) or 126.
 
-After step 7 the process is running guest code in the tawcroot
-address space. The handler, the bind-mount table, and the rootfs fd
-live in tawcroot's data segment and are referenced from the handler
-whenever a TRAP fires.
+After the jump the guest runs in tawcroot's address space; the handler,
+bind table and rootfs fd are tawcroot globals the handler reads on every
+trap.
 
-**FD inheritance rule.** Capability fds tawcroot itself opens
-(`rootfs_fd`, bind-source `O_PATH` fds, `our_binary_fd`) are
-`O_CLOEXEC`. They get cleared by the `execveat` re-exec into
-ourselves, and `--exec-child` re-opens them from serialized state
-during its init. The guest's own fds (stdio, whatever it had open)
-are *not* tawcroot's to mark — they pass through unchanged, and the
-guest's `O_CLOEXEC` discipline determines what survives. Cost of
-re-opening tawcroot's fds: ~12 `openat`s per guest exec, well under
-a microsecond.
+**FD inheritance rule.** fds tawcroot opens for itself (rootfs, bind
+sources, link-store dirs, the `/proc/self/exe` fd used for the re-exec)
+are `O_CLOEXEC`; `--exec-child` re-opens them from the exec state. Two
+deliberate exceptions survive the re-exec: the exec-state memfd and the
+probed ELF fd (the child loads from it, so the file can't change between
+probe and load), plus the `/dev/shm` memfds, which keep their numbers.
+The guest's own fds are not tawcroot's to mark; its `O_CLOEXEC`
+discipline decides what survives.
 
-**Internal fd protection rule.** `O_CLOEXEC` is not enough after the
-manual-load jump. At that point guest code shares our fd table and can
-see, close, duplicate over, or inspect any tawcroot capability fd via
-normal fd syscalls (`close`, `close_range`, `dup2`, `dup3`, `fcntl`,
-`/proc/self/fd`, etc.). Many runtimes also proactively close all
-unknown fds after fork. Therefore tawcroot must treat its own fds as a
-reserved fd range, not just as ordinary globals.
+**Internal fd protection rule.** After the jump the guest shares our fd
+table, and many runtimes close every unknown fd after fork. So
+tawcroot's long-lived fds are reserved (`include/fdtab.h`):
 
-Implementation contract:
+- Each is duped to at or above `TAWCROOT_RESERVED_FD_BASE` (1000) and
+  recorded in `tawcroot_reserved_fds[]`. The base is a placement floor
+  and a BPF fast-path floor, **not** a range we own: guests may hold
+  fds above it, so every decision is an exact membership test. The
+  kernel keeps the two sets disjoint by never handing out an open
+  number.
+- `close`, `close_range`, `dup`, `dup2`, `dup3`, `fcntl`, `fchdir` and
+  `getdents*` are trapped (`close` only for fds ≥ the base, via a filter
+  predicate). Guest operations on a reserved fd behave as if it did not
+  exist (`-EBADF`); `close` of one fakes success and leaves it open.
+  `dup2`/`dup3` onto a reserved number are `-EBADF`; `F_DUPFD*` needs no
+  guard.
+- `close_range` is **emulated**: the handler walks `/proc/self/fd` and
+  closes (or `F_SETFD`s, for `CLOSE_RANGE_CLOEXEC`) each guest fd in
+  range, skipping ours. Re-issuing NR 436 is fatal on Android below
+  API 34 (sigsys-handler.md §"Never emit a syscall newer than the oldest
+  Android policy").
+- `getdents64` on `/proc/<pid>/fd` and `/proc/<pid>/task/<tid>/fd` hides
+  reserved fds, which is what lets glibc's `closefrom` fallback loop
+  terminate.
+- A number tawcroot stops using leaves the table before its fd is
+  closed (`tawcroot_fd_forget_reserved`), or we would lie about a
+  recycled guest descriptor.
 
-- Place all tawcroot-owned fds at or above a high base during init
-  (`TAWCROOT_RESERVED_FD_BASE` via `fcntl(F_DUPFD_CLOEXEC, base)`) and
-  record the numbers in `tawcroot_reserved_fds[]`. The base is a
-  placement floor and a BPF fast-path floor, **not** a range we own:
-  the guest legitimately holds fds above it once it opens more than a
-  thousand, so every decision is an exact membership test. The two sets
-  stay disjoint for free — the kernel never hands out an fd number that
-  is already open.
-- Trap fd-control syscalls that can affect arbitrary fd numbers:
-  `close`, `close_range`, `dup`, `dup2`, `dup3`, `fcntl`, and
-  `pidfd_getfd` if present. Guest operations targeting internal fds
-  must behave as if the fd does not exist (`-EBADF`) unless the call is
-  issued by tawcroot itself through `tawcroot_raw_syscall()`.
-- `close_range` is **emulated**, never re-issued: the handler walks
-  `/proc/self/fd` with `getdents64` and closes (or `F_SETFD`s, for
-  `CLOSE_RANGE_CLOEXEC`) each guest fd in range, skipping the reserved
-  ones. Re-issuing NR 436 from the handler is fatal on Android below
-  API 34 — see "Never emit a syscall newer than the oldest Android
-  policy" in [sigsys-handler.md](sigsys-handler.md). Earlier shapes
-  split the range around the reserved fds (still one raw 436 per gap)
-  or truncated `last` at the base, which silently left the guest's own
-  high fds open.
-- `dup2`/`dup3` reject an explicit `newfd` that names a reserved fd
-  (`-EBADF`); `fcntl(F_DUPFD*)` needs no guard at all, since the kernel
-  only ever returns a free number.
-- A number tawcroot stops using must leave the table before its fd is
-  closed, or we would end up lying about a recycled guest descriptor.
-- Hide internal fds from `/proc/self/fd` and `/proc/self/fdinfo` views
-  when we add proc synthesis. Until then, tests must at least cover
-  that opening or closing internal fd numbers from the guest fails
-  harmlessly and does not break later path translation.
+This is a correctness requirement: a shell that runs
+`close_range(3, ~0U, 0)` must not destroy the rootfs fd under the next
+translated `openat`.
 
-The guest fd-provenance table is the one MVP exception to the
-"globals are immutable" simplification. It must be a fixed-size,
-handler-safe table updated only by trapped fd-creating / fd-destroying
-syscalls, with atomic slot publication or another lock-free scheme.
-Do not put cleat/STC containers or malloc-backed maps on this path.
+**Re-exec state handoff.** The exec handler writes the request into a
+non-CLOEXEC memfd (`include/exec_state.h`): a fixed versioned header,
+then a string pool with the exec path, the final argv and envp back to
+back (regions, so nothing caps argc/envc), and the extras — rootfs and
+store host paths, every bind (src, dst, ro), the `/dev/shm` table, the
+virtual identity, the probed ELF fd, and the guest's signal mask with
+SIGSYS as a shadow bit. Writer and reader are the same binary, so there
+is no back-compat; bump the version on any change.
 
-This is a correctness requirement, not hardening theatre: a shell or
-language runtime that runs `close_range(3, ~0U, 0)` must not destroy the
-rootfs fd out from under the next translated `openat`.
+The re-exec argv is `[t0, "--exec-child", "<fd>", t1, t2, ...]`: the
+title pieces `tN` size the kernel arg region to exactly the guest's
+NUL-joined argv, so the loader can overwrite it in place before the jump
+and `/proc/<pid>/cmdline` (and `comm`, via `PR_SET_NAME`) are
+kernel-truthful (`include/proctitle.h`). `classify_entry` only reads
+`argv[1]`/`argv[2]`. The re-exec envp is the guest's envp (pointers into
+the state), so `/proc/<pid>/environ` shows the guest environment; the
+state copy is what the loader puts on the guest stack.
 
-**Re-exec state handoff.** The one exception to the `O_CLOEXEC`
-rule is a short-lived `exec_state_fd`, created by the `execve`
-handler immediately before re-execing tawcroot. It is passed as the
-positional argv slot after `--exec-child` (i.e. `argv[2]`,
-formatted as a decimal integer), intentionally *without*
-`FD_CLOEXEC` for that one host exec. The re-exec's argv is
-`[t0, "--exec-child", "<fd>", t1, t2, ...]`: the title strings `tN`
-(placeholder text, each at most `MAX_ARG_STRLEN`) size the kernel arg
-region to exactly the post-shebang NUL-joined guest argv, so the
-loader can overwrite it in place right before the jump, making
-`/proc/<pid>/cmdline` (and, via `PR_SET_NAME`, `comm`)
-kernel-truthful for every guest process at any length — see
-`include/proctitle.h`. Entry classification only reads
-`argv[1]`/`argv[2]`. `--exec-child` reads it through
-`tawcroot_raw_syscall()`, reconstructs process state, then closes it
-before manually jumping to guest code. The fd is never visible to the
-guest.
-
-State format is versioned and length-prefixed binary, not ad-hoc
-string parsing (`include/exec_state.h`): a small fixed header, then a
-string pool of the path, the argv strings back to back, the envp
-strings back to back, and the extras. argv/envp are stored as regions
-(offset, byte length, count) rather than per-string offsets, so
-nothing caps argc/envc; readers rebuild pointers by walking the NULs.
-It contains:
-
-- rootfs host path;
-- bind specs (`src` host path, `dst` guest path), in original order;
-- current-root state (empty today; future nested `chroot` adds an
-  inner-root prefix) and an optional guest-cwd hint for diagnostics;
-- tawcroot flags such as debug logging;
-- guest-requested exec path and `argv` strings.
-
-The guest `envp` IS copied into the state fd (it's what the loader
-puts on the synthesized guest stack), and the handler ALSO passes it
-as the `execveat()` envp — pointers into the mmap'd state — so the
-kernel-built env region (`/proc/<pid>/environ`, `ps e`) shows the
-guest environment rather than nothing. Both views come from the same
-serialized bytes, so they agree; the state is authoritative. The
-re-exec'd tawcroot treats that environment purely as guest payload;
-`--exec-child` does not read internal config from it.
-
-Preferred implementation is `memfd_create("tawcroot-exec-state",
-MFD_CLOEXEC)` followed by clearing `FD_CLOEXEC` only on the fd passed
-to `execveat`. If `memfd_create` is unavailable or blocked on a
-target, fall back to a pre-opened app-cache directory fd plus
-`openat(O_TMPFILE)` or a pipe only for small smoke tests. Do not
-fall back to environment variables for internal state; preserving the
-guest environment verbatim is part of the contract.
-
-**Environment rule.** `--exec-child` does not consult `environ` for
-tawcroot configuration. Internal state travels through the initial
-CLI or through the positional `<state-fd>` slot of `--exec-child`'s
-argv on re-exec. This makes "envp passes through verbatim"
-practical: the child may enumerate `environ` only to copy the guest
-environment onto the synthesized guest stack, not to interpret
-tawcroot settings.
-
+**Environment rule.** tawcroot never reads its own configuration from
+`environ`. Internal state travels through the initial CLI or the
+exec-state fd, which is what lets the guest environment pass through
+verbatim.
