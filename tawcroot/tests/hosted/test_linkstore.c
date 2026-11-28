@@ -1726,3 +1726,130 @@ ls_test(linkstore_latent_upgrade_reentry_is_bounded)
 	test_true(fd >= 0);
 	test_int_eq(tawcroot_linkstore_state(), TAWCROOT_STORE_READY);
 }
+
+/* ------------------------------------------------------------------ */
+/* Rescue re-runs over half-done mutations                             */
+
+/* The rescue wrapper (rescue.c) re-runs a handler that returned EACCES
+ * at fake root, so every multi-step mutation must roll back before
+ * returning it. Each test fails one rename step EACCES, once, and
+ * checks that the re-run lands exactly one link op. */
+static const char *g_inj_old, *g_inj_new;
+static int g_inj_hits;
+
+static bool ends_with(const char *s, const char *suf)
+{
+	size_t n = strlen(s), m = strlen(suf);
+	return n >= m && strcmp(s + n - m, suf) == 0;
+}
+
+static bool eacces_rename_once_hook(long nr, const long args[6], long *ret)
+{
+	if (nr == TAWC_SYS_linkat) { *ret = TAWC_EPERM; return true; }
+	if (nr != TAWC_SYS_renameat2 || g_inj_hits) return false;
+	if (!ends_with((const char *)args[1], g_inj_old) ||
+	    !ends_with((const char *)args[3], g_inj_new))
+		return false;
+	g_inj_hits++;
+	*ret = TAWC_EACCES;
+	return true;
+}
+
+static void inject_rename_eacces(const char *old_suffix,
+				 const char *new_suffix)
+{
+	g_inj_old = old_suffix;
+	g_inj_new = new_suffix;
+	g_inj_hits = 0;
+	tawcroot_test_raw_hook = eacces_rename_once_hook;
+}
+
+/* No staged names, no journal, `entries` in link/ (objects + counts). */
+static void check_store_quiet(TestCtx *test_ctx, int entries)
+{
+	char p[4400];
+	snprintf(p, sizeof p, "%s/work", g_store);
+	test_int_eq(rh_count_dir_entries(p), 0);
+	snprintf(p, sizeof p, "%s/intent", g_store);
+	test_int_eq(access(p, F_OK), -1);
+	test_int_eq(store_link_entries(), entries);
+}
+
+static void check_nlink(TestCtx *test_ctx, const char *gpath, long want)
+{
+	struct stat st;
+	test_int_eq(lstat_guest(gpath, &st), 0);
+	test_true(S_ISREG(st.st_mode));
+	test_int_eq((long)st.st_nlink, want);
+}
+
+ls_test(linkstore_rescue_rerun_new_dst_publish)
+{
+	write_file(test_ctx, "/run/f", "x\n");
+	inject_rename_eacces(".dst", "run/l1");
+	test_int_eq(th_sys(TAWC_SYS_linkat, AT_FDCWD, "/run/f", AT_FDCWD,
+			   "/run/l1", 0, 0), 0);
+	tawcroot_test_raw_hook = NULL;
+	test_int_eq(g_inj_hits, 1);
+	check_nlink(test_ctx, "/run/f", 2);
+	check_nlink(test_ctx, "/run/l1", 2);
+	check_store_quiet(test_ctx, 2);
+}
+
+ls_test(linkstore_rescue_rerun_new_object_rename)
+{
+	write_file(test_ctx, "/run/f", "x\n");
+	inject_rename_eacces("run/f", "");
+	test_int_eq(th_sys(TAWC_SYS_linkat, AT_FDCWD, "/run/f", AT_FDCWD,
+			   "/run/l1", 0, 0), 0);
+	tawcroot_test_raw_hook = NULL;
+	test_int_eq(g_inj_hits, 1);
+	check_nlink(test_ctx, "/run/f", 2);
+	check_nlink(test_ctx, "/run/l1", 2);
+	check_content(test_ctx, "/run/l1", "x\n");
+	check_store_quiet(test_ctx, 2);
+}
+
+ls_test(linkstore_rescue_rerun_add_publish)
+{
+	write_file(test_ctx, "/run/f", "x\n");
+	make_pair(test_ctx, "/run/f", "/run/l1");
+	inject_rename_eacces(".add", "run/l2");
+	test_int_eq(th_sys(TAWC_SYS_linkat, AT_FDCWD, "/run/f", AT_FDCWD,
+			   "/run/l2", 0, 0), 0);
+	tawcroot_test_raw_hook = NULL;
+	test_int_eq(g_inj_hits, 1);
+	check_nlink(test_ctx, "/run/f", 3);
+	check_nlink(test_ctx, "/run/l2", 3);
+	check_store_quiet(test_ctx, 2);
+}
+
+ls_test(linkstore_rescue_rerun_del_park)
+{
+	write_file(test_ctx, "/run/f", "x\n");
+	make_pair(test_ctx, "/run/f", "/run/l1");
+	inject_rename_eacces("run/l1", ".del");
+	test_int_eq(th_sys(TAWC_SYS_unlinkat, AT_FDCWD, "/run/l1", 0, 0, 0,
+			   0), 0);
+	tawcroot_test_raw_hook = NULL;
+	test_int_eq(g_inj_hits, 1);
+	check_nlink(test_ctx, "/run/f", 1);
+	struct stat st;
+	test_int_eq(lstat_guest("/run/l1", &st), TAWC_ENOENT);
+	check_store_quiet(test_ctx, 2);
+}
+
+ls_test(linkstore_rescue_rerun_clobber)
+{
+	write_file(test_ctx, "/run/f", "x\n");
+	write_file(test_ctx, "/run/g", "g\n");
+	make_pair(test_ctx, "/run/f", "/run/l1");
+	inject_rename_eacces("run/g", "run/l1");
+	test_int_eq(th_sys(TAWC_SYS_renameat2, AT_FDCWD, "/run/g", AT_FDCWD,
+			   "/run/l1", 0, 0), 0);
+	tawcroot_test_raw_hook = NULL;
+	test_int_eq(g_inj_hits, 1);
+	check_nlink(test_ctx, "/run/f", 1);
+	check_content(test_ctx, "/run/l1", "g\n");
+	check_store_quiet(test_ctx, 2);
+}
