@@ -104,10 +104,16 @@ one.
   private real netlink socket; only a refused `RTM_GETLINK` is
   synthesized (from SIOCGIFNAME/FLAGS/MTU; no MAC). Replies are queued
   before the send returns, repacked into page-sized datagrams, and come
-  from a peer whose name reads back as a kernel `sockaddr_nl`; only
-  `nl_family` reads AF_UNIX. Gaps: no multicast (`ip monitor` fails),
-  SOL_NETLINK setsockopts fail EOPNOTSUPP, write()/writev() on the stub
-  are untrapped. Tests: hosted `test_rtnl_emu`,
+  from a per-process writer whose name reads back as a kernel
+  `sockaddr_nl`; only `nl_family` reads AF_UNIX. The stub is connected
+  to that writer, which lifts the receiver's `max_dgram_qlen` limit (10
+  on pre-6.5 kernels), so a reply is bounded by the writer's send
+  buffer. The writer is an unreserved socket fd in the guest's table,
+  one of only 255 writer names per network namespace; an exec (or the
+  guest closing it) makes the stub reconnect, which drops unread
+  replies. Gaps: no multicast (`ip monitor` fails), SOL_NETLINK
+  setsockopts fail EOPNOTSUPP, write()/writev() on the stub are
+  untrapped (EPIPE). Tests: hosted `test_rtnl_emu`,
   `test_prodenv_rtnl_interface_enumeration`.
 - **Netdevice "get" ioctls retry on an inet socket.** Android allows
   SIOCGIF* only on inet sockets and glibc's `if_indextoname()` uses an

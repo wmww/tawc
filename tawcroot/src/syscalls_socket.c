@@ -514,13 +514,16 @@ static long handle_connect(const tawcroot_syscall_args *args, ucontext_t *uc)
 	return rv;
 }
 
-/* A send on an rtnl stub fails natively (ENOTCONN without an address,
- * EINVAL with a sockaddr_nl); rtnl_emu answers it instead. Only failed
- * sends get here, so the hot path pays nothing. */
+/* A send on an rtnl stub fails natively: EINVAL with a sockaddr_nl;
+ * without an address ENOTCONN, EPIPE once connected to rtnl_emu's
+ * writer (SHUT_RD), ECONNREFUSED if that writer is gone. rtnl_emu
+ * answers it instead. Only failed sends get here, so the hot path pays
+ * nothing. */
 static long rtnl_send_fallback(int fd, long rv,
 			       const struct tawc_rtnl_iov *iov, size_t n)
 {
-	if ((rv != TAWC_ENOTCONN && rv != TAWC_EINVAL) ||
+	if ((rv != TAWC_ENOTCONN && rv != TAWC_EINVAL && rv != TAWC_EPIPE &&
+	     rv != TAWC_ECONNREFUSED) ||
 	    !tawcroot_stub_fd_is(TAWC_STUB_RTNL, fd))
 		return rv;
 	return tawcroot_rtnl_send(fd, iov, n);
@@ -682,12 +685,17 @@ static long getname_with_reverse(int nr, long a, long guest_addr_l,
 	 * fails the whole monitor if the call errors. Report the address
 	 * an autobound netlink socket would have (port id = pid, no
 	 * multicast groups). */
-	if (nr == TAWC_SYS_getsockname &&
-	    tawcroot_stub_name_is(0, &kbuf.un, kern_len)) {
+	int nl_shape = nr == TAWC_SYS_getsockname &&
+		       tawcroot_stub_name_is(0, &kbuf.un, kern_len);
+	/* An rtnl stub's peer is rtnl_emu's writer; a netlink socket's
+	 * is the kernel, port 0. */
+	int nl_peer = nr == TAWC_SYS_getpeername &&
+		      tawcroot_stub_fd_is(TAWC_STUB_RTNL, (int)a);
+	if (nl_shape || nl_peer) {
 		struct tawc_sockaddr_nl nl;
 		memset(&nl, 0, sizeof nl);
 		nl.nl_family = AF_NETLINK_FAMILY;
-		nl.nl_pid = tawcroot_rtnl_port_id();
+		if (nl_shape) nl.nl_pid = tawcroot_rtnl_port_id();
 		memcpy(&kbuf, &nl, sizeof nl);
 		kern_len = (long)sizeof nl;
 	} else {

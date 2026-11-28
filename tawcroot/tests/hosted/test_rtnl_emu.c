@@ -18,6 +18,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #include "hosted.h"
@@ -270,7 +271,7 @@ test(hosted_rtnl_getlink_by_index_synthesized)
 
 /* Requests the kernel allows are relayed, not synthesized: a GETLINK
  * where only bind is denied carries the real IFLA_ADDRESS; a GETADDR
- * dump sent libtorrent-style (plain send) arrives intact; a kernel
+ * dump sent libtorrent-style (plain send, EPIPE natively) arrives intact; a kernel
  * error comes back as the kernel's NLMSG_ERROR. */
 test(hosted_rtnl_relay)
 {
@@ -287,6 +288,16 @@ test(hosted_rtnl_relay)
 	test_true(r.lo_has_mac);
 	test_false(r.bad_pid);
 	test_false(r.bad_src);
+
+	/* The stub is now connected to the writer; its peer reads as the
+	 * kernel's. */
+	struct sockaddr_nl peer;
+	memset(&peer, 0xff, sizeof peer);
+	unsigned int plen = sizeof peer;
+	test_int_eq(th_sys(TAWC_SYS_getpeername, fd, &peer, &plen, 0, 0, 0), 0);
+	test_int_eq(plen, sizeof peer);
+	test_int_eq(peer.nl_family, AF_NETLINK);
+	test_int_eq(peer.nl_pid, 0);
 
 	struct {
 		struct nlmsghdr  h;
@@ -335,44 +346,84 @@ test(hosted_rtnl_relay)
 
 /* A long dump the kernel sends in big datagrams (its dump skbs grow to
  * our 64 KiB recv size) must reach the guest in datagrams a page-sized
- * reader takes whole: glibc's getifaddrs fails on MSG_TRUNC. */
-#define BIG_MSGS 200
-static int      big_phase;
+ * reader takes whole (glibc's getifaddrs fails on MSG_TRUNC), however
+ * many that takes. The hook plays the kernel's datagram queue limit at
+ * Android's net.unix.max_dgram_qlen (10): a full receiver queue makes
+ * the send EAGAIN unless the receiver is connected to the sender. */
+#define BIG_QLEN 10
+static int      big_phase, big_phases, big_per_phase;
+static size_t   big_len;
 static uint32_t big_seq;
+static int      big_stub = -1;
+static int      big_queued;
+
+static bool same_name(int a_fd, int a_peer, int b_fd)
+{
+	struct sockaddr_un a, b;
+	socklen_t al = sizeof a, bl = sizeof b;
+	if ((a_peer ? getpeername(a_fd, (void *)&a, &al)
+		    : getsockname(a_fd, (void *)&a, &al)) != 0 ||
+	    getsockname(b_fd, (void *)&b, &bl) != 0)
+		return false;
+	return al == bl && memcmp(&a, &b, al) == 0;
+}
 
 static bool big_dump_hook(long nr, const long args[6], long *ret)
 {
 	if (android_policy_hook(nr, args, ret)) return true;
 	if (nr == TAWC_SYS_sendto && is_netlink_fd(args[0])) {
 		big_seq = ((const struct nlmsghdr *)args[1])->nlmsg_seq;
-		big_phase = 1;
+		big_phase = 0;
 		*ret = args[2];
 		return true;
 	}
+	if (nr == TAWC_SYS_sendto && args[4] && big_stub >= 0 &&
+	    (int)args[0] != big_stub && !is_netlink_fd(args[0])) {
+		struct sockaddr_un st;
+		socklen_t sl = sizeof st;
+		if (getsockname(big_stub, (void *)&st, &sl) == 0 &&
+		    (socklen_t)args[5] == sl &&
+		    memcmp((const void *)args[4], &st, sl) == 0 &&
+		    !same_name(big_stub, 1, (int)args[0]) &&
+		    ++big_queued > BIG_QLEN + 1) {
+			*ret = -EAGAIN;
+			return true;
+		}
+		return false;
+	}
 	if (nr != TAWC_SYS_recvfrom || !is_netlink_fd(args[0])) return false;
 	char *buf = (char *)args[1];
-	size_t off = 0, n = big_phase == 1 ? BIG_MSGS : 1;
+	int last = big_phase == big_phases;
+	size_t off = 0, n = last ? 1 : (size_t)big_per_phase;
 	for (size_t i = 0; i < n; i++) {
 		struct nlmsghdr *h = (struct nlmsghdr *)(buf + off);
-		size_t len = big_phase == 1 ? 100 : NLMSG_LENGTH(4);
+		size_t len = last ? NLMSG_LENGTH(4) : big_len;
 		memset(h, 0, len);
 		h->nlmsg_len = (uint32_t)len;
-		h->nlmsg_type = big_phase == 1 ? RTM_NEWADDR : NLMSG_DONE;
+		h->nlmsg_type = last ? NLMSG_DONE : RTM_NEWADDR;
 		h->nlmsg_flags = NLM_F_MULTI;
 		h->nlmsg_seq = big_seq;
 		off += NLMSG_ALIGN(len);
 	}
-	big_phase = 2;
+	big_phase++;
 	*ret = (long)off;
 	return true;
 }
 
-test(hosted_rtnl_relay_rechunks_big_datagrams)
+/* Relay a dump of `phases` kernel datagrams of `per` messages of `len`
+ * bytes, then read it like getifaddrs: a 4 KiB buffer to NLMSG_DONE. */
+static void big_dump(TestCtx *test_ctx, int phases, int per, size_t len,
+		     size_t rbuf)
 {
 	th_view v;
 	th_setup(&v, "rtnl-big");
 	android_on(0);
 	long fd = nl_socket(test_ctx, SOCK_RAW);
+	big_stub = (int)fd;
+	big_queued = 0;
+	big_phases = phases;
+	big_per_phase = per;
+	big_len = len;
 	tawcroot_test_raw_hook = big_dump_hook;
 
 	struct {
@@ -388,13 +439,16 @@ test(hosted_rtnl_relay_rechunks_big_datagrams)
 	test_int_eq(th_sys(TAWC_SYS_sendto, fd, &rq, rq.h.nlmsg_len, 0,
 			   &k, sizeof k), (long)rq.h.nlmsg_len);
 	tawcroot_test_raw_hook = android_policy_hook;
+	big_stub = -1;
 
 	int msgs = 0, done = 0;
 	static char buf[65536];
-	for (;;) {
-		ssize_t n = recv((int)fd, buf, sizeof buf, MSG_DONTWAIT);
+	while (!done) {
+		struct iovec iov = { buf, rbuf };
+		struct msghdr mh = { .msg_iov = &iov, .msg_iovlen = 1 };
+		ssize_t n = recvmsg((int)fd, &mh, MSG_DONTWAIT);
 		if (n <= 0) break;
-		test_true(n <= 4096);
+		test_false(mh.msg_flags & MSG_TRUNC);
 		int left = (int)n;
 		for (struct nlmsghdr *h = (struct nlmsghdr *)buf;
 		     NLMSG_OK(h, left); h = NLMSG_NEXT(h, left)) {
@@ -402,10 +456,22 @@ test(hosted_rtnl_relay_rechunks_big_datagrams)
 			if (h->nlmsg_type == NLMSG_DONE) done = 1;
 		}
 	}
-	test_int_eq(msgs, BIG_MSGS);
+	test_int_eq(msgs, phases * per);
 	test_true(done);
 
 	close((int)fd);
 	android_off();
 	th_teardown(&v);
+}
+
+/* 200 KiB in 50 KiB kernel datagrams: about 60 guest datagrams. */
+test(hosted_rtnl_relay_rechunks_big_datagrams)
+{
+	big_dump(test_ctx, 4, 50, 1000, 4096);
+}
+
+/* One kernel message past the 32 KiB repack buffer passes alone. */
+test(hosted_rtnl_relay_passes_oversized_message)
+{
+	big_dump(test_ctx, 1, 1, 40 * 1024, 65536);
 }

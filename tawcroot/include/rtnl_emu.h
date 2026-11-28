@@ -37,7 +37,7 @@ int tawcroot_stub_fd_is(const char *tag, int fd);
  * app domain), probed once. */
 int tawcroot_rtnl_denied(void);
 
-/* Forget the probe result. Test teardown only. */
+/* Forget the probe result and close the writer. Test teardown only. */
 void tawcroot_rtnl_reset(void);
 
 /* Handle the datagram the guest sent on stub `fd`, gathered from

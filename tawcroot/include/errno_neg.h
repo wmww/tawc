@@ -39,6 +39,7 @@
 #define TAWC_EMFILE        (-24)
 #define TAWC_ENOSPC        (-28)
 #define TAWC_EROFS         (-30)
+#define TAWC_EPIPE         (-32)
 #define TAWC_ERANGE        (-34)
 #define TAWC_ENAMETOOLONG  (-36)
 #define TAWC_ENOSYS        (-38)
@@ -48,6 +49,7 @@
 #define TAWC_EPROTONOSUPPORT (-93)
 #define TAWC_EADDRINUSE    (-98)
 #define TAWC_ENOTCONN      (-107)
+#define TAWC_ECONNREFUSED  (-111)
 
 /* Compile-time guard against the previous positive-valued convention
  * silently coming back. If a future edit defines `TAWC_EINVAL` as `22`,
