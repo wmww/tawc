@@ -87,8 +87,10 @@ form and keep behaving as plain symlinks; no migration.
   object, so a crash can leave a sidecar-less object (leak) but never a
   stale sidecar for a recycled inode.
 - Kill-matrix coverage: `tests/hosted/test_linkstore_kill.c` kills every
-  mutation before every k-th syscall, re-runs recovery (also killed at
-  every j), and interleaves lock-free guest renames.
+  mutation before each of its syscalls that can change on-disk state
+  (killing before a read-only one leaves the same disk), re-runs
+  recovery (also killed at every point) or a session start, and
+  interleaves lock-free guest renames.
 
 ## O_TMPFILE
 
