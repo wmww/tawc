@@ -211,21 +211,13 @@ long tawc_loader_read_interp(int fd, const struct tawc_loader_image *img,
                              char *out_path, size_t out_cap)
 {
 	if (!img->interp_present) return TAWC_ENOENT;
-	if (img->interp_size == 0) return TAWC_EINVAL;
-	if (img->interp_size > out_cap) return TAWC_ERANGE;
-
+	if (img->interp_size > out_cap) return TAWC_ENOEXEC;
 	long n = tawc_pread64(fd, out_path, img->interp_size,
 	                      (long)img->interp_offset);
 	if (n < 0) return n;
-	if ((uint64_t)n != img->interp_size) return TAWC_EINVAL;
-	/* PT_INTERP includes a trailing NUL; sanity-check that it does and
-	 * also defensively NUL-terminate at out_cap-1 in case the binary
-	 * lies. */
-	if (out_path[img->interp_size - 1] != '\0') {
-		if (img->interp_size < out_cap)
-			out_path[img->interp_size] = '\0';
-		else
-			out_path[out_cap - 1] = '\0';
-	}
+	/* binfmt_elf: a short read or a missing trailing NUL is ENOEXEC. */
+	if ((uint64_t)n != img->interp_size ||
+	    out_path[img->interp_size - 1] != '\0')
+		return TAWC_ENOEXEC;
 	return 0;
 }

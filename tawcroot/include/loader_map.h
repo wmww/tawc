@@ -62,9 +62,9 @@ long tawc_loader_read_image(int fd, size_t page_size, void *pbuf,
 long tawc_loader_map(const struct tawc_loader_image *img, int fd,
                      struct tawc_loader_placement *out);
 
-/* Read PT_INTERP (the ld.so path) from `fd` into `out_path`. 0 with
- * the path NUL-terminated, -ENOENT for a static binary, -errno on I/O
- * or size failure. */
+/* Read PT_INTERP (the ld.so path) from `fd` into `out_path`. 0, or
+ * -ENOENT for a static binary, -ENOEXEC for a malformed or over-long
+ * one, -errno on I/O failure. */
 long tawc_loader_read_interp(int fd, const struct tawc_loader_image *img,
                              char *out_path, size_t out_cap);
 

@@ -144,6 +144,41 @@ static size_t wrong_arch_elf(unsigned char *eh)
 	return 64;
 }
 
+/* A host-machine ET_EXEC with `nloads` PT_LOADs and, when `interp` is
+ * set, a PT_INTERP of `interp_n` bytes of it. Never meant to run. */
+static size_t synth_elf(unsigned char *buf, int nloads, const char *interp,
+                        size_t interp_n)
+{
+	memset(buf, 0, 4096);
+	tawc_elf64_ehdr *eh = (tawc_elf64_ehdr *)buf;
+	memcpy(eh->e_ident, "\x7f" "ELF\x02\x01\x01", 7);
+	eh->e_type = TAWC_ET_EXEC;
+	eh->e_machine = TAWC_EM_HOST;
+	eh->e_version = 1;
+	eh->e_entry = 0x400000;
+	eh->e_phoff = sizeof *eh;
+	eh->e_phentsize = sizeof(tawc_elf64_phdr);
+	eh->e_phnum = (uint16_t)(nloads + (interp ? 1 : 0));
+	tawc_elf64_phdr *ph = (tawc_elf64_phdr *)(buf + sizeof *eh);
+	size_t end = sizeof *eh + eh->e_phnum * sizeof *ph;
+	if (interp) {
+		ph->p_type = TAWC_PT_INTERP;
+		ph->p_offset = end;
+		ph->p_filesz = interp_n;
+		memcpy(buf + end, interp, interp_n);
+		end += interp_n;
+		ph++;
+	}
+	for (int i = 0; i < nloads; i++, ph++) {
+		ph->p_type = TAWC_PT_LOAD;
+		ph->p_flags = 5;  /* R|X */
+		ph->p_vaddr = 0x400000 + (uint64_t)i * 0x10000;
+		ph->p_filesz = ph->p_memsz = 0x100;
+		ph->p_align = 0x1000;
+	}
+	return end;
+}
+
 /* A failed exec must come back as execve(2)'s errno with the caller
  * intact (testhost exits 100 + errno), never as a post-commit loader
  * death: shells key off the errno (ENOEXEC runs `sh file`). */
@@ -155,6 +190,19 @@ test(exec_via_handler_failures_return_kernel_errno)
 	static const char script[] = "#!/bin/sh\n";
 	static const char badinterp[] = "#!/no/such/interpreter/here\necho\n";
 	static const char nointerp[] = "#!\n";
+	static unsigned char no_ld[4096], loads17[4096], unterm[4096];
+	static unsigned char text_ld[4096];
+	static const char missing[] = "/no/such/ld.so";
+	size_t no_ld_n = synth_elf(no_ld, 1, missing, sizeof missing);
+	size_t loads17_n = synth_elf(loads17, 17, NULL, 0);
+	size_t unterm_n = synth_elf(unterm, 1, missing, sizeof missing - 1);
+	/* PT_INTERP naming a text file. */
+	const char *tp = make_exec_file("textld", text);
+	test_true(tp != NULL);
+	static char text_ld_path[256];
+	snprintf(text_ld_path, sizeof text_ld_path, "%s", tp);
+	size_t text_ld_n = synth_elf(text_ld, 1, text_ld_path,
+	                             strlen(text_ld_path) + 1);
 	const struct {
 		const char *name;   /* temp file suffix, or an absolute path */
 		const void *data;
@@ -169,6 +217,12 @@ test(exec_via_handler_failures_return_kernel_errno)
 		{ "xarch", xarch, xarch_n, 0755, ENOEXEC },
 		{ "badinterp", badinterp, sizeof badinterp - 1, 0755, ENOENT },
 		{ "nointerp", nointerp, sizeof nointerp - 1, 0755, ENOEXEC },
+		/* binfmt_elf's checks, before the point of no return. */
+		{ "no_ld", no_ld, no_ld_n, 0755, ENOENT },
+		{ "unterm_interp", unterm, unterm_n, 0755, ENOEXEC },
+		{ "text_ld", text_ld, text_ld_n, 0755, ENOEXEC },
+		/* Over the loader's PT_LOAD cap (the kernel has none). */
+		{ "loads17", loads17, loads17_n, 0755, ENOEXEC },
 	};
 	for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
 		const char *p = cases[i].name;
@@ -180,6 +234,7 @@ test(exec_via_handler_failures_return_kernel_errno)
 		test_int_eq(run(args), 100 + cases[i].err);
 		if (cases[i].name[0] != '/') (void)unlink(p);
 	}
+	(void)unlink(text_ld_path);
 }
 
 test(exec_via_handler_sets_comm_and_cmdline)

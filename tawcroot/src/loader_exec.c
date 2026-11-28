@@ -274,7 +274,7 @@ void tawcroot_loader_exec(const struct tawc_loader_exec_args *args)
 	uintptr_t at_base = 0;
 	uintptr_t entry   = bin_pl.entry;
 	if (bin_img.interp_present) {
-		char interp_path[256];
+		char interp_path[TAWC_LDR_PATH_MAX];
 		/* Read PT_INTERP from bin_fd BEFORE closing it. */
 		if (tawc_loader_read_interp((int)bin_fd, &bin_img, interp_path,
 		                            sizeof interp_path) != 0)

@@ -203,8 +203,9 @@ long tawc_loader_parse_phdrs(const void *phdr_buf, size_t phdr_buf_len,
 			break;
 		}
 		case TAWC_PT_INTERP:
-			if (ph->p_filesz == 0 || ph->p_filesz > 4096)
-				return TAWC_EINVAL;
+			/* binfmt_elf: 2..PATH_MAX bytes, NUL included. */
+			if (ph->p_filesz < 2 || ph->p_filesz > 4096)
+				return TAWC_ENOEXEC;
 			img->interp_present = 1;
 			img->interp_offset  = ph->p_offset;
 			img->interp_size    = ph->p_filesz;

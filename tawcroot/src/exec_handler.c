@@ -59,6 +59,8 @@ struct exec_scratch {
 	struct tawc_guest_reader ptr_reader;
 	struct tawc_guest_reader str_reader;
 	struct tawc_loader_image img;
+	uint8_t pbuf[TAWC_LOADER_PHDR_MAX];
+	char interp[EXEC_PATH_MAX];
 	char shebang[TAWC_SHEBANG_MAX_DEPTH + 1][TAWC_SHEBANG_BUF];
 	const char   *bind_src[TAWCROOT_MAX_BINDS];
 	const char   *bind_dst[TAWCROOT_MAX_BINDS];
@@ -111,31 +113,67 @@ static long exec_open(const char *path)
 }
 
 /* execve(2)'s file checks: non-regular files (directories included)
- * and files with no execute bit at all are EACCES. */
-static long probe_check_executable(int fd)
+ * and, with `need_x`, files with no execute bit at all are EACCES. */
+static long check_regular(int fd, int need_x)
 {
 	struct statx stx;
 	long sr = tawc_statx(fd, "", AT_EMPTY_PATH, STATX_TYPE | STATX_MODE,
 	                     &stx);
 	if (sr < 0) return sr;
 	if (!S_ISREG(stx.stx_mode)) return TAWC_EACCES;
-	if ((stx.stx_mode & (S_IXUSR | S_IXGRP | S_IXOTH)) == 0)
+	if (need_x && (stx.stx_mode & (S_IXUSR | S_IXGRP | S_IXOTH)) == 0)
 		return TAWC_EACCES;
 	return 0;
 }
 
-/* The file must be an ET_EXEC/ET_DYN ELF for this machine, else
- * ENOEXEC (a shell then falls back to `sh file`). */
-static long classify_elf(int fd, struct tawc_loader_image *img)
+static long probe_check_executable(int fd)
 {
-	uint8_t ebuf[sizeof(tawc_elf64_ehdr)];
-	long n = tawc_pread64(fd, ebuf, sizeof ebuf, 0);
-	if (n != (long)sizeof ebuf) return TAWC_ENOEXEC;
-	if (tawc_loader_parse_ehdr(ebuf, sizeof ebuf, img) != 0)
-		return TAWC_ENOEXEC;
-	/* The parser takes both machines; running one is our call. */
-	if (img->e_machine != TAWC_EM_HOST) return TAWC_ENOEXEC;
-	return 0;
+	return check_regular(fd, 1);
+}
+
+/* A noexec mount is EACCES (path_noexec), not a PROT_EXEC mmap
+ * failure after commit. Applied to what the loader maps; scripts
+ * are only read. */
+static long check_exec_mount(int fd)
+{
+	struct {
+		long f_type, f_bsize, f_blocks, f_bfree, f_bavail, f_files;
+		long f_ffree;
+		int  f_fsid[2];
+		long f_namelen, f_frsize, f_flags, f_spare[4];
+	} sfs;
+	long r = TAWC_RAW(TAWC_SYS_fstatfs, fd, (long)&sfs, 0, 0, 0, 0);
+	if (r < 0) return 0;  /* no answer: let the mmap decide */
+	return (sfs.f_flags & 8 /* ST_NOEXEC */) ? TAWC_EACCES : 0;
+}
+
+/* Read `fd` as an ELF the loader can map for this machine. */
+static long probe_elf(struct exec_scratch *s, int fd)
+{
+	long r = tawc_loader_read_image(fd, tawcroot_host_page_size(),
+	                                s->pbuf, &s->img);
+	if (r < 0 || s->img.e_machine != TAWC_EM_HOST) return TAWC_ENOEXEC;
+	return check_exec_mount(fd);
+}
+
+/* The file must be an ELF the loader can run, with its PT_INTERP, as
+ * binfmt_elf would check them: bad headers are ENOEXEC (a shell then
+ * falls back to `sh file`), a missing ld.so is ENOENT. */
+static long classify_elf(struct exec_scratch *s, int fd)
+{
+	long r = probe_elf(s, fd);
+	if (r < 0 || !s->img.interp_present) return r;
+	r = tawc_loader_read_interp(fd, &s->img, s->interp, sizeof s->interp);
+	if (r < 0) return r;
+	long ld = exec_open(s->interp);
+	if (ld < 0) return ld;
+	r = check_regular((int)ld, 0);
+	if (r == 0) r = probe_elf(s, (int)ld);
+	/* The loader maps ld.so as a plain ET_DYN. */
+	if (r == 0 && (s->img.e_type != TAWC_ET_DYN || s->img.interp_present))
+		r = TAWC_ENOEXEC;
+	tawc_close((int)ld);
+	return r;
 }
 
 /* Shebang accounting for classify_loadable. binfmt_script drops
@@ -163,7 +201,7 @@ static long classify_loadable(struct exec_scratch *s, int fd, int depth,
 	long n = tawc_pread64(fd, magic, 2, 0);
 	if (n < 0) return n;
 	if (n < 2 || !(magic[0] == '#' && magic[1] == '!'))
-		return classify_elf(fd, &s->img);
+		return classify_elf(s, fd);
 
 	const char *interp;
 	const char *sarg;
