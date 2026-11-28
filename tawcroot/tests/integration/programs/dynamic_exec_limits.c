@@ -379,6 +379,8 @@ static void report(void)
 	         (rlim_t)vm_size() + 48 * MiB);
 	/* And under one already below the caller's size (native exec
 	 * needs no room in the old mm): glycin's, before it spawns bwrap. */
+	/* tawcroot's own image and the guest stack fit a small one. */
+	try_exec("exec_as_16m", self, plain, noenv, 8 * MiB, 16 * MiB);
 	try_exec("glycin_as", self, plain, noenv, 8 * MiB, AS_GLYCIN);
 	char *gcmd[] = { "x", "cmdline", filled(100000, 'g'),
 	                 filled(100000, 'h'), filled(100000, 'i'), NULL };

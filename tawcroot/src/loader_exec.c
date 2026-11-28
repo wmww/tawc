@@ -46,6 +46,28 @@ TAWCROOT_FRAME_CAP_EXEMPT
 static const struct tawc_loader_aux_entry *g_host_auxv;
 static size_t g_host_page_size = 4096;
 
+/* Address space left under a finite RLIMIT_AS (0 if unlimited or
+ * unknown): the limit less /proc/self/statm's size. */
+static size_t as_room(void)
+{
+	struct { unsigned long long cur, max; } rl;
+	if (tawc_getrlimit64(9 /* RLIMIT_AS */, &rl) != 0 ||
+	    rl.cur == ~0ULL)
+		return 0;
+	char buf[64];
+	long fd = tawc_openat(-100 /* AT_FDCWD */, "/proc/self/statm",
+	                      02000000 /* O_CLOEXEC */, 0);
+	if (fd < 0) return 0;
+	long n = tawc_read((int)fd, buf, sizeof buf - 1);
+	tawc_close((int)fd);
+	if (n <= 0) return 0;
+	unsigned long long pages = 0;
+	for (long i = 0; i < n && buf[i] >= '0' && buf[i] <= '9'; i++)
+		pages = pages * 10 + (unsigned long long)(buf[i] - '0');
+	unsigned long long used = pages * g_host_page_size;
+	return rl.cur > used ? (size_t)(rl.cur - used) : 0;
+}
+
 void tawcroot_loader_set_host_auxv(const void *auxv)
 {
 	g_host_auxv = (const struct tawc_loader_aux_entry *)auxv;
@@ -141,8 +163,17 @@ void load_and_jump(int fd, const char *exec_path, int argc,
 	 * the argv/envp/auxv block, committed up front (MAP_GROWSDOWN is
 	 * unreliable). Real programs need it: coreutils' wc probes a 256
 	 * KiB stack frame page by page. Untouched pages cost no RSS. */
-	size_t STACK_SZ = 8 * 1024 * 1024 +
-		((tawc_loader_stack_bytes(&in) + PAGE - 1) & ~(PAGE - 1));
+	size_t blk = (tawc_loader_stack_bytes(&in) + PAGE - 1) & ~(PAGE - 1);
+	size_t usable = 8 * 1024 * 1024;
+	/* Under a guest-lowered RLIMIT_AS a native stack could only grow
+	 * so far: take at most half of what is left (the rest is for
+	 * ld.so and the guest), but the kernel's initial 128 KiB. */
+	size_t room = as_room();
+	if (room && room / 2 < usable) {
+		usable = (room / 2) & ~(PAGE - 1);
+		if (usable < 128 * 1024 + PAGE) usable = 128 * 1024 + PAGE;
+	}
+	size_t STACK_SZ = usable + blk;
 	long stack_rv = tawc_mmap((void *)0, STACK_SZ, PROT_RW, MAP_PA, -1, 0);
 	if (tawc_loader_mmap_is_err((uintptr_t)stack_rv)) LOADER_FAIL(70);
 	void *stack = (void *)stack_rv;
