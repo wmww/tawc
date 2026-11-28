@@ -574,7 +574,8 @@ shaped so a missing check can't happen silently:
   `utimensat(fd, NULL/"" + AT_EMPTY_PATH)`, `fchownat` `AT_EMPTY_PATH`,
   `fsetxattr`, `fremovexattr`) check the fd's `/proc/self/fd` link with
   `tawcroot_host_path_in_ro_bind` — stateless, so inherited and
-  SCM_RIGHTS fds are covered. Caveat: it is dst-blind, so a host dir
+  SCM_RIGHTS fds are covered. `AT_FDCWD` with `""` + `AT_EMPTY_PATH`
+  acts on the cwd, like the kernel, and checks the raw `getcwd`. Caveat: it is dst-blind, so a host dir
   bound twice (`:ro` and RW) resolves by longest prefix then bind order.
 - **`/proc` magic links:** `open("/proc/self/fd/<n>", O_RDWR)` would
   re-open a read-only fd writable, and `cwd`/`root` resolve through to

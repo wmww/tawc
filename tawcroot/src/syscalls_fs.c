@@ -225,20 +225,28 @@ long tawcroot_fs_proc_path(struct tawcroot_path_scratch *scratch, int fd,
  * spelled as a path, the kernel refuses writes through read-only fds;
  * what is left is metadata writes through an fd opened read-only from
  * an RO bind. The verdict is the fd's /proc link against the RO bind
- * srcs, so inherited and SCM_RIGHTS fds are covered too.
- * `opath_passes`: callers whose syscall EBADFs an O_PATH fd let the
- * kernel say so. */
+ * srcs, so inherited and SCM_RIGHTS fds are covered too; AT_FDCWD is
+ * the kernel cwd. `opath_passes`: callers whose syscall EBADFs an
+ * O_PATH fd let the kernel say so. */
 int tawcroot_fs_fd_in_ro_bind(int fd, int opath_passes)
 {
 	if (!tawcroot_view_has_ro()) return 0;
-	if (opath_passes) {
+	if (opath_passes && fd != AT_FDCWD) {
 		long fl = tawc_fcntl(fd, F_GETFL, 0);
 		if (fl >= 0 && (fl & O_PATH)) return 0;
 	}
 	TAWCROOT_PATH_SCRATCH_AUTO(scratch);
 	char *hostp = scratch->buf[0];
-	long n = tawcroot_proc_fd_to_host_path(fd, hostp,
-					       TAWCROOT_PATH_SCRATCH_SIZE);
+	long n;
+	if (fd == AT_FDCWD) {
+		/* Counts the NUL; "(unreachable)" isn't absolute. */
+		n = TAWC_RAW(TAWC_SYS_getcwd, (long)hostp,
+			     TAWCROOT_PATH_SCRATCH_SIZE, 0, 0, 0, 0) - 1;
+		if (n <= 0 || hostp[0] != '/') return 0;
+	} else {
+		n = tawcroot_proc_fd_to_host_path(fd, hostp,
+						  TAWCROOT_PATH_SCRATCH_SIZE);
+	}
 	if (n <= 0) return 0;
 	return tawcroot_host_path_in_ro_bind(hostp, (size_t)n);
 }
@@ -677,9 +685,9 @@ static long handle_fchmod(const tawcroot_syscall_args *args, ucontext_t *uc)
 					  0, 0, 0, 0));
 }
 
-/* chown can't work for the app uid, so fake root only checks the
- * target exists (ENOENT stays honest) and reports success; a dropped
- * guest gets the real chown. */
+/* chown can't work for the app uid, so fake root only checks the fd
+ * (EBADF for a closed or O_PATH one, like the kernel's fdget) and
+ * reports success; a dropped guest gets the real chown. */
 static long handle_fchown(const tawcroot_syscall_args *args, ucontext_t *uc)
 {
 	(void)uc;
@@ -689,8 +697,9 @@ static long handle_fchown(const tawcroot_syscall_args *args, ucontext_t *uc)
 	if (tawcroot_identity_euid() != 0)
 		return TAWC_RAW(TAWC_SYS_fchown, fd, args->b, args->c,
 				0, 0, 0);
-	long r = tawc_fcntl(fd, F_GETFD, 0);
-	return r < 0 ? r : 0;
+	long fl = tawc_fcntl(fd, F_GETFL, 0);
+	if (fl < 0) return fl;
+	return (fl & O_PATH) ? TAWC_EBADF : 0;
 }
 
 static long handle_fchownat(const tawcroot_syscall_args *args, ucontext_t *uc)
@@ -754,11 +763,11 @@ static long handle_utimensat(const tawcroot_syscall_args *args,
 	int dirfd = (int)args->a;
 	const char *gpath = (const char *)(uintptr_t)args->b;
 	int flags = (int)args->d;
-	/* NULL path (futimens) or AT_EMPTY_PATH on a real fd: the fd
-	 * itself, which may be an O_PATH fd. Our own "" goes to the kernel,
-	 * never the guest's pointer a sibling thread could rewrite. The
-	 * AT_FDCWD empty path keeps going through translation (cwd RO). */
-	if (!gpath || ((flags & AT_EMPTY_PATH) && dirfd != AT_FDCWD)) {
+	/* NULL path (futimens) or AT_EMPTY_PATH: the fd itself, which may
+	 * be an O_PATH fd, or the cwd for AT_FDCWD. Our own "" goes to the
+	 * kernel, never the guest's pointer a sibling thread could
+	 * rewrite. */
+	if (!gpath || (flags & AT_EMPTY_PATH)) {
 		long empty = tawcroot_fs_path_is_empty(gpath);
 		if (empty < 0) return empty;
 		if (empty) {
