@@ -230,7 +230,7 @@ path must not pay proot's per-syscall stat walk.
   uid): directories lacking `u+rwx` get them; the leaf gets `u+rw`
   only when it is a regular file **and** the syscall actually touches
   the leaf's own permissions (open, truncate, access, chdir, chroot,
-  exec, utimensat, the path xattr calls — the table in
+  exec, utimensat, inotify_add_watch, the path xattr calls — the table in
   `rescue_needs_leaf`). unlink, mkdir, mknod, symlink, link and rename
   need the parent only; widening their leaf is wasted work and the
   by-path restore would then miss, because the name is gone or moved.

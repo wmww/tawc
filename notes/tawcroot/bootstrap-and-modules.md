@@ -97,6 +97,10 @@ those bits (recognisable from the fd alone, so it works in a sandboxed
 child that got the fd over SCM_RIGHTS). Seals are advisory: nothing
 enforces them.
 
+Names are per process tree, not system-wide: only descendants forked
+or exec'd after the `shm_open` see them
+([issue](../../issues/tawcroot-dev-shm-not-shared.md)).
+
 Known low-value fidelity gaps vs. real `/dev/shm` (the
 program-tripping ones — O_RDONLY access mode, per-open file offsets,
 `.`/`..` classification, bogus STATX_SIZE — were fixed by re-opening
