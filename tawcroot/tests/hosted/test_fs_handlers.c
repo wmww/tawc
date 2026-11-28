@@ -1,17 +1,17 @@
-/* Hosted handler-level tests for syscalls_fs.c — the openat/stat/
- * unlink/rename families run in-process under ASan+UBSan against a
- * real tmpdir rootfs. See hosted.h for what this layer covers vs the
- * fork-based layers.
- *
- * Errno expectations mirror kernel semantics; references are the
- * path_oracle tests and `man 2` for each call. */
+/* Hosted tests for the fs handlers (syscalls_fs.c and siblings) against
+ * a real tmpdir rootfs; see hosted.h. Errno expectations are the
+ * kernel's. */
 
 #include <cleat/test.h>
 
 #include <fcntl.h>
+#include <stdio.h>
 #include <string.h>
+#include <sys/inotify.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
+#include <sys/time.h>
+#include <utime.h>
 #include <unistd.h>
 
 #include "hosted.h"
@@ -469,6 +469,79 @@ test(hosted_unlinkat_semantics)
 	th_teardown(&v);
 }
 
+/* truncate never opens the target: a reader-less FIFO would block
+ * forever in the masked handler. */
+test(hosted_truncate_kernel_shapes)
+{
+	th_view v;
+	th_setup(&v, "fs-trunc");
+
+	test_int_eq(th_sys(TAWC_SYS_truncate, "/etc/probe", 4, 0, 0, 0, 0), 0);
+	struct stat st;
+	test_int_eq(th_sys(TAWC_SYS_fstatat, AT_FDCWD, "/etc/probe",
+			   &st, 0, 0, 0), 0);
+	test_int_eq((long)st.st_size, 4);
+	/* Leaf symlinks are followed. */
+	test_int_eq(th_sys(TAWC_SYS_truncate, "/lib/probe.so", 1,
+			   0, 0, 0, 0), 0);
+	test_int_eq(th_sys(TAWC_SYS_fstatat, AT_FDCWD, "/usr/lib/probe.so",
+			   &st, 0, 0, 0), 0);
+	test_int_eq((long)st.st_size, 1);
+
+	test_int_eq(th_sys(TAWC_SYS_mknodat, AT_FDCWD, "/run/fifo",
+			   S_IFIFO | 0600, 0, 0, 0), 0);
+	test_int_eq(th_sys(TAWC_SYS_truncate, "/run/fifo", 0, 0, 0, 0, 0),
+		    TAWC_EINVAL);
+	test_int_eq(th_sys(TAWC_SYS_truncate, "/etc/sub", 0, 0, 0, 0, 0),
+		    TAWC_EISDIR);
+	test_int_eq(th_sys(TAWC_SYS_truncate, "/", 0, 0, 0, 0, 0),
+		    TAWC_EISDIR);
+	test_int_eq(th_sys(TAWC_SYS_truncate, "/etc/probe", -1, 0, 0, 0, 0),
+		    TAWC_EINVAL);
+	test_int_eq(th_sys(TAWC_SYS_truncate, "/etc/nope", 0, 0, 0, 0, 0),
+		    TAWC_ENOENT);
+
+	th_teardown(&v);
+}
+
+/* Operands naming "/" or a bind root get the kernel's own errnos. */
+test(hosted_root_operand_errnos)
+{
+	th_view v;
+	th_setup(&v, "fs-rootop");
+	th_add_bind(&v, "/usr/share/tawc");
+
+	test_int_eq(th_sys(TAWC_SYS_symlinkat, "x", AT_FDCWD, "/", 0, 0, 0),
+		    TAWC_EEXIST);
+	test_int_eq(th_sys(TAWC_SYS_renameat2, AT_FDCWD, "/", AT_FDCWD,
+			   "/run/x", 0, 0), TAWC_EBUSY);
+	test_int_eq(th_sys(TAWC_SYS_renameat, AT_FDCWD, "/", AT_FDCWD,
+			   "/run/x", 0, 0), TAWC_EBUSY);
+	test_int_eq(th_sys(TAWC_SYS_renameat2, AT_FDCWD, "/etc/probe",
+			   AT_FDCWD, "/", 0, 0), TAWC_EBUSY);
+	test_int_eq(th_sys(TAWC_SYS_renameat2, AT_FDCWD, "/etc/probe",
+			   AT_FDCWD, "/", RENAME_NOREPLACE, 0), TAWC_EEXIST);
+	test_int_eq(th_sys(TAWC_SYS_renameat2, AT_FDCWD, "/usr/share/tawc",
+			   AT_FDCWD, "/run/x", 0, 0), TAWC_EBUSY);
+	test_int_eq(th_sys(TAWC_SYS_linkat, AT_FDCWD, "/", AT_FDCWD,
+			   "/run/x", 0, 0), TAWC_EPERM);
+	test_int_eq(th_sys(TAWC_SYS_linkat, AT_FDCWD, "/etc/probe",
+			   AT_FDCWD, "/", 0, 0), TAWC_EEXIST);
+	test_int_eq(th_sys(TAWC_SYS_linkat, AT_FDCWD, "/etc/probe",
+			   AT_FDCWD, "/usr/share/tawc", 0, 0), TAWC_EEXIST);
+	test_int_eq(th_sys(TAWC_SYS_mkdirat, AT_FDCWD, "/", 0755, 0, 0, 0),
+		    TAWC_EEXIST);
+	test_int_eq(th_sys(TAWC_SYS_unlinkat, AT_FDCWD, "/", 0, 0, 0, 0),
+		    TAWC_EISDIR);
+	test_int_eq(th_sys(TAWC_SYS_unlinkat, AT_FDCWD, "/", AT_REMOVEDIR,
+			   0, 0, 0), TAWC_EBUSY);
+	struct stat st;
+	test_int_eq(th_sys(TAWC_SYS_fstatat, AT_FDCWD, "/run/x", &st,
+			   AT_SYMLINK_NOFOLLOW, 0, 0), TAWC_ENOENT);
+
+	th_teardown(&v);
+}
+
 test(hosted_symlinkat_and_readlinkat)
 {
 	th_view v;
@@ -550,6 +623,38 @@ test(hosted_dirfd_relative_resolution_and_dotdot_clamp)
 	test_int_eq(close((int)up), 0);
 
 	test_int_eq(close((int)dfd), 0);
+	th_teardown(&v);
+}
+
+/* A failed dirfd lift must not fall back to kernel resolution, which
+ * would walk `..` past the rootfs. */
+static char lift_fail_link[64];
+static bool lift_fail_hook(long nr, const long args[6], long *ret)
+{
+	if (nr != TAWC_SYS_readlinkat || !args[1] ||
+	    strcmp((const char *)args[1], lift_fail_link) != 0)
+		return false;
+	*ret = TAWC_ENAMETOOLONG;
+	return true;
+}
+
+test(hosted_dirfd_lift_failure_fails_closed)
+{
+	th_view v;
+	th_setup(&v, "fs-liftfail");
+
+	long dfd = th_sys(TAWC_SYS_openat, AT_FDCWD, "/etc",
+			  O_RDONLY | O_DIRECTORY, 0, 0, 0);
+	test_true(dfd >= 0);
+	snprintf(lift_fail_link, sizeof lift_fail_link, "/proc/self/fd/%ld",
+		 dfd);
+	tawcroot_test_raw_hook = lift_fail_hook;
+	test_int_eq(th_sys(TAWC_SYS_openat, dfd, "../..",
+			   O_RDONLY | O_DIRECTORY, 0, 0, 0),
+		    TAWC_ENAMETOOLONG);
+	tawcroot_test_raw_hook = NULL;
+	test_int_eq(close((int)dfd), 0);
+
 	th_teardown(&v);
 }
 
@@ -678,5 +783,174 @@ test(hosted_utimensat_null_path_reserved_dirfd_ebadf)
 	test_int_eq(th_sys(TAWC_SYS_utimensat, fd, 0, 0, 0, 0, 0), 0);
 	test_int_eq(close((int)fd), 0);
 
+	th_teardown(&v);
+}
+
+/* Kernel buffer contracts: getcwd's length includes the NUL and a
+ * short buffer is ERANGE; readlink truncates silently, bufsiz <= 0 is
+ * EINVAL before anything else. */
+test(hosted_getcwd_readlink_buffer_shapes)
+{
+	th_view v;
+	th_setup(&v, "fs-bufs");
+	test_int_eq(th_sys(TAWC_SYS_chdir, "/etc", 0, 0, 0, 0, 0), 0);
+	char buf[16];
+	test_int_eq(th_sys(TAWC_SYS_getcwd, buf, sizeof buf, 0, 0, 0, 0), 5);
+	test_str_eq(buf, "/etc");
+	test_int_eq(th_sys(TAWC_SYS_getcwd, buf, 4, 0, 0, 0, 0), TAWC_ERANGE);
+	test_int_eq(th_sys(TAWC_SYS_getcwd, buf, 0, 0, 0, 0, 0), TAWC_ERANGE);
+	memset(buf, 'x', sizeof buf);
+	test_int_eq(th_sys(TAWC_SYS_readlinkat, AT_FDCWD, "/lib", buf, 3,
+			   0, 0), 3);
+	test_true(memcmp(buf, "usrx", 4) == 0);
+	test_int_eq(th_sys(TAWC_SYS_readlinkat, AT_FDCWD, "/lib", buf, 0,
+			   0, 0), TAWC_EINVAL);
+	test_int_eq(th_sys(TAWC_SYS_readlinkat, AT_FDCWD, WILD_PTR, buf, 0,
+			   0, 0), TAWC_EINVAL);
+	th_teardown(&v);
+}
+
+/* faccessat2 flags can't be honoured (Android traps NR 439): ENOSYS
+ * sends libc to its own emulation; flags 0 behaves as faccessat. */
+test(hosted_faccessat2_flags)
+{
+	th_view v;
+	th_setup(&v, "fs-access2");
+	test_int_eq(th_sys(TAWC_SYS_faccessat2, AT_FDCWD, "/etc/probe",
+			   R_OK, 0, 0, 0), 0);
+	test_int_eq(th_sys(TAWC_SYS_faccessat2, AT_FDCWD, "/etc/nope",
+			   F_OK, 0, 0, 0), TAWC_ENOENT);
+	test_int_eq(th_sys(TAWC_SYS_faccessat2, AT_FDCWD, "/etc/probe",
+			   R_OK, AT_EACCESS, 0, 0), TAWC_ENOSYS);
+	/* Plain faccessat ignores the junk 4th register. */
+	test_int_eq(th_sys(TAWC_SYS_faccessat, AT_FDCWD, "/etc/probe",
+			   R_OK, AT_EACCESS, 0, 0), 0);
+	th_teardown(&v);
+}
+
+test(hosted_inotify_add_watch_translates)
+{
+	th_view v;
+	th_setup(&v, "fs-inotify");
+	int in = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+	test_true(in >= 0);
+	test_true(th_sys(TAWC_SYS_inotify_add_watch, in, "/run", IN_CREATE,
+			 0, 0, 0) >= 0);
+	long fd = th_sys(TAWC_SYS_openat, AT_FDCWD, "/run/new",
+			 O_WRONLY | O_CREAT, 0600, 0, 0);
+	test_true(fd >= 0);
+	test_int_eq(close((int)fd), 0);
+	union { struct inotify_event ev; char b[256]; } u;
+	test_true(read(in, &u, sizeof u) > (ssize_t)sizeof u.ev);
+	test_true(u.ev.mask & IN_CREATE);
+	test_str_eq(u.ev.name, "new");
+	/* The root itself, and a missing path. */
+	test_true(th_sys(TAWC_SYS_inotify_add_watch, in, "/",
+			 IN_DONT_FOLLOW | IN_ATTRIB, 0, 0, 0) >= 0);
+	test_int_eq(th_sys(TAWC_SYS_inotify_add_watch, in, "/nope",
+			   IN_CREATE, 0, 0, 0), TAWC_ENOENT);
+	test_int_eq(close(in), 0);
+	th_teardown(&v);
+}
+
+#if defined(__x86_64__)
+/* The 19 x86_64 non-*at aliases, each against the effect its *at
+ * handler gives. */
+test(hosted_legacy_fs_aliases)
+{
+	th_view v;
+	th_setup(&v, "fs-legacy");
+	struct stat st;
+	char buf[64] = {0};
+	struct utimbuf ut = { 3000, 4000 };
+	struct timeval tv[2] = { { 1000, 5 }, { 2000, 7 } };
+	struct timeval bad[2] = { { 0, 1000000 }, { 0, 0 } };
+	long etc = th_sys(TAWC_SYS_openat, AT_FDCWD, "/etc",
+			  O_RDONLY | O_DIRECTORY, 0, 0, 0);
+	test_true(etc >= 0);
+	enum { FD = 1000000 };  /* want: an fd, closed after */
+	const struct { long nr, a, b, c, want; } steps[] = {
+		{ TAWC_SYS_open,   (long)"/etc/probe", O_RDONLY, 0, FD },
+		{ TAWC_SYS_open,   (long)"/etc/nope", O_RDONLY, 0, TAWC_ENOENT },
+		{ TAWC_SYS_creat,  (long)"/run/c", 0600, 0, FD },
+		{ TAWC_SYS_stat,   (long)"/lib/probe.so", (long)&st, 0, 0 },
+		{ TAWC_SYS_lstat,  (long)"/lib", (long)&st, 0, 0 },
+		{ TAWC_SYS_access, (long)"/etc/probe", R_OK, 0, 0 },
+		{ TAWC_SYS_access, (long)"/etc/nope", F_OK, 0, TAWC_ENOENT },
+		{ TAWC_SYS_readlink, (long)"/lib", (long)buf, sizeof buf - 1, 7 },
+		{ TAWC_SYS_chmod,  (long)"/run/c", 0640, 0, 0 },
+		{ TAWC_SYS_symlink, (long)"/nope", (long)"/run/dangle", 0, 0 },
+		{ TAWC_SYS_chown,  (long)"/run/dangle", 0, 0, TAWC_ENOENT },
+		{ TAWC_SYS_lchown, (long)"/run/dangle", 0, 0, 0 },
+		{ TAWC_SYS_mkdir,  (long)"/run/d", 0755, 0, 0 },
+		{ TAWC_SYS_rmdir,  (long)"/run/c", 0, 0, TAWC_ENOTDIR },
+		{ TAWC_SYS_rmdir,  (long)"/run/d", 0, 0, 0 },
+		{ TAWC_SYS_unlink, (long)"/etc/sub", 0, 0, TAWC_EISDIR },
+		{ TAWC_SYS_link,   (long)"/run/c", (long)"/run/c2", 0, 0 },
+		{ TAWC_SYS_rename, (long)"/run/c2", (long)"/run/c3", 0, 0 },
+		{ TAWC_SYS_unlink, (long)"/run/c3", 0, 0, 0 },
+		{ TAWC_SYS_mknod,  (long)"/run/fifo", S_IFIFO | 0600, 0, 0 },
+		{ TAWC_SYS_utime,  (long)"/run/c", 0, 0, 0 },
+		{ TAWC_SYS_utimes, (long)"/run/c", (long)bad, 0, TAWC_EINVAL },
+		{ TAWC_SYS_futimesat, etc, (long)"probe", (long)bad,
+		  TAWC_EINVAL },
+		{ TAWC_SYS_futimesat, etc, (long)"probe", (long)tv, 0 },
+		{ TAWC_SYS_utimes, (long)"/run/c", (long)tv, 0, 0 },
+		{ TAWC_SYS_utime,  (long)"/run/c", (long)&ut, 0, 0 },
+	};
+	for (size_t i = 0; i < sizeof steps / sizeof *steps; i++) {
+		long rv = th_sys(steps[i].nr, steps[i].a, steps[i].b,
+				 steps[i].c, 0, 0, 0);
+		if (steps[i].want == FD) {
+			test_true(rv >= 0);
+			if (rv >= 0) close((int)rv);
+		} else {
+			test_int_eq(rv, steps[i].want);
+		}
+	}
+	test_true(memcmp(buf, "usr/lib", 7) == 0);
+	test_int_eq(th_sys(TAWC_SYS_fstatat, AT_FDCWD, "/run/c", &st, 0, 0, 0),
+		    0);
+	test_int_eq((int)(st.st_mode & 07777), 0640);
+	test_int_eq((long)st.st_mtime, 4000);
+	test_int_eq((long)st.st_atime, 3000);
+	test_int_eq(th_sys(TAWC_SYS_fstatat, AT_FDCWD, "/etc/probe", &st, 0,
+			   0, 0), 0);
+	test_int_eq((long)st.st_mtime, 2000);
+	test_int_eq((long)st.st_mtim.tv_nsec, 7000);
+	test_int_eq(th_sys(TAWC_SYS_fstatat, AT_FDCWD, "/run/fifo", &st, 0,
+			   0, 0), 0);
+	test_true(S_ISFIFO(st.st_mode));
+	test_int_eq(th_sys(TAWC_SYS_fstatat, AT_FDCWD, "/run/d", &st, 0,
+			   0, 0), TAWC_ENOENT);
+	test_int_eq(close((int)etc), 0);
+	th_teardown(&v);
+}
+#endif
+
+/* AT_EMPTY_PATH utimensat must hand the kernel our own "", never the
+ * guest pointer a sibling thread could rewrite after the check. */
+static long seen_utimens_path;
+static bool utimens_path_hook(long nr, const long args[6], long *ret)
+{
+	(void)ret;
+	if (nr == TAWC_SYS_utimensat) seen_utimens_path = args[1];
+	return false;
+}
+
+test(hosted_utimensat_empty_path_uses_own_copy)
+{
+	th_view v;
+	th_setup(&v, "fs-utimeep");
+	long fd = th_sys(TAWC_SYS_openat, AT_FDCWD, "/etc/probe",
+			 O_RDONLY, 0, 0, 0);
+	test_true(fd >= 0);
+	static char guest_empty[1];
+	tawcroot_test_raw_hook = utimens_path_hook;
+	test_int_eq(th_sys(TAWC_SYS_utimensat, fd, guest_empty, 0,
+			   AT_EMPTY_PATH, 0, 0), 0);
+	tawcroot_test_raw_hook = NULL;
+	test_true(seen_utimens_path != (long)guest_empty);
+	test_int_eq(close((int)fd), 0);
 	th_teardown(&v);
 }

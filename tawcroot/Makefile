@@ -94,7 +94,7 @@ TESTHOST_CFLAGS := $(TAWC_CFLAGS) -DTAWCROOT_TESTHOST=1 -I$(TS)/testhost/include
 # pinned here; files not listed are appended in sorted order.
 PROD_ORDER := main io strings filter filter_build handler dispatch rescue path \
     path_scratch path_walk \
-    proc_shadow identity syscalls_fs syscalls_fs_legacy syscalls_link \
+    proc_shadow identity syscalls_fs syscalls_legacy_x86 syscalls_link \
     syscalls_stat syscalls_xattr syscalls_fd linkstore dirent_filter \
     syscalls_control chroot shm signal_shadow sigalt syscalls_socket rtnl_emu \
     usercopy loader_elf loader_map loader_stack loader_exec \

@@ -7,11 +7,11 @@ shared inode, live `st_nlink`, any-order unlink, regular-file
 NOFOLLOW/readlink semantics. This note records the shipped design,
 format, and behavior (distilled from the completed — and since
 deleted — plans/tawcroot-full-link-emulation.md).
-Code: `src/linkstore.c`, `include/linkstore.h`,
-handler integration in `src/syscalls_link.c` (linkat/renameat2),
-`src/syscalls_stat.c` (stats), `src/syscalls_fs.c` (unlinkat/openat/
-readlinkat/symlinkat/utimensat/fchownat) and
-`src/syscalls_fd.c` (getdents64 d_type rewrite).
+Code: `src/linkstore.c`, `include/linkstore.h`; handler integration in
+`src/syscalls_link.c` (linkat/renameat2/unlinkat/symlinkat),
+`src/syscalls_stat.c`, `src/syscalls_fs.c` (openat/readlinkat/
+utimensat/fchownat), `src/syscalls_xattr.c` and `src/syscalls_fd.c`
+(getdents64 d_type rewrite).
 
 ## On-disk format (store version 1)
 
@@ -81,10 +81,16 @@ form and keep behaving as plain symlinks; no migration.
   emulated name) is deliberately intent-free; sidecar writes are single
   fixed-width pwrites so lock-free readers and SIGKILL can't tear them.
 - Missing/garbled sidecar: report `st_nlink` 2, never delete the
-  object (degraded, data-safe).
+  object (degraded, data-safe). A sidecar that cannot be *read*
+  (EMFILE, EIO) is not "missing": ADD fails the link; NEW fails unless
+  its count write lands. At zero the sidecar is unlinked before the
+  object, so a crash can leave a sidecar-less object (leak) but never a
+  stale sidecar for a recycled inode.
 - Kill-matrix coverage: `tests/hosted/test_linkstore_kill.c` kills every
-  mutation before every k-th syscall, re-runs recovery (also killed at
-  every j), and interleaves lock-free guest renames.
+  mutation before each of its syscalls that can change on-disk state
+  (killing before a read-only one leaves the same disk), re-runs
+  recovery (also killed at every point) or a session start, and
+  interleaves lock-free guest renames.
 
 ## O_TMPFILE
 
@@ -159,11 +165,10 @@ form and keep behaving as plain symlinks; no migration.
   their d_type is rewritten and NOFOLLOW stats fixed up like rootfs
   names.
 - A process started before the store existed (LATENT) opens it the
-  first time it MEETS a token: FOLLOW walks upgrade via the resolver,
-  linkat upgrades before source detection, mutations via `store_lock`.
-  The remaining gap is NOFOLLOW-only surfaces (lstat of an emulated
-  name in a stale-LATENT process reports a symlink until any of the
-  above fires).
+  first time it MEETS a token: FOLLOW walks via the resolver, every
+  NOFOLLOW surface via `tawcroot_fs_emulated_leaf` (the one emulated-
+  name gate), readlink on a token result, getdents of a rootfs dir,
+  linkat before source detection.
 - Dangling token names (object lost: partial host copy, crashed-NEW
   window) behave as plain symlinks on NOFOLLOW surfaces — visible and
   unlinkable for cleanup — and ENOENT on FOLLOW/publish surfaces.

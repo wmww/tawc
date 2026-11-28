@@ -1,4 +1,4 @@
-/* Filesystem syscall handlers — phase 1. See syscalls_fs.c. */
+/* Filesystem syscall handlers (syscalls_fs.c and its siblings). */
 
 #pragma once
 
@@ -36,11 +36,8 @@ extern int tawcroot_no_statx;
  * Pure; unit-tested. */
 void tawcroot_stat_to_statx(const struct stat *st, struct statx *sx);
 
-/* STATX_MNT_ID emulation for pre-5.8 kernels (see syscalls_stat.c for
- * the full story): when `req_mask` asks for a mount id and `sx` lacks
- * one, fill stx_mnt_id from /proc/self/fdinfo of the target at
- * (dirfd, path) — empty/NULL path means dirfd itself. Best-effort;
- * on failure `sx` is unchanged. Also used by the shm statx
- * synthesizers and the hosted parser test. */
+/* STATX_MNT_ID for pre-5.8 kernels: when `req_mask` asks for a mount
+ * id and `sx` lacks one, fill it from /proc/self/fdinfo of the target
+ * at (dirfd, path); empty/NULL path means dirfd itself. Best-effort. */
 void tawcroot_statx_fill_mnt_id(int dirfd, const char *path,
 				unsigned int req_mask, struct statx *sx);

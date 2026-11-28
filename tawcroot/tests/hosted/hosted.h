@@ -71,6 +71,10 @@ typedef struct {
 	th_sys_impl(test_ctx, (long)(nr), (long)(a), (long)(b),          \
 		    (long)(c), (long)(d), (long)(e), (long)(f))
 
+/* d_type of `name` in a getdents64 buffer (`legacy`: an x86_64
+ * getdents one) of `n` bytes, or -1 when it is not listed. */
+int th_dirent_type(const void *buf, long n, const char *name, int legacy);
+
 void th_view_setup_impl(TestCtx *test_ctx, th_view *v, const char *tag);
 const char *th_view_add_bind_impl(TestCtx *test_ctx, th_view *v,
 				  const char *dst, int ro);

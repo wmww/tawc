@@ -440,11 +440,12 @@ the target user. The privilege predicate everywhere is virtual
   plus a guest-absolute symlink at the old name — direction matters
   (git publishes via `link(tmp, final); unlink(tmp)`; a symlink at
   `final` would dangle after the unlink). v1 coverage:
-  `hosted_linkat_fallback_*` in `test_hook_faults.c`; store coverage:
+  `linkstore_v1_fallback_*` in `test_linkstore.c`; store coverage:
   `tests/hosted/test_linkstore*.c`.
 - `rename`, `renameat`, `renameat2`.
 - `readlink`, `readlinkat`.
-- `truncate`.
+- `truncate` — through `/proc/self/fd/<base_fd>/<suffix>`, never
+  open+ftruncate (a FIFO would block, a device open has side effects).
 - `chdir` — translate, open the target directory, then `fchdir` so
   the kernel's CWD matches. We intentionally do not update a separate
   guest-cwd global; later relative `AT_FDCWD` paths and `getcwd` both
@@ -505,7 +506,9 @@ the target user. The privilege predicate everywhere is virtual
 
 - `setxattr`/`getxattr`/`listxattr`/`removexattr` and the `l*`
   symlink-NOFOLLOW variants — trapped, translated, dispatched
-  through `/proc/self/fd/<base_fd>/<suffix>`. The fd-based *writers*
+  through `/proc/self/fd/<base_fd>/<suffix>` (`/.` for a root, so
+  `l*xattr` act on the directory, not the magic link; an emulated
+  hardlink name targets its object). The fd-based *writers*
   (`fsetxattr`/`fremovexattr`) are trapped only for the
   read-only-bind stage-2 check (§"Read-only binds") and otherwise
   pass through raw; the fd-based readers stay untrapped — kernel

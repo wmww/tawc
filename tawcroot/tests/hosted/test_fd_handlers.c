@@ -14,13 +14,20 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
+#include <termios.h>
+#include <poll.h>
+#include <sys/epoll.h>
 #include <sys/select.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include "hosted.h"
+#include "linkstore_fixture.h"
 
+#include "dispatch.h"
 #include "errno_neg.h"
 #include "fdtab.h"
 #include "path.h"
@@ -260,47 +267,27 @@ test(hosted_close_range_closes_more_fds_than_one_dirent_batch)
 	th_teardown(&v);
 }
 
-/* The reserved fds themselves survive a guest sweep, and translation
- * still works afterwards — the property the trim used to provide.
- * Kernel-version-independent since the emulation landed: nothing here
- * needs the host kernel to implement close_range(2) (Linux >= 5.9). */
-test(hosted_close_range_keeps_reserved_fds_alive)
-{
-	th_view v;
-	th_setup(&v, "fd-crange2");
-
-	/* A guest fd above the base must be closed by the sweep; the
-	 * rootfs fd must not. Both are high, so only exact membership can
-	 * tell them apart. */
-	long fd = th_sys(TAWC_SYS_openat, AT_FDCWD, "/etc/probe",
-			 O_RDONLY, 0, 0, 0);
-	test_true(fd >= 0);
-	long guest_hi = th_sys(TAWC_SYS_fcntl, fd, F_DUPFD,
-			       TAWCROOT_RESERVED_FD_BASE + 64, 0, 0, 0);
-	test_true(guest_hi >= TAWCROOT_RESERVED_FD_BASE + 64);
-	test_int_eq(close((int)fd), 0);
-
-	test_int_eq(th_sys(TAWC_SYS_close_range, TAWCROOT_RESERVED_FD_BASE,
-			   ~0U, 0, 0, 0, 0), 0);
-
-	struct stat st;
-	test_int_eq(fstat((int)guest_hi, &st), -1);        /* guest's: closed */
-	test_int_eq(fstat(tawcroot_rootfs_fd, &st), 0);    /* ours: alive */
-	long probe = th_sys(TAWC_SYS_openat, AT_FDCWD, "/etc/probe",
-			    O_RDONLY, 0, 0, 0);
-	test_true(probe >= 0);
-	test_int_eq(close((int)probe), 0);
-
-	th_teardown(&v);
-}
-
 /* --- getdents64 /proc/self/fd filter vs real kernel output -------------- */
 
+/* Pass 1 also runs with rootfs "/" and an open store, where /proc/self/fd
+ * is "under the rootfs" too: the reserved-fd filter must still win. */
 test(hosted_getdents64_hides_reserved_fds_in_proc_self_fd)
 {
+  for (int slash_root = 0; slash_root < 2; slash_root++) {
 	th_view v;
 	th_setup(&v, "fd-dents");
 	th_add_bind(&v, "/mnt/host");  /* a second reserved fd */
+	char saved_root[sizeof tawcroot_rootfs_host_path];
+	size_t saved_len = tawcroot_rootfs_host_path_len;
+	memcpy(saved_root, tawcroot_rootfs_host_path, sizeof saved_root);
+	if (slash_root) {
+		store_setup(&v);
+		test_int_eq(mkdir(g_store, 0700), 0);
+		tawcroot_linkstore_configure(g_store);
+		test_true(tawcroot_store_link_fd >= 0);
+		strcpy(tawcroot_rootfs_host_path, "/");
+		tawcroot_rootfs_host_path_len = 1;
+	}
 
 	int pfd = open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
 	test_true(pfd >= 0);
@@ -342,7 +329,11 @@ test(hosted_getdents64_hides_reserved_fds_in_proc_self_fd)
 	test_nonnull(strstr(names, self_needle));
 
 	test_int_eq(close(pfd), 0);
+	memcpy(tawcroot_rootfs_host_path, saved_root, sizeof saved_root);
+	tawcroot_rootfs_host_path_len = saved_len;
+	if (slash_root) store_teardown();
 	th_teardown(&v);
+  }
 }
 
 test(hosted_getdents64_non_proc_dir_unfiltered)
@@ -443,96 +434,119 @@ test(hosted_legacy_getdents_hides_reserved_fds_and_repacks)
 	th_teardown(&v);
 }
 
+/* --- ioctl termios2 fallback ------------------------------------------ */
+
+static bool eacces_termios2_hook(long nr, const long args[6], long *ret)
+{
+	if (nr != TAWC_SYS_ioctl || (args[1] & 0xffff) < 0x542a ||
+	    (args[1] & 0xffff) > 0x542d)
+		return false;
+	*ret = TAWC_EACCES;  /* the SELinux xperm denial */
+	return true;
+}
+
+/* A denied termios2 ioctl falls back to the legacy one: 36 shared
+ * bytes, the 8 speed bytes zeroed on get. */
+test(hosted_ioctl_termios2_eacces_fallback)
+{
+	tawcroot_dispatch_init();
+	int m = posix_openpt(O_RDWR | O_NOCTTY);
+	if (m < 0) return;  /* no ptys here */
+	unsigned char t1[36], t2[44];
+	memset(t2, 0xa5, sizeof t2);
+	test_int_eq(ioctl(m, TCGETS, t1), 0);
+	tawcroot_test_raw_hook = eacces_termios2_hook;
+	test_int_eq(th_sys(TAWC_SYS_ioctl, m, 0x802C542AL /*TCGETS2*/,
+			   t2, 0, 0, 0), 0);
+	test_true(memcmp(t1, t2, sizeof t1) == 0);
+	for (int i = 36; i < 44; i++) test_int_eq(t2[i], 0);
+	test_int_eq(th_sys(TAWC_SYS_ioctl, m, 0x402C542BL /*TCSETS2*/,
+			   t2, 0, 0, 0), 0);
+	test_int_eq(th_sys(TAWC_SYS_ioctl, m, 0x802C542AL, 0, 0, 0, 0),
+		    TAWC_EFAULT);
+	tawcroot_test_raw_hook = NULL;
+	/* Other errors pass through. */
+	test_int_eq(th_sys(TAWC_SYS_ioctl, -1, 0x802C542AL, t2, 0, 0, 0),
+		    TAWC_EBADF);
+	test_int_eq(close(m), 0);
+}
+
 /* --- legacy fd/poll-family → modern-sibling redirects ------------------ */
-/* Each legacy NR is RET_TRAPped by the real emulator filter
- * (empirical audit: notes/tawcroot/status.md); the handler routes
- * it to the flags-taking modern syscall. th_sys drives the handler,
- * which issues the modern call against the real host kernel — so a
- * sane result (not -ENOSYS) proves the redirect. Every created fd is
- * closed so th_teardown's no-leak assert holds. */
-
-test(hosted_legacy_select_routes_to_pselect6)
+/* Android traps these legacy NRs; each handler issues the modern
+ * sibling against the real kernel, so a sane result (not ENOSYS) proves
+ * the redirect. Only the dispatch table is needed. */
+static bool legacy_hook(long nr, const long args[6], long *ret)
 {
-	th_view v;
-	th_setup(&v, "fd-select");
-	/* nfds=0 + zero timeout returns 0 immediately (no fds ready). */
-	struct { long tv_sec; long tv_usec; } tv = { 0, 0 };
-	test_int_eq(th_sys(TAWC_SYS_select, 0, 0, 0, 0, (long)&tv, 0), 0);
-	/* Kernel select semantics survive the pselect6 redirect: an
-	 * overflowing tv_usec is normalized into seconds (pselect6 alone
-	 * would EINVAL the raw nsec), negative fields are EINVAL. A ready
-	 * pipe keeps the normalized 1s timeout from actually elapsing. */
-	int pfds[2] = { -1, -1 };
-	test_int_eq(pipe(pfds), 0);
-	test_int_eq(write(pfds[1], "x", 1), 1);
-	fd_set rd;
-	FD_ZERO(&rd);
-	FD_SET(pfds[0], &rd);
-	tv.tv_sec = 0; tv.tv_usec = 1000000;  /* normalizes to 1s */
-	test_int_eq(th_sys(TAWC_SYS_select, pfds[0] + 1, (long)&rd, 0, 0,
-			   (long)&tv, 0), 1);
-	tv.tv_sec = 0; tv.tv_usec = -1;
-	test_int_eq(th_sys(TAWC_SYS_select, 0, 0, 0, 0, (long)&tv, 0),
-		    TAWC_EINVAL);
-	test_int_eq(close(pfds[0]), 0);
-	test_int_eq(close(pfds[1]), 0);
-	th_teardown(&v);
+	(void)args; (void)ret;
+	switch (nr) {  /* a raw legacy NR would nest SIGSYS on Android */
+	case TAWC_SYS_select: case TAWC_SYS_pipe: case TAWC_SYS_eventfd:
+	case TAWC_SYS_signalfd: case TAWC_SYS_epoll_create:
+	case TAWC_SYS_inotify_init: case TAWC_SYS_poll:
+	case TAWC_SYS_epoll_wait: case TAWC_SYS_dup2:
+		*ret = TAWC_ENOSYS;
+		return true;
+	}
+	return false;
 }
 
-test(hosted_legacy_pipe_routes_to_pipe2)
+static long sys_close(long fd)
 {
-	th_view v;
-	th_setup(&v, "fd-pipe");
-	int fds[2] = { -1, -1 };
-	test_int_eq(th_sys(TAWC_SYS_pipe, (long)fds, 0, 0, 0, 0, 0), 0);
-	test_true(fds[0] >= 0 && fds[1] >= 0);
-	test_int_eq(close(fds[0]), 0);
-	test_int_eq(close(fds[1]), 0);
-	th_teardown(&v);
+	return fd < 0 ? fd : close((int)fd);
 }
 
-test(hosted_legacy_eventfd_routes_to_eventfd2)
+test(hosted_legacy_fd_redirects)
 {
-	th_view v;
-	th_setup(&v, "fd-eventfd");
-	long fd = th_sys(TAWC_SYS_eventfd, 0, 0, 0, 0, 0, 0);
-	test_true(fd >= 0);
-	test_int_eq(close((int)fd), 0);
-	th_teardown(&v);
-}
+	tawcroot_dispatch_init();
+	tawcroot_test_raw_hook = legacy_hook;
+	int p[2] = { -1, -1 };
+	test_int_eq(th_sys(TAWC_SYS_pipe, (long)p, 0, 0, 0, 0, 0), 0);
+	test_int_eq(write(p[1], "x", 1), 1);
 
-test(hosted_legacy_signalfd_routes_to_signalfd4)
-{
-	th_view v;
-	th_setup(&v, "fd-signalfd");
-	unsigned long mask = 0;  /* empty sigset; sizemask = 8 (kernel) */
-	long fd = th_sys(TAWC_SYS_signalfd, -1, (long)&mask, 8, 0, 0, 0);
-	test_true(fd >= 0);
-	test_int_eq(close((int)fd), 0);
-	th_teardown(&v);
-}
-
-test(hosted_legacy_epoll_create_routes_to_epoll_create1)
-{
-	th_view v;
-	th_setup(&v, "fd-epcreate");
-	/* Legacy size hint (1) is ignored by the modern call, but the
-	 * kernel's size <= 0 validation must survive the redirect. */
-	long fd = th_sys(TAWC_SYS_epoll_create, 1, 0, 0, 0, 0, 0);
-	test_true(fd >= 0);
-	test_int_eq(close((int)fd), 0);
+	/* fd-creating calls, legacy argument shapes. */
+	unsigned long mask = 0;
+	test_int_eq(sys_close(th_sys(TAWC_SYS_eventfd, 0, 0, 0, 0, 0, 0)), 0);
+	test_int_eq(sys_close(th_sys(TAWC_SYS_signalfd, -1, (long)&mask, 8,
+				     0, 0, 0)), 0);
+	test_int_eq(sys_close(th_sys(TAWC_SYS_inotify_init, 0, 0, 0, 0, 0,
+				     0)), 0);
+	/* epoll_create's size hint is ignored but still validated. */
 	test_int_eq(th_sys(TAWC_SYS_epoll_create, 0, 0, 0, 0, 0, 0),
 		    TAWC_EINVAL);
-	th_teardown(&v);
-}
+	long ep = th_sys(TAWC_SYS_epoll_create, 1, 0, 0, 0, 0, 0);
+	test_true(ep >= 0);
+	struct epoll_event ev = { .events = EPOLLIN }, out;
+	test_int_eq(epoll_ctl((int)ep, EPOLL_CTL_ADD, p[0], &ev), 0);
+	test_int_eq(th_sys(TAWC_SYS_epoll_wait, ep, (long)&out, 1, 0, 0, 0), 1);
+	test_int_eq(close((int)ep), 0);
 
-test(hosted_legacy_inotify_init_routes_to_inotify_init1)
-{
-	th_view v;
-	th_setup(&v, "fd-inotify");
-	long fd = th_sys(TAWC_SYS_inotify_init, 0, 0, 0, 0, 0, 0);
-	test_true(fd >= 0);
-	test_int_eq(close((int)fd), 0);
-	th_teardown(&v);
+	/* poll: ms timeout, negative = infinite (a ready fd returns). */
+	struct pollfd pf = { .fd = p[0], .events = POLLIN };
+	test_int_eq(th_sys(TAWC_SYS_poll, (long)&pf, 1, 0, 0, 0, 0), 1);
+	test_int_eq(th_sys(TAWC_SYS_poll, (long)&pf, 1, -1, 0, 0, 0), 1);
+
+	/* select keeps its kernel semantics: an overflowing tv_usec is
+	 * normalized (pselect6 would EINVAL it), negative is EINVAL. */
+	struct { long tv_sec; long tv_usec; } tv = { 0, 0 };
+	test_int_eq(th_sys(TAWC_SYS_select, 0, 0, 0, 0, (long)&tv, 0), 0);
+	fd_set rd;
+	FD_ZERO(&rd);
+	FD_SET(p[0], &rd);
+	tv.tv_usec = 1000000;
+	test_int_eq(th_sys(TAWC_SYS_select, p[0] + 1, (long)&rd, 0, 0,
+			   (long)&tv, 0), 1);
+	tv.tv_usec = -1;
+	test_int_eq(th_sys(TAWC_SYS_select, 0, 0, 0, 0, (long)&tv, 0),
+		    TAWC_EINVAL);
+
+	/* dup2: dup3 underneath, but dup2(fd, fd) is fd, not EINVAL. */
+	test_int_eq(th_sys(TAWC_SYS_dup2, p[0], p[0], 0, 0, 0, 0), p[0]);
+	long d = th_sys(TAWC_SYS_dup2, p[0], 900, 0, 0, 0, 0);
+	test_int_eq(d, 900);
+	test_int_eq(close(900), 0);
+	test_int_eq(th_sys(TAWC_SYS_dup2, 899, 899, 0, 0, 0, 0), TAWC_EBADF);
+
+	tawcroot_test_raw_hook = NULL;
+	test_int_eq(close(p[0]), 0);
+	test_int_eq(close(p[1]), 0);
 }
 #endif

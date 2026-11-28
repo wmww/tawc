@@ -174,3 +174,17 @@ long th_sys_impl(TestCtx *test_ctx, long nr, long a, long b, long c,
 	 * there (rescue.h). */
 	return tawcroot_dispatch_call(&args, NULL);
 }
+
+int th_dirent_type(const void *buf, long n, const char *name, int legacy)
+{
+	const unsigned char *b = buf;
+	for (long in = 0; in + 19 <= n;) {
+		unsigned short reclen;
+		memcpy(&reclen, b + in + 16, 2);
+		if (reclen < 19 || in + reclen > n) break;
+		if (strcmp((const char *)b + in + (legacy ? 18 : 19), name) == 0)
+			return legacy ? b[in + reclen - 1] : b[in + 18];
+		in += reclen;
+	}
+	return -1;
+}

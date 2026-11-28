@@ -549,15 +549,6 @@ int tawcroot_shm_seal_fcntl(int fd, int op, long arg, long *ret)
 
 /* ---------- stat / statx synthesis ---------- */
 
-void tawcroot_shm_stat_dir(struct stat *out)
-{
-	memset(out, 0, sizeof *out);
-	out->st_mode = S_IFDIR | 01777;  /* world-RWX with sticky, like /tmp */
-	out->st_nlink = 2;
-	out->st_uid = 0;
-	out->st_gid = 0;
-}
-
 void tawcroot_shm_statx_dir(struct statx *out, unsigned int mask)
 {
 	memset(out, 0, sizeof *out);

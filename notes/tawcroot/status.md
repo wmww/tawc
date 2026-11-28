@@ -530,7 +530,7 @@ covered by unit/hosted/smoke tests.)
   `getpgrp`→getpgid(0), `time`→clock_gettime, `alarm`→setitimer
   (syscalls_control.c); `select`→pselect6, `pipe`→pipe2,
   `eventfd`→eventfd2, `signalfd`→signalfd4, `epoll_create`→epoll_create1,
-  `inotify_init`→inotify_init1 (syscalls_fd.c); plus the older
+  `inotify_init`→inotify_init1 (syscalls_legacy_x86.c); plus the older
   `poll`→ppoll, `dup2`→dup3, `epoll_wait`→epoll_pwait, `getdents`
   repack, and the *at-routed path family. Only `pause` (34) is
   knowingly unhandled — a raw pause(2) would -ENOSYS, but glibc routes
