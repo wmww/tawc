@@ -1,4 +1,4 @@
-/* Manual symlink resolution.
+/* One translation pass (path_walk.c) and its symlink walk.
  *
  * tawcroot never chroots, so the kernel would resolve an in-rootfs
  * symlink's absolute target (`/etc/x -> /etc/passwd`) against the HOST
@@ -33,3 +33,11 @@
  * store's link/ dirfd. */
 long tawcroot_path_resolve_symlinks(int root_fd, char *suf, size_t cap,
 				    tawcroot_path_mode mode, int *token_hit);
+
+/* Translate against the current view globals, without the /proc
+ * magic-link policy, containment and rescue recording that
+ * tawcroot_path_translate adds. `guest_path` must be non-NULL. */
+tawcroot_path_result tawcroot_path_walk(const char *guest_path,
+				       char *out_suffix, size_t out_cap,
+				       tawcroot_path_mode mode,
+				       tawcroot_path_intent intent);

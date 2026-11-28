@@ -14,7 +14,7 @@
 #include "io.h"
 #include "linkstore.h"
 #include "path.h"
-#include "path_orchestrate.h"
+#include "path_walk.h"
 #include "path_scratch.h"
 #include "proc_shadow.h"
 #include "raw_sys.h"
@@ -223,6 +223,30 @@ long tawcroot_path_add_bind(const char *src_host, const char *dst_guest,
 	}
 	tawcroot_n_binds++;
 	return 0;
+}
+
+void tawcroot_path_binds_reanchor(struct tawcroot_bind *binds, size_t n_binds,
+				  const char *new_root)
+{
+	size_t rl = 0;
+	if (new_root) {
+		while (*new_root == '/') new_root++;
+		rl = tawc_strlen(new_root);
+	}
+	for (size_t i = 0; i < n_binds; i++) {
+		struct tawcroot_bind *b = &binds[i];
+		if (!b->active) continue;
+		if (new_root && rl == 0) continue;   /* chroot("/") */
+		if (new_root && b->dst_len > rl && b->dst[rl] == '/' &&
+		    memcmp(b->dst, new_root, rl) == 0) {
+			b->dst_len -= rl + 1;
+			memmove(b->dst, b->dst + rl + 1, b->dst_len + 1);
+			continue;
+		}
+		b->active  = 0;
+		b->dst_len = 0;
+		b->dst[0]  = 0;
+	}
 }
 
 long tawcroot_open_in_view(const char *guest_path)
