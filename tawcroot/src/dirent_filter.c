@@ -1,13 +1,10 @@
-/* See include/dirent_filter.h for the contract.
- *
- * Lives in PROD_C_FOR_TESTS — the cleat unit suite calls these
- * functions directly under hosted glibc; production tawcroot links
- * them in the freestanding handler path. No syscalls, no allocations,
- * no globals. */
+/* getdents64 buffer filters; see include/dirent_filter.h. Pure: no
+ * syscalls, no globals. */
 
 #include <stddef.h>
 
 #include "dirent_filter.h"
+#include "tawc_string.h"
 
 #define DIRENT64_RECLEN_OFF  16
 #define DIRENT64_TYPE_OFF    18
@@ -16,23 +13,25 @@
 #define TAWC_DT_UNKNOWN 0
 #define TAWC_DT_LNK     10
 
+/* Skip "<digits>" at link[*i]; 0 if there are none. */
+static int skip_digits(const char *link, long n, long *i)
+{
+	long start = *i;
+	while (*i < n && link[*i] >= '0' && link[*i] <= '9') (*i)++;
+	return *i > start;
+}
+
 int tawcroot_dirent_filter_is_proc_fd_link(const char *link, long n)
 {
-	/* Shortest match is "/proc/1/fd" (10 chars). */
-	if (n < 10) return 0;
-	if (link[0] != '/' || link[1] != 'p' || link[2] != 'r' ||
-	    link[3] != 'o' || link[4] != 'c' || link[5] != '/') return 0;
 	long i = 6;
-	/* "/proc/self/fd" exact. */
-	if (i + 7 == n && link[i] == 's' &&
-	    link[i+1] == 'e' && link[i+2] == 'l' && link[i+3] == 'f' &&
-	    link[i+4] == '/' && link[i+5] == 'f' && link[i+6] == 'd')
-		return 1;
-	/* "/proc/<digits>/fd" — at least one digit, exactly "/fd" trailing. */
-	while (i < n && link[i] >= '0' && link[i] <= '9') i++;
-	if (i == 6) return 0;
-	if (i + 3 != n) return 0;
-	return link[i] == '/' && link[i+1] == 'f' && link[i+2] == 'd';
+	if (n < 10 || memcmp(link, "/proc/", 6) != 0 ||
+	    !skip_digits(link, n, &i))
+		return 0;
+	if (n - i > 6 && memcmp(link + i, "/task/", 6) == 0) {
+		i += 6;
+		if (!skip_digits(link, n, &i)) return 0;
+	}
+	return n - i == 3 && memcmp(link + i, "/fd", 3) == 0;
 }
 
 int tawcroot_dirent_filter_dname_to_fd(const char *name, int *out)

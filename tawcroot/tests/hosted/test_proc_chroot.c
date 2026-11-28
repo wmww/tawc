@@ -8,6 +8,7 @@
 
 #include <fcntl.h>
 #include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -127,6 +128,30 @@ static const struct { const char *path; int kind; } shadow_paths[] = {
 	{ "/proc/loadavg",                   TAWCROOT_PROC_SHADOW_LOADAVG },
 };
 #define N_SHADOW_PATHS ((int)(sizeof shadow_paths / sizeof shadow_paths[0]))
+
+/* Un-canonical spellings fold like the translator folds them; trailing
+ * directory markers and other files never match. */
+test(proc_shadow_classify_spellings)
+{
+	static const struct { const char *path; int kind; } T[] = {
+		{ "/proc/./stat",                TAWCROOT_PROC_SHADOW_STAT },
+		{ "/proc//self/maps",            TAWCROOT_PROC_SHADOW_MAPS },
+		{ "/proc/self/../self/maps",     TAWCROOT_PROC_SHADOW_MAPS },
+		{ "/proc/thread-self/maps",      TAWCROOT_PROC_SHADOW_MAPS },
+		{ "/proc/sys/kernel/./overflowuid", TAWCROOT_PROC_SHADOW_OVERFLOWUID },
+		{ "/proc/../proc/version",       TAWCROOT_PROC_SHADOW_VERSION },
+		{ "/proc/stat/",                 TAWCROOT_PROC_SHADOW_NONE },
+		{ "/proc/./stat/",               TAWCROOT_PROC_SHADOW_NONE },
+		{ "/proc/stat/.",                TAWCROOT_PROC_SHADOW_NONE },
+		{ "/proc/../etc/stat",           TAWCROOT_PROC_SHADOW_NONE },
+		{ "/proc/1/maps",                TAWCROOT_PROC_SHADOW_NONE },
+		{ "/proc/self/status",           TAWCROOT_PROC_SHADOW_NONE },
+		{ "/proc/bus/pci",               TAWCROOT_PROC_SHADOW_NONE },
+		{ "/procx/stat",                 TAWCROOT_PROC_SHADOW_NONE },
+	};
+	for (size_t i = 0; i < sizeof T / sizeof T[0]; i++)
+		test_int_eq(tawcroot_proc_shadow_classify(T[i].path), T[i].kind);
+}
 
 test(hosted_proc_shadow_metadata_synthesized)
 {
@@ -278,6 +303,10 @@ test(hosted_proc_version_shadow_content)
 	test_nonnull(strstr(buf, "(tawcroot@android)"));
 	test_int_eq(buf[strlen(buf) - 1], '\n');
 
+	/* Un-canonical spelling: still the shadow. */
+	read_shadow(test_ctx, "/proc/./version", buf, sizeof buf);
+	test_nonnull(strstr(buf, "(tawcroot@android)"));
+
 	th_teardown(&v);
 }
 
@@ -336,46 +365,46 @@ test(hosted_proc_bus_pci_devices_shadow_empty)
 	th_teardown(&v);
 }
 
-test(hosted_proc_self_exe_classifier)
+test(proc_link_classify_table)
 {
-	th_view v;
-	th_setup(&v, "proc-exe");
-
-	test_int_eq(tawcroot_is_proc_self_exe("/proc/self/exe"), 1);
-	char own[64];
-	snprintf(own, sizeof own, "/proc/%d/exe", getpid());
-	test_int_eq(tawcroot_is_proc_self_exe(own), 1);
-	snprintf(own, sizeof own, "/proc/self/task/%d/exe", getpid());
-	test_int_eq(tawcroot_is_proc_self_exe(own), 1);
-
-	test_int_eq(tawcroot_is_proc_self_exe("/proc/self/exec"), 0);
-	test_int_eq(tawcroot_is_proc_self_exe("/proc/self"), 0);
-	test_int_eq(tawcroot_is_proc_self_exe("/proc/1/exe"), 0);
-	test_int_eq(tawcroot_is_proc_self_exe("/etc/exe"), 0);
-
-	/* exe classifier: another process's exe link is OTHER, not NONE —
-	 * the readlink handler uses this to suppress the result-equality
-	 * substitution for cross-process links. */
-	test_int_eq(tawcroot_proc_exe_classify("/proc/self/exe"),
-		    TAWCROOT_PROC_EXE_SELF);
-	test_int_eq(tawcroot_proc_exe_classify("/proc/1/exe"),
-		    TAWCROOT_PROC_EXE_OTHER);
-	test_int_eq(tawcroot_proc_exe_classify("/proc/1/task/1/exe"),
-		    TAWCROOT_PROC_EXE_OTHER);
-	test_int_eq(tawcroot_proc_exe_classify("/proc/self/exec"),
-		    TAWCROOT_PROC_EXE_NONE);
-	test_int_eq(tawcroot_proc_exe_classify("/etc/exe"),
-		    TAWCROOT_PROC_EXE_NONE);
-
-	/* cwd classifier mirrors the exe one (self-only). */
-	test_int_eq(tawcroot_is_proc_self_cwd("/proc/self/cwd"), 1);
-	snprintf(own, sizeof own, "/proc/%d/cwd", getpid());
-	test_int_eq(tawcroot_is_proc_self_cwd(own), 1);
-	test_int_eq(tawcroot_is_proc_self_cwd("/proc/1/cwd"), 0);
-	test_int_eq(tawcroot_is_proc_self_cwd("/proc/self/cwd2"), 0);
-	test_int_eq(tawcroot_is_proc_self_cwd("/proc/self/root"), 0);
-
-	th_teardown(&v);
+	char own_exe[64], own_task_exe[64], own_cwd[64], own_fd[64];
+	snprintf(own_exe, sizeof own_exe, "/proc/%d/exe", getpid());
+	snprintf(own_task_exe, sizeof own_task_exe, "/proc/self/task/%d/exe",
+		 getpid());
+	snprintf(own_cwd, sizeof own_cwd, "/proc/%d/cwd", getpid());
+	snprintf(own_fd, sizeof own_fd, "/proc/%d/fd/0", getpid());
+	const struct { const char *path; int want; } T[] = {
+		{ "/proc/self/exe",        TAWCROOT_PROC_LINK_EXE_SELF },
+		{ "/proc/thread-self/exe", TAWCROOT_PROC_LINK_EXE_SELF },
+		{ own_exe,                 TAWCROOT_PROC_LINK_EXE_SELF },
+		{ own_task_exe,            TAWCROOT_PROC_LINK_EXE_SELF },
+		/* Another process's exe must not be substituted. */
+		{ "/proc/1/exe",           TAWCROOT_PROC_LINK_EXE_OTHER },
+		{ "/proc/1/task/1/exe",    TAWCROOT_PROC_LINK_EXE_OTHER },
+		{ "/proc/self/cwd",        TAWCROOT_PROC_LINK_CWD },
+		{ own_cwd,                 TAWCROOT_PROC_LINK_CWD },
+		{ "/proc/1/cwd",           TAWCROOT_PROC_LINK_NONE },
+		/* fd links: any pid. */
+		{ "/proc/self/fd/3",       TAWCROOT_PROC_LINK_FD },
+		{ "/proc/1/fd/44",         TAWCROOT_PROC_LINK_FD },
+		{ own_fd,                  TAWCROOT_PROC_LINK_FD },
+		{ "/proc/self/exec",       TAWCROOT_PROC_LINK_NONE },
+		{ "/proc/self",            TAWCROOT_PROC_LINK_NONE },
+		{ "/proc/self/cwd2",       TAWCROOT_PROC_LINK_NONE },
+		{ "/proc/self/root",       TAWCROOT_PROC_LINK_NONE },
+		{ "/proc/self/maps",       TAWCROOT_PROC_LINK_NONE },
+		{ "/proc/self/fd",         TAWCROOT_PROC_LINK_NONE },
+		{ "/proc/self/fd/",        TAWCROOT_PROC_LINK_NONE },
+		{ "/proc/self/fd/3x",      TAWCROOT_PROC_LINK_NONE },
+		{ "/proc/self/fdinfo/3",   TAWCROOT_PROC_LINK_NONE },
+		{ "/etc/exe",              TAWCROOT_PROC_LINK_NONE },
+		{ "/etc/fd/3",             TAWCROOT_PROC_LINK_NONE },
+	};
+	for (size_t i = 0; i < sizeof T / sizeof T[0]; i++) {
+		test_int_eq(tawcroot_proc_link_classify(T[i].path), T[i].want);
+		test_int_eq(tawcroot_is_proc_self_exe(T[i].path),
+			    (T[i].want == TAWCROOT_PROC_LINK_EXE_SELF));
+	}
 }
 
 test(hosted_readlink_proc_self_cwd_returns_guest_path)
@@ -441,35 +470,6 @@ test(hosted_readlink_proc_fd_link_returns_guest_path)
 {
 	th_view v;
 	th_setup(&v, "proc-rdfd");
-
-	/* Classifier shapes. Any pid is accepted (sibling tawcroot
-	 * processes share the view; the prefix walk is a no-op for
-	 * foreign targets). */
-	test_int_eq(tawcroot_is_proc_fd_link("/proc/self/fd/3"), 1);
-	test_int_eq(tawcroot_is_proc_fd_link("/proc/1/fd/44"), 1);
-	char own[64];
-	snprintf(own, sizeof own, "/proc/%d/fd/0", getpid());
-	test_int_eq(tawcroot_is_proc_fd_link(own), 1);
-	test_int_eq(tawcroot_is_proc_fd_link("/proc/self/fd"), 0);
-	test_int_eq(tawcroot_is_proc_fd_link("/proc/self/fd/"), 0);
-	test_int_eq(tawcroot_is_proc_fd_link("/proc/self/fd/3x"), 0);
-	test_int_eq(tawcroot_is_proc_fd_link("/proc/self/fdinfo/3"), 0);
-	test_int_eq(tawcroot_is_proc_fd_link("/etc/fd/3"), 0);
-
-	/* The single-kind helpers are wrappers over the one-pass
-	 * classifier; spot-check its raw answers too. */
-	test_int_eq(tawcroot_proc_link_classify("/proc/self/fd/3"),
-		    TAWCROOT_PROC_LINK_FD);
-	test_int_eq(tawcroot_proc_link_classify("/proc/self/cwd"),
-		    TAWCROOT_PROC_LINK_CWD);
-	test_int_eq(tawcroot_proc_link_classify("/proc/1/cwd"),
-		    TAWCROOT_PROC_LINK_NONE);
-	test_int_eq(tawcroot_proc_link_classify("/proc/self/exe"),
-		    TAWCROOT_PROC_LINK_EXE_SELF);
-	test_int_eq(tawcroot_proc_link_classify("/proc/1/exe"),
-		    TAWCROOT_PROC_LINK_EXE_OTHER);
-	test_int_eq(tawcroot_proc_link_classify("/proc/self/maps"),
-		    TAWCROOT_PROC_LINK_NONE);
 
 	/* Route guest /proc to the host's (in production /proc is a
 	 * bind) so the translated readlink reaches the real magic link. */
@@ -557,6 +557,54 @@ test(hosted_readlink_proc_fd_link_returns_guest_path)
  * reading bash's exe link got "/usr/bin/ls"). Simulated here with a
  * forked child (same kernel exe as us) and tawcroot_self_host_path set
  * to our real exe. */
+/* A bind of host "/" (`-b /:/host`): every host→guest conversion must
+ * keep the separator after the dst — getcwd, relative paths through the
+ * cwd, and fd readlinks. */
+test(hosted_bind_of_host_root_reverse_translates)
+{
+	th_view v;
+	th_setup(&v, "proc-hostroot");
+	test_int_eq(tawcroot_path_add_bind("/", "/host", 0), 0);
+	test_int_eq(tawcroot_path_add_bind("/proc", "/proc", 0), 0);
+
+	/* A canonical host dir outside the rootfs: its parent. */
+	char want[4200];
+	snprintf(want, sizeof want, "/host%s", tawcroot_rootfs_host_path);
+	*strrchr(want, '/') = 0;
+
+	test_int_eq(th_sys(TAWC_SYS_chdir, want, 0, 0, 0, 0, 0), 0);
+	char buf[4200] = {0};
+	long n = th_sys(TAWC_SYS_getcwd, buf, sizeof buf, 0, 0, 0, 0);
+	test_str_eq(buf, want);
+	test_int_eq(n, (long)strlen(want) + 1);
+
+	/* Relative resolution goes through the same reverse translation. */
+	long fd = th_sys(TAWC_SYS_openat, AT_FDCWD, ".",
+			 O_PATH | O_DIRECTORY | O_CLOEXEC, 0, 0, 0);
+	test_true(fd >= 0);
+	char link[64];
+	snprintf(link, sizeof link, "/proc/self/fd/%ld", fd);
+	memset(buf, 0, sizeof buf);
+	n = th_sys(TAWC_SYS_readlinkat, AT_FDCWD, link, buf,
+		   sizeof buf - 1, 0, 0);
+	test_str_eq(buf, want);
+	test_int_eq(close((int)fd), 0);
+
+	/* The rootfs itself sits under the "/" bind src but wins by the
+	 * longer prefix. */
+	fd = th_sys(TAWC_SYS_openat, AT_FDCWD, "/etc/sub",
+		    O_PATH | O_DIRECTORY | O_CLOEXEC, 0, 0, 0);
+	test_true(fd >= 0);
+	snprintf(link, sizeof link, "/proc/self/fd/%ld", fd);
+	memset(buf, 0, sizeof buf);
+	n = th_sys(TAWC_SYS_readlinkat, AT_FDCWD, link, buf,
+		   sizeof buf - 1, 0, 0);
+	test_str_eq(buf, "/etc/sub");
+	test_int_eq(close((int)fd), 0);
+
+	th_teardown(&v);
+}
+
 test(hosted_readlink_other_process_exe_not_substituted)
 {
 	th_view v;
@@ -619,6 +667,33 @@ test(hosted_readlink_other_process_exe_not_substituted)
 	th_teardown(&v);
 }
 
+/* The stashed exe path is canonical however exec spelled it: relative,
+ * through rootfs symlinks, or inside a bind. */
+test(hosted_guest_exe_path_is_canonical)
+{
+	th_view v;
+	th_setup(&v, "proc-exepath");
+	const char *src = th_add_bind(&v, "/opt/b");
+	char p[4300];
+	snprintf(p, sizeof p, "%s/link", src);
+	test_int_eq(symlink("probe.txt", p), 0);
+
+	static const struct { const char *in, *want; } T[] = {
+		{ "/lib/probe.so",   "/usr/lib/probe.so" },
+		{ "/lib/missing",    "/usr/lib/missing" },
+		{ "/opt/b/link",     "/opt/b/probe.txt" },
+		{ "./probe.txt",     "/opt/b/probe.txt" },
+	};
+	test_int_eq(chdir(src), 0);
+	for (size_t i = 0; i < sizeof T / sizeof T[0]; i++) {
+		tawcroot_set_guest_exe_path(T[i].in);
+		test_str_eq(tawcroot_guest_exe_path, T[i].want);
+		test_int_eq((long)tawcroot_guest_exe_path_len,
+			    (long)strlen(T[i].want));
+	}
+	th_teardown(&v);
+}
+
 test(hosted_readlink_proc_self_exe_returns_guest_path)
 {
 	th_view v;
@@ -648,61 +723,82 @@ test(hosted_readlink_proc_self_exe_returns_guest_path)
 
 /* --- /proc magic-link containment ---------------------------------------- */
 
-/* `/proc` is bound RW into every rootfs and a path matching a bind takes
- * the early return in tawcroot_path_translate_with_ctx, so the suffix
- * reaches the kernel unresolved — and the kernel's `/proc/<pid>/root` is
+/* `/proc` is bound RW into every rootfs and a path routed into a bind
+ * reaches the kernel without our symlink resolution — and the kernel's `/proc/<pid>/root` is
  * the real HOST root (tawcroot never chroots). These tests pin the three
  * outcomes: own-root is rewritten to the guest's root, everything else
  * that resolves out of view is ENOENT, and our own fd links keep
- * working. See contain_proc_magic_link / the rewrite loop in path.c. */
+ * working. See check_magic_link / the rewrite loop in path.c. */
 
-test(hosted_proc_magic_link_classify)
+test(proc_magic_link_classify_table)
+{
+	char own_root[64], own_task_fd[64];
+	snprintf(own_root, sizeof own_root, "%d/root", getpid());
+	snprintf(own_task_fd, sizeof own_task_fd, "self/task/%d/fd/3", getpid());
+	const struct { const char *suf; long len; int kind; } T[] = {
+		/* Own root: rewritten, not refused. */
+		{ "self/root",                     9, TAWCROOT_PROC_MAGIC_ROOT_OWN },
+		{ "self/root/etc/probe",           9, TAWCROOT_PROC_MAGIC_ROOT_OWN },
+		{ own_root, (long)strlen(own_root),   TAWCROOT_PROC_MAGIC_ROOT_OWN },
+		/* Another process's root, and any cwd: contained. */
+		{ "1/root",                        6, TAWCROOT_PROC_MAGIC_CONTAIN },
+		{ "self/cwd",                      8, TAWCROOT_PROC_MAGIC_CONTAIN },
+		{ "self/cwd/x",                    8, TAWCROOT_PROC_MAGIC_CONTAIN },
+		/* Our own fd / map_files: exempt. Another process's: not. */
+		{ "self/fd/3",                     9, TAWCROOT_PROC_MAGIC_FD_OWN },
+		{ "thread-self/fd/3/sub",         16, TAWCROOT_PROC_MAGIC_FD_OWN },
+		{ "self/map_files/400000-401000", 28, TAWCROOT_PROC_MAGIC_FD_OWN },
+		{ own_task_fd, (long)strlen(own_task_fd), TAWCROOT_PROC_MAGIC_FD_OWN },
+		{ "1/fd/3",                        6, TAWCROOT_PROC_MAGIC_CONTAIN },
+		/* Not magic links. */
+		{ "self/maps",                     0, TAWCROOT_PROC_MAGIC_NONE },
+		{ "self/fd",                       0, TAWCROOT_PROC_MAGIC_NONE },
+		{ "self/fd/",                      0, TAWCROOT_PROC_MAGIC_NONE },
+		{ "self/rootx",                    0, TAWCROOT_PROC_MAGIC_NONE },
+		{ "stat",                          0, TAWCROOT_PROC_MAGIC_NONE },
+	};
+	for (size_t i = 0; i < sizeof T / sizeof T[0]; i++) {
+		int k = -1;
+		test_int_eq((long)tawcroot_proc_magic_link_classify(T[i].suf, &k),
+			    T[i].len);
+		test_int_eq(k, T[i].kind);
+		test_int_eq((long)tawcroot_proc_magic_link_classify(T[i].suf, 0),
+			    T[i].len);
+	}
+}
+
+static int g_status_reads;
+static bool count_status_hook(long nr, const long args[6], long *ret)
+{
+	(void)ret;
+	if (nr == TAWC_SYS_openat && strstr((const char *)args[1], "/status"))
+		g_status_reads++;
+	return false;
+}
+
+/* Another process's pid costs a /proc/<n>/status read to tell ours from
+ * theirs, and only where ownership matters: never for the link object
+ * itself (lstat / readlink), once for a traversal. */
+test(hosted_proc_foreign_link_ownership_read_at_most_once)
 {
 	th_view v;
-	th_setup(&v, "proc-magicls");
+	th_setup(&v, "proc-ownread");
+	test_int_eq(tawcroot_path_add_bind("/proc", "/proc", 0), 0);
+	tawcroot_test_raw_hook = count_status_hook;
 
-	int k;
-	char own[64];
+	struct stat st;
+	char buf[256];
+	g_status_reads = 0;
+	(void)th_sys(TAWC_SYS_fstatat, AT_FDCWD, "/proc/1/fd/0", &st,
+		     AT_SYMLINK_NOFOLLOW, 0, 0);
+	(void)th_sys(TAWC_SYS_readlinkat, AT_FDCWD, "/proc/1/root", buf,
+		     sizeof buf, 0, 0);
+	test_int_eq(g_status_reads, 0);
 
-	/* Own root: rewritten, not refused. Both spellings and the
-	 * resolve-through form. */
-	test_int_eq((long)tawcroot_proc_magic_link_classify("self/root", &k), 9);
-	test_int_eq(k, TAWCROOT_PROC_MAGIC_ROOT_OWN);
-	test_int_eq((long)tawcroot_proc_magic_link_classify(
-			    "self/root/etc/probe", &k), 9);
-	test_int_eq(k, TAWCROOT_PROC_MAGIC_ROOT_OWN);
-	snprintf(own, sizeof own, "%d/root", getpid());
-	tawcroot_proc_magic_link_classify(own, &k);
-	test_int_eq(k, TAWCROOT_PROC_MAGIC_ROOT_OWN);
+	(void)th_sys(TAWC_SYS_fstatat, AT_FDCWD, "/proc/1/root", &st, 0, 0, 0);
+	test_int_eq(g_status_reads, 1);
 
-	/* Another process's root, and any cwd: contained. */
-	tawcroot_proc_magic_link_classify("1/root", &k);
-	test_int_eq(k, TAWCROOT_PROC_MAGIC_CONTAIN);
-	tawcroot_proc_magic_link_classify("self/cwd", &k);
-	test_int_eq(k, TAWCROOT_PROC_MAGIC_CONTAIN);
-
-	/* Our own fd / map_files entries: exempt (we already hold the fd).
-	 * Another process's are not. */
-	tawcroot_proc_magic_link_classify("self/fd/3", &k);
-	test_int_eq(k, TAWCROOT_PROC_MAGIC_FD_OWN);
-	tawcroot_proc_magic_link_classify("self/map_files/400000-401000", &k);
-	test_int_eq(k, TAWCROOT_PROC_MAGIC_FD_OWN);
-	snprintf(own, sizeof own, "self/task/%d/fd/3", getpid());
-	tawcroot_proc_magic_link_classify(own, &k);
-	test_int_eq(k, TAWCROOT_PROC_MAGIC_FD_OWN);
-	tawcroot_proc_magic_link_classify("1/fd/3", &k);
-	test_int_eq(k, TAWCROOT_PROC_MAGIC_CONTAIN);
-
-	/* Non-links keep answering 0/NONE, and the prefix-only wrapper
-	 * (the RO check's entry point) agrees on every length. */
-	test_int_eq((long)tawcroot_proc_magic_link_classify("self/maps", &k), 0);
-	test_int_eq(k, TAWCROOT_PROC_MAGIC_NONE);
-	test_int_eq((long)tawcroot_proc_magic_link_classify("self/fd", &k), 0);
-	test_int_eq((long)tawcroot_proc_magic_link_prefix("self/root"), 9);
-	test_int_eq((long)tawcroot_proc_magic_link_prefix("self/cwd"), 8);
-	test_int_eq((long)tawcroot_proc_magic_link_prefix("self/fd/3"), 9);
-	test_int_eq((long)tawcroot_proc_magic_link_prefix("self/maps"), 0);
-
+	tawcroot_test_raw_hook = NULL;
 	th_teardown(&v);
 }
 
@@ -933,6 +1029,37 @@ test(hosted_proc_own_fd_links_not_contained)
 	th_teardown(&v);
 }
 
+/* The per-thread fd dir lists the same table as /proc/self/fd and must
+ * hide tawcroot's reserved fds the same way. */
+test(hosted_getdents64_hides_reserved_fds_in_task_fd_dir)
+{
+	th_view v;
+	th_setup(&v, "proc-taskfd");
+	char dir[64];
+	snprintf(dir, sizeof dir, "/proc/self/task/%ld/fd", (long)gettid());
+	int dfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	test_true(dfd >= 0);
+
+	int saw_self = 0;
+	unsigned char buf[4096];
+	long n;
+	while ((n = th_sys(TAWC_SYS_getdents64, dfd, buf, sizeof buf,
+			   0, 0, 0)) > 0) {
+		for (long i = 0; i < n;) {
+			uint16_t reclen;
+			memcpy(&reclen, buf + i + 16, 2);
+			int fd = atoi((const char *)buf + i + 19);
+			test_false(tawcroot_fd_is_reserved(fd));
+			saw_self |= fd == dfd;
+			i += reclen;
+		}
+	}
+	test_int_eq(n, 0);
+	test_true(saw_self);
+	test_int_eq(close(dfd), 0);
+	th_teardown(&v);
+}
+
 /* --- chroot emulation ---------------------------------------------------- */
 
 test(hosted_chroot_swaps_root_view)
@@ -1017,6 +1144,36 @@ test(hosted_chroot_reanchors_binds)
 	/* The old dst path no longer routes anywhere. */
 	test_int_eq(th_sys(TAWC_SYS_openat, AT_FDCWD, "/usr/host/probe.txt",
 			   O_RDONLY, 0, 0, 0), TAWC_ENOENT);
+
+	th_teardown(&v);
+}
+
+/* Chroot INTO a bind dst: the new root is the bind src, and a bind
+ * nested under the old dst survives, re-anchored. */
+test(hosted_chroot_into_bind_keeps_nested_bind)
+{
+	th_view v;
+	th_setup(&v, "chroot-intobind");
+	th_add_bind(&v, "/srv/outer");
+	const char *inner = th_add_bind(&v, "/srv/outer/inner");
+	char p[4300];
+	snprintf(p, sizeof p, "%s/only-inner", inner);
+	test_true(rh_write_text(p, "inner\n"));
+
+	test_int_eq(th_sys(TAWC_SYS_chroot, "/srv/outer", 0, 0, 0, 0, 0), 0);
+	test_int_eq(tawcroot_binds[0].active, 0);
+	test_int_eq(tawcroot_binds[1].active, 1);
+	test_str_eq(tawcroot_binds[1].dst, "inner");
+
+	long fd = th_sys(TAWC_SYS_openat, AT_FDCWD, "/inner/only-inner",
+			 O_RDONLY, 0, 0, 0);
+	test_true(fd >= 0);
+	test_int_eq(close((int)fd), 0);
+	/* "/" is the outer bind src now. */
+	fd = th_sys(TAWC_SYS_openat, AT_FDCWD, "/probe.txt", O_RDONLY,
+		    0, 0, 0);
+	test_true(fd >= 0);
+	test_int_eq(close((int)fd), 0);
 
 	th_teardown(&v);
 }

@@ -224,13 +224,10 @@ not a to-do list** — live work lives in `issues/` and `plans/`.
    path for *all* path-bearing syscalls on *all* current
    devices. (An `openat2` fast path on newer kernels was later
    tried and reverted — it breaks cross-bind absolute symlinks;
-   see `include/path_resolve.h`. Guests calling `openat2` get
-   `-ENOSYS` and fall back.) The well-known-directory
-   memoization cache (`/lib` → `usr/lib`, `/lib64` → `usr/lib`,
-   `/bin` → `usr/bin`, `/sbin` → `usr/bin`, etc.) described in
-   §"Translation rules" is essential for hot-path performance,
-   not optional — ld.so's library opens on every program startup
-   walk these symlinks.
+   see `include/path_walk.h`. Guests calling `openat2` get
+   `-ENOSYS` and fall back.) The well-known-link memo (`/lib` →
+   `usr/lib`, ...; path-translation.md §"Translation rules") saves
+   one readlink per path starting with such a link.
 
 4. **~~Bionic static-linking caveats~~ — CONFIRMED VIABLE.**
    Tested with NDK r27. Static linking against bionic's `libc.a`
@@ -288,8 +285,8 @@ not a to-do list** — live work lives in `issues/` and `plans/`.
    with `tawcroot_path_intent` for the read-only-bind check. fd-relative
    calls reverse-translate through `/proc/self/fd/<n>` rather than a
    provenance table (a real table stays a profile-first perf idea, see
-   "Future work"). Covered by `tests/unit/test_path_resolve` and the
-   hosted fs-handler suites.
+   "Future work"). Covered by `tests/hosted/test_path_translate.c` and
+   the hosted fs-handler suites.
 
 ## Accepted syscall-fidelity divergences
 
@@ -463,7 +460,7 @@ covered by unit/hosted/smoke tests.)
   handle it mid-walk with containment re-checked per step — a
   fold/resolver rework, not a patch. (The related trailing-slash
   erasure WAS fixed, since it only concerned the final component; see
-  `has_trailing_dir_marker` in path_orchestrate.c.)
+  `has_trailing_dir_marker` in path_walk.c.)
 - **Deep paths cap at 256 components** (-ENAMETOOLONG from the fold);
   the kernel accepts ~2040 single-byte components in its 4096-byte
   limit. No real layout comes close to 256.
@@ -566,7 +563,10 @@ backed by a very large profiled win.
   still stat'ed EACCES (LibreOffice's `oosplash` only ever *stats*
   `/proc/version`, and hard-exited with "ERROR: /proc not mounted").
   Currently shadowed: `<pid>/maps`, `sys/kernel/overflow{uid,gid}`,
-  `bus/pci/devices`, `stat`, `version`, `uptime`, `loadavg`.
+  `bus/pci/devices`, `stat`, `version`, `uptime`, `loadavg`. Matched
+  on the absolute guest string after a lexical fold (so `/proc/./stat`
+  hits), plus a dirfd-relative compose; a cwd-relative spelling
+  (`cd /proc; cat stat`) still misses the shadow.
   Still denied and unshadowed, no workload has asked: `cmdline`,
   `filesystems`, `sys/kernel/osrelease`, `kallsyms`, `modules`,
   `vmstat`. (`cpuinfo`, `meminfo`, `mounts`, `self/maps`,
@@ -595,7 +595,7 @@ Considered and rejected — don't re-propose without new evidence:
 - **`openat2(RESOLVE_IN_ROOT)` (kernel 5.6+) resolver fast path**:
   tried and reverted — it re-roots cross-bind absolute symlink
   targets at the bind src dirfd (broke `/system/lib64` → `/apex`
-  bionic). See the history note atop `include/path_resolve.h`.
+  bionic). See `include/path_walk.h`.
 
 ## Confirmed environment
 

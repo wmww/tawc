@@ -9,7 +9,7 @@
 #include "io.h"
 #include "loader_map.h"
 #include "path.h"
-#include "proc_rewrite.h"
+#include "path_scratch.h"
 #include "proc_shadow.h"
 #include "raw_sys.h"
 #include "syscalls_fs.h"
@@ -17,13 +17,9 @@
 #include "tawc_string.h"
 #include "tawc_uapi.h"
 
-/* Fast-out: does this guest-relative leaf even have a chance of
- * composing into a /proc/<x> path that we shadow? Legitimate first chars
- * are {b,c,s,t,m,e,l,u,v,digit} — covering "bus/" (pci/devices), "cwd",
- * "self/", "stat", "sys/", "task/", "maps", "exe", "loadavg", "uptime",
- * "version", and numeric "<tid>/" forms. Anything else (the vast
- * majority of fd-relative opens and stats — config files, dotfiles,
- * library names, etc.) skips the readlinkat. */
+/* Could a /proc-relative leaf name a shadow? First chars of bus/, cwd,
+ * self/, stat, sys/, task/, maps, exe, loadavg, uptime, version and
+ * <tid>/; everything else skips the dirfd readlink. */
 int tawcroot_could_be_proc_relative(const char *p)
 {
 	char c = p[0];
@@ -33,14 +29,8 @@ int tawcroot_could_be_proc_relative(const char *p)
 }
 
 
-/* Return 1 iff `n` names our process: either our TGID (== getpid()) or
- * a TID belonging to it. Validation reads `/proc/<n>/status` and checks
- * the `Tgid:` line. Unknown / non-existent / cross-process TIDs return 0.
- *
- * Not cached: only the /proc/<n>/<x> path-classification call sites
- * reach here, and the common case (n == TGID) short-circuits without
- * any syscall. Per-thread crash dumpers walking every TID is the worst
- * case; if it ever shows up as hot we can stick a small MRU here. */
+/* 1 iff `n` is our TGID or one of our TIDs (the `Tgid:` line of
+ * /proc/<n>/status). Our TGID costs no syscall; not cached otherwise. */
 static int is_my_tid(long n)
 {
 	if (n <= 0 || n > 0x7fffffff) return 0;
@@ -63,10 +53,7 @@ static int is_my_tid(long n)
 	if (r <= 0) return 0;
 	buf[r] = 0;
 
-	/* Walk lines looking for "Tgid:". The kernel emits it within the
-	 * first ~12 lines, well inside the 511-byte read. Anchor at start
-	 * of line so a hypothetical other field whose value happens to
-	 * contain the byte sequence "Tgid:" can't fool the scan. */
+	/* "Tgid:" is within the first lines, at the start of a line. */
 	const char *p = buf;
 	while (*p) {
 		if ((p == buf || p[-1] == '\n') &&
@@ -87,26 +74,13 @@ static int is_my_tid(long n)
 	return 0;
 }
 
-/* If `path` is "/proc/self/<x>", "/proc/thread-self/<x>" or
- * "/proc/<tid>/<x>", return a pointer to "<x>" and set `*tid_out` to
- * the effective tid: -1 for a literal "self"/"thread-self" (both name
- * our process; every synthesized target — maps, exe, cwd, fd — is
- * per-mm/per-process, so the thread distinction doesn't matter here,
- * and letting thread-self fall through leaked untranslated host paths
- * via thread-self/maps and libtawcroot.so via thread-self/exe), else
- * the numeric tid. Ownership is NOT resolved here — the
- * caller decides via resolve_mine(), so classifications that don't
- * care (fd links) skip the /proc/<n>/status read entirely. Also peels
- * an optional "task/<tid>/" segment after `self/` or `<tid>/`, since
- * /proc/<pid>/task/<tid>/maps is per-mm (identical to .../maps) and
- * /exe is a symlink to the same exe; a peeled inner tid replaces the
- * effective tid (the kernel ENOENTs a task dir under the wrong pid, so
- * a mixed self/foreign pairing never produces output anyway). Returns
- * NULL when the shape doesn't match at all.
- *
- * Strict on the prefix bytes: paths like "/proc/foo/../self/exe" are
- * caught only after the guest's libc canonicalizes them (the typical
- * flow). */
+/* For a /proc-relative "self/<x>", "thread-self/<x>" or "<tid>/<x>",
+ * with an optional "task/<tid>/" after it, return "<x>" and set
+ * *tid_out to the effective tid: -1 for self/thread-self (every
+ * synthesized target is per-process, so the thread doesn't matter),
+ * else the innermost numeric tid. Ownership is left to resolve_mine()
+ * so callers that don't care skip the status read. NULL when the shape
+ * doesn't match. */
 static const char *strip_pid_prefix_rel(const char *t, long *tid_out)
 {
 	*tid_out = -1;
@@ -133,12 +107,8 @@ static const char *strip_pid_prefix_rel(const char *t, long *tid_out)
 		return 0;
 	}
 
-	/* Optional "task/<tid>/" peel. On any structural problem with the
-	 * inner segment (no digits, overflow, missing trailing slash) we
-	 * leave `after_pid` alone; the caller's tail-match (e.g. against
-	 * "maps") then fails and synthesis doesn't fire. `/proc/self/task/`
-	 * itself is never a synthesis target, so the difference is
-	 * academic. */
+	/* A malformed task segment is left in the tail, where the
+	 * caller's match fails. */
 	if (after_pid[0] == 't' && after_pid[1] == 'a' &&
 	    after_pid[2] == 's' && after_pid[3] == 'k' &&
 	    after_pid[4] == '/') {
@@ -165,33 +135,16 @@ static const char *strip_proc_pid_prefix(const char *path, long *tid_out)
 	return strip_pid_prefix_rel(path + 6, tid_out);
 }
 
-/* Resolve a strip_proc_pid_prefix tid to "names our process". -1
- * ("self") is ours by definition; numeric tids pay the status read. */
+/* Does a strip_pid_prefix_rel tid name our process? */
 static int resolve_mine(long tid)
 {
 	return tid < 0 ? 1 : is_my_tid(tid);
 }
 
-/* Byte length of the dir/entry MAGIC LINK prefix in a /proc-relative
- * suffix (no leading "/proc/") — the shapes where a syscall acts on the
- * host inode the link names (or resolves through) rather than on a
- * procfs file:
- *
- *   (self|thread-self|<pid>)/(task/<tid>/)?(fd|map_files)/<entry>
- *   (self|thread-self|<pid>)/(task/<tid>/)?(cwd|root)
- *
- * Callers readlink exactly the returned prefix (kernel ground truth,
- * also right when the path resolves THROUGH the link, e.g.
- * self/fd/3/sub or self/cwd/name). 0 = no match. Lives here, sharing
- * strip_pid_prefix_rel, so the grammar can't drift from the shadow
- * classifiers' (an earlier copy in syscalls_fs.c missed task/<tid>/).
- *
- * `kind` (optional) reports which containment rule the link falls
- * under — see the TAWCROOT_PROC_MAGIC_* comments in proc_shadow.h.
- * Ownership is resolved (one /proc/<n>/status read for a numeric pid
- * that isn't ours) only when the caller asks for a kind AND the grammar
- * already matched, so the prefix-only callers pay nothing. */
-static size_t magic_link_prefix(const char *suf, int *kind)
+/* See proc_shadow.h. Ownership (a /proc/<n>/status read for a numeric
+ * pid that isn't ours) is resolved only when `kind` is asked for and
+ * the grammar matched. */
+size_t tawcroot_proc_magic_link_classify(const char *suf, int *kind)
 {
 	if (kind) *kind = TAWCROOT_PROC_MAGIC_NONE;
 	long tid;
@@ -202,12 +155,12 @@ static size_t magic_link_prefix(const char *suf, int *kind)
 		p = tail + 3;
 	} else if (tawc_starts_with(tail, "map_files/")) {
 		p = tail + 10;
-	} else if (tail[0] == 'c' && tail[1] == 'w' && tail[2] == 'd' &&
+	} else if (tawc_starts_with(tail, "cwd") &&
 		   (tail[3] == 0 || tail[3] == '/')) {
 		if (kind) *kind = TAWCROOT_PROC_MAGIC_CONTAIN;
 		return (size_t)(tail + 3 - suf);
-	} else if (tail[0] == 'r' && tail[1] == 'o' && tail[2] == 'o' &&
-		   tail[3] == 't' && (tail[4] == 0 || tail[4] == '/')) {
+	} else if (tawc_starts_with(tail, "root") &&
+		   (tail[4] == 0 || tail[4] == '/')) {
 		if (kind)
 			*kind = resolve_mine(tid) ? TAWCROOT_PROC_MAGIC_ROOT_OWN
 						  : TAWCROOT_PROC_MAGIC_CONTAIN;
@@ -224,22 +177,7 @@ static size_t magic_link_prefix(const char *suf, int *kind)
 	return (size_t)(p - suf);
 }
 
-size_t tawcroot_proc_magic_link_prefix(const char *suf)
-{
-	return magic_link_prefix(suf, 0);
-}
 
-size_t tawcroot_proc_magic_link_classify(const char *suf, int *kind)
-{
-	return magic_link_prefix(suf, kind);
-}
-
-/* Compose `dirfd`'s host path (resolved via /proc/self/fd/<n>) with a
- * relative guest path into `out`. Used to catch fd-relative /proc/self
- * accesses (e.g. openat(proc_dir_fd, "self/maps", ...)) before
- * strip_proc_self_prefix runs. Returns the composed length on success
- * or -errno. Caller passes the literal guest-supplied relative string;
- * dirfd must be non-negative and != AT_FDCWD. */
 long tawcroot_compose_fd_relative(int dirfd, const char *gpath_str,
 				char *out, size_t cap)
 {
@@ -281,28 +219,9 @@ int tawcroot_proc_link_classify(const char *path)
 	return TAWCROOT_PROC_LINK_NONE;
 }
 
-int tawcroot_proc_exe_classify(const char *path)
-{
-	switch (tawcroot_proc_link_classify(path)) {
-	case TAWCROOT_PROC_LINK_EXE_SELF:  return TAWCROOT_PROC_EXE_SELF;
-	case TAWCROOT_PROC_LINK_EXE_OTHER: return TAWCROOT_PROC_EXE_OTHER;
-	default:                           return TAWCROOT_PROC_EXE_NONE;
-	}
-}
-
 int tawcroot_is_proc_self_exe(const char *path)
 {
-	return tawcroot_proc_exe_classify(path) == TAWCROOT_PROC_EXE_SELF;
-}
-
-int tawcroot_is_proc_self_cwd(const char *path)
-{
-	return tawcroot_proc_link_classify(path) == TAWCROOT_PROC_LINK_CWD;
-}
-
-int tawcroot_is_proc_fd_link(const char *path)
-{
-	return tawcroot_proc_link_classify(path) == TAWCROOT_PROC_LINK_FD;
+	return tawcroot_proc_link_classify(path) == TAWCROOT_PROC_LINK_EXE_SELF;
 }
 
 int tawcroot_proc_self_fd_num(const char *path)
@@ -322,60 +241,193 @@ int tawcroot_proc_self_fd_num(const char *path)
 	return (int)n;
 }
 
-static int is_proc_self_maps(const char *path)
+/* Classify a folded "proc/..." path (no leading '/'). */
+static int shadow_classify_rel(const char *p)
 {
+	if (!tawc_starts_with(p, "proc/")) return TAWCROOT_PROC_SHADOW_NONE;
+	p += 5;
+	static const struct { const char *name; int kind; } files[] = {
+		{ "sys/kernel/overflowuid", TAWCROOT_PROC_SHADOW_OVERFLOWUID },
+		{ "sys/kernel/overflowgid", TAWCROOT_PROC_SHADOW_OVERFLOWGID },
+		/* Only the file: the directory and per-bus subdirs keep the
+		 * kernel's EACCES. */
+		{ "bus/pci/devices",        TAWCROOT_PROC_SHADOW_PCI_DEVICES },
+		{ "stat",                   TAWCROOT_PROC_SHADOW_STAT },
+		{ "version",                TAWCROOT_PROC_SHADOW_VERSION },
+		{ "uptime",                 TAWCROOT_PROC_SHADOW_UPTIME },
+		{ "loadavg",                TAWCROOT_PROC_SHADOW_LOADAVG },
+	};
+	for (size_t i = 0; i < sizeof files / sizeof files[0]; i++)
+		if (tawc_streq(p, files[i].name)) return files[i].kind;
+	/* Last: the only kind that can cost a /proc/<n>/status read. */
 	long tid;
-	const char *tail = strip_proc_pid_prefix(path, &tid);
-	return tail && tawc_streq(tail, "maps") && resolve_mine(tid);
-}
-
-/* The one classifier behind all four surfaces. Every shadowed path is
- * under /proc, so the prefix test fast-outs the overwhelming majority
- * of stats and accesses before any string compare.
- *
- * /proc/bus/pci: only the `devices` file matches. The directory itself
- * and its per-bus subdirs are not shadowed — guests that want to walk
- * them get the kernel's normal -EACCES, same as before. */
-int tawcroot_proc_shadow_classify(const char *path)
-{
-	if (!tawc_starts_with(path, "/proc/"))
-		return TAWCROOT_PROC_SHADOW_NONE;
-	if (tawc_streq(path, "/proc/sys/kernel/overflowuid"))
-		return TAWCROOT_PROC_SHADOW_OVERFLOWUID;
-	if (tawc_streq(path, "/proc/sys/kernel/overflowgid"))
-		return TAWCROOT_PROC_SHADOW_OVERFLOWGID;
-	if (tawc_streq(path, "/proc/bus/pci/devices"))
-		return TAWCROOT_PROC_SHADOW_PCI_DEVICES;
-	if (tawc_streq(path, "/proc/stat"))
-		return TAWCROOT_PROC_SHADOW_STAT;
-	if (tawc_streq(path, "/proc/version"))
-		return TAWCROOT_PROC_SHADOW_VERSION;
-	if (tawc_streq(path, "/proc/uptime"))
-		return TAWCROOT_PROC_SHADOW_UPTIME;
-	if (tawc_streq(path, "/proc/loadavg"))
-		return TAWCROOT_PROC_SHADOW_LOADAVG;
-	/* Last: the only kind whose match can cost a /proc/<n>/status
-	 * read (numeric-pid ownership resolution). */
-	if (is_proc_self_maps(path))
+	const char *tail = strip_pid_prefix_rel(p, &tid);
+	if (tail && tawc_streq(tail, "maps") && resolve_mine(tid))
 		return TAWCROOT_PROC_SHADOW_MAPS;
 	return TAWCROOT_PROC_SHADOW_NONE;
 }
 
-/* /proc/self/maps shadow fd. Read the kernel's maps file in full,
- * reverse-translate each path field via the rootfs/bind tables, and
- * write the result into a memfd that we hand back to the guest.
+/* The one classifier behind all four surfaces. `//`, `.` and `..`
+ * spellings are folded lexically, as the translator would, so
+ * /proc/./stat can't reach the denied inode; a trailing '/' or '/.'
+ * asks for a directory and never matches a shadowed file. */
+int tawcroot_proc_shadow_classify(const char *path)
+{
+	if (!tawc_starts_with(path, "/proc/"))
+		return TAWCROOT_PROC_SHADOW_NONE;
+	int fold = 0;
+	size_t n = 0;
+	for (; path[n]; n++)
+		if (path[n] == '/' && (path[n + 1] == '/' || path[n + 1] == '.'))
+			fold = 1;
+	if (!fold) return shadow_classify_rel(path + 1);
+	if (path[n - 1] == '/' || (path[n - 1] == '.' && path[n - 2] == '/'))
+		return TAWCROOT_PROC_SHADOW_NONE;
+	TAWCROOT_PATH_SCRATCH_AUTO(scratch);
+	if (tawcroot_path_fold_absolute(path, scratch->buf[0],
+					TAWCROOT_PATH_SCRATCH_SIZE) < 0)
+		return TAWCROOT_PROC_SHADOW_NONE;
+	return shadow_classify_rel(scratch->buf[0]);
+}
+
+/* Find the start of the path field in a maps line.
  *
- * Both buffers GROW as needed rather than capping at a fixed size: a
- * Firefox-scale process (>10k mappings) overflows a 1 MiB cap, and the
- * old code truncated the read mid-line (the rewriter then processed a
- * cut-off partial line) and ENOSPC'd when reverse-translation made the
- * output longer than the input. We start at 1 MiB (covers most
- * processes in one allocation, minimising self-perturbation of the
- * maps we're reading) and double on demand.
+ * Format: addr-range perms offset dev inode <whitespace>path
+ * Path may be empty, a real path starting with '/', a `[bracketed]`
+ * marker, or `(deleted)` etc. The kernel's show_map_vma escapes only
+ * '\n' inside the path (as '\012'); spaces appear literally — the
+ * '\040' space-escaping is /proc/mounts, not maps. Once we've crossed
+ * the inode/whitespace boundary, everything until '\n' is the path
+ * field.
  *
- * All allocations are anonymous mmaps (not on the SIGSYS handler's tiny
- * stack) and freed before return. memfd_create needs no privileges and
- * works on every kernel we target (≥ 3.17). */
+ * Returns the byte offset within `line[0..len)` of the first byte of
+ * the path field, or `len` if no path is present (line is shorter
+ * than the 5 mandatory fields).
+ *
+ * Strategy: walk to the end of the inode field (5th run of
+ * non-whitespace tokens), then skip whitespace.
+ */
+static size_t find_path_offset(const char *line, size_t len)
+{
+	size_t i = 0;
+	int    fields = 0;
+	while (i < len && line[i] != '\n') {
+		/* skip leading whitespace */
+		while (i < len && line[i] != '\n' &&
+		       (line[i] == ' ' || line[i] == '\t')) i++;
+		if (i >= len || line[i] == '\n') break;
+		/* if we already have 5 fields, the next token IS the path */
+		if (fields == 5) return i;
+		/* consume one non-whitespace token */
+		while (i < len && line[i] != '\n' &&
+		       line[i] != ' ' && line[i] != '\t') i++;
+		fields++;
+	}
+	return i;  /* end-of-line: no path field */
+}
+
+/* The kernel appends exactly one tag to a maps path: " (deleted)" for
+ * unlinked files (fs/proc/task_mmu.c show_map_vma). Split it off by
+ * matching that literal suffix; any other " (" sequence is part of the
+ * path itself. A file whose real name ends in " (deleted)" is
+ * indistinguishable from the kernel tag — we split it anyway, same as
+ * every other maps consumer. Returns the path length with the tag (if
+ * present) excluded. */
+static size_t split_deleted_tag(const char *path, size_t len)
+{
+	static const char tag[]   = " (deleted)";
+	const size_t      tag_len = sizeof tag - 1;
+	if (len >= tag_len &&
+	    memcmp(path + len - tag_len, tag, tag_len) == 0)
+		return len - tag_len;
+	return len;
+}
+
+/* Write `n` bytes; returns -ENOSPC if buffer would overflow. */
+static long out_write(char *out, size_t out_cap, size_t *off,
+		      const char *src, size_t n)
+{
+	if (*off + n > out_cap) return TAWC_ENOSPC;
+	for (size_t i = 0; i < n; i++) out[*off + i] = src[i];
+	*off += n;
+	return 0;
+}
+
+long tawcroot_proc_maps_rewrite(const char *in, size_t in_len,
+				char *out, size_t out_cap)
+{
+	if (!in || !out) return TAWC_ENOSPC;
+
+	TAWCROOT_PATH_SCRATCH_AUTO(scratch);
+	char *xlated = scratch->buf[0];
+
+	size_t out_off = 0;
+	size_t i       = 0;
+	while (i < in_len) {
+		/* find end of this line (inclusive of '\n' if present) */
+		size_t line_end = i;
+		while (line_end < in_len && in[line_end] != '\n') line_end++;
+		int has_nl = (line_end < in_len);
+		size_t line_len = line_end - i;
+		const char *line = in + i;
+
+		size_t path_off = find_path_offset(line, line_len);
+		size_t path_len = line_len - path_off;
+
+		/* Decide whether to attempt rewrite:
+		 *   - empty path → emit verbatim
+		 *   - starts with '[' → bracketed pseudo-path, emit verbatim
+		 *   - starts with '/' → real path, try reverse-translate
+		 *   - anything else → emit verbatim (defensive) */
+		const char *p = line + path_off;
+		int do_rewrite = (path_len > 0 && p[0] == '/');
+
+		/* Emit prefix (everything up to the path field) verbatim. */
+		long e = out_write(out, out_cap, &out_off, line, path_off);
+		if (e < 0) return e;
+
+		if (do_rewrite) {
+			/* Reverse-translate only the path proper; the kernel
+			 * " (deleted)" tag, if any, is re-attached verbatim. */
+			size_t plen = split_deleted_tag(p, path_len);
+
+			long rl = tawcroot_host_path_to_guest_abs(
+				p, plen, xlated, TAWCROOT_PATH_SCRATCH_SIZE);
+			if (rl > 0) {
+				e = out_write(out, out_cap, &out_off,
+					      xlated, (size_t)rl);
+				if (e < 0) return e;
+				/* trailing tag (e.g. " (deleted)") + rest */
+				e = out_write(out, out_cap, &out_off,
+					      p + plen, path_len - plen);
+				if (e < 0) return e;
+			} else {
+				/* No prefix matched — emit the path verbatim. */
+				e = out_write(out, out_cap, &out_off,
+					      p, path_len);
+				if (e < 0) return e;
+			}
+		} else {
+			e = out_write(out, out_cap, &out_off, p, path_len);
+			if (e < 0) return e;
+		}
+
+		if (has_nl) {
+			e = out_write(out, out_cap, &out_off, "\n", 1);
+			if (e < 0) return e;
+			i = line_end + 1;
+		} else {
+			i = line_end;
+		}
+	}
+	return (long)out_off;
+}
+
+/* /proc/self/maps shadow: read the kernel's file in full, rewrite each
+ * path, hand back a memfd. Both buffers are anonymous mmaps that grow
+ * by doubling from 1 MiB (one allocation for most processes, little
+ * self-perturbation of the maps being read; a Firefox-scale process
+ * needs more). */
 #define MAPS_BUF_SIZE  ((size_t)1 << 20)
 /* Hard ceiling so a runaway never exhausts address space; 256 MiB is
  * orders of magnitude past any real /proc/self/maps. */
@@ -464,13 +516,6 @@ static long open_proc_maps_shadow(void)
 	if (in_len < 0) return in_len;
 	char *in_buf = (char *)(uintptr_t)in_region;
 
-	tawcroot_proc_rewrite_ctx ctx = {
-		.rootfs_host_path     = tawcroot_rootfs_host_path,
-		.rootfs_host_path_len = tawcroot_rootfs_host_path_len,
-		.binds                = tawcroot_binds,
-		.n_binds              = tawcroot_n_binds,
-	};
-
 	/* Output: reverse-translation can lengthen lines (a bind dst
 	 * longer than its src), so size above the input by half again plus
 	 * a megabyte and grow-retry on ENOSPC. */
@@ -483,7 +528,7 @@ static long open_proc_maps_shadow(void)
 	long out_len;
 	for (;;) {
 		out_len = tawcroot_proc_maps_rewrite(
-			&ctx, in_buf, (size_t)in_len,
+			in_buf, (size_t)in_len,
 			(char *)(uintptr_t)out_region, out_cap);
 		if (out_len != TAWC_ENOSPC) break;
 		if (out_cap >= MAPS_BUF_MAX) break;  /* ceiling */
@@ -507,26 +552,15 @@ static long open_proc_maps_shadow(void)
 	return memfd;
 }
 
-/* /proc/sys/kernel/overflow{uid,gid} shadow fd. Returns a memfd preloaded
- * with the Linux-conventional "65534\n" (documented in
- * Documentation/admin-guide/sysctl/kernel.rst). Stays in lockstep with
- * the kernel default; the value hasn't changed since the sysctl landed,
- * and uid/gid have always shared it. The `memfd_name` distinguishes
- * the two in /proc/self/fd/<fd> readlinks — "/memfd:tawcroot-overflowuid
- * (deleted)" — which is useful when reading the diagnostic output of a
- * guest that strerror()s its way through bwrap. */
+/* /proc/sys/kernel/overflow{uid,gid}: the kernel default "65534\n".
+ * The memfd name tells the two apart in fd readlinks. */
 static long open_proc_overflow_id_shadow(const char *memfd_name)
 {
 	return memfd_from_bytes(memfd_name, "65534\n", 6);
 }
 
-/* /proc/bus/pci/devices shadow fd. Returns an empty memfd — that's the
- * legitimate "no PCI devices visible" state that libpci's procfs back-
- * end is designed to handle. See the head-of-handle_openat comment for
- * why this matters (Mozilla glxtest -> WebRender disable cascade). The
- * memfd starts at offset 0 with size 0, so no write loop or lseek is
- * needed; -errno from memfd_create flows back to the guest verbatim,
- * same as the other two shadows. */
+/* /proc/bus/pci/devices: empty, the "no PCI devices" state libpci
+ * handles (the real file's EACCES makes it exit(1); see handle_openat). */
 static long open_proc_bus_pci_devices_shadow(void)
 {
 	return tawc_memfd_create("tawcroot-pci-devices",
@@ -735,11 +769,7 @@ long tawcroot_proc_shadow_stat(int kind, struct stat *out)
 	out->st_ino = (__typeof__(out->st_ino))shadow_ino(kind);
 	out->st_mode = S_IFREG | 0444;
 	out->st_nlink = 1;
-	out->st_uid = 0;
-	out->st_gid = 0;
-	out->st_size = 0;
 	out->st_blksize = 1024;
-	out->st_blocks = 0;
 	out->st_atim.tv_sec = sec; out->st_atim.tv_nsec = nsec;
 	out->st_mtim.tv_sec = sec; out->st_mtim.tv_nsec = nsec;
 	out->st_ctim.tv_sec = sec; out->st_ctim.tv_nsec = nsec;
@@ -749,28 +779,10 @@ long tawcroot_proc_shadow_stat(int kind, struct stat *out)
 long tawcroot_proc_shadow_statx(int kind, unsigned int mask,
 				struct statx *out)
 {
-	if (kind <= TAWCROOT_PROC_SHADOW_NONE ||
-	    kind > TAWCROOT_PROC_SHADOW_KIND_MAX)
-		return TAWC_EINVAL;
-	proc_dev_probe();
-	long sec, nsec;
-	realtime_now(&sec, &nsec);
-
-	memset(out, 0, sizeof *out);
-	out->stx_dev_major = proc_dev_major_cache;
-	out->stx_dev_minor = proc_dev_minor_cache;
-	out->stx_ino = shadow_ino(kind);
-	out->stx_mode = (uint16_t)(S_IFREG | 0444);
-	out->stx_nlink = 1;
-	out->stx_uid = 0;
-	out->stx_gid = 0;
-	out->stx_size = 0;
-	out->stx_blksize = 1024;
-	out->stx_blocks = 0;
-	out->stx_atime.tv_sec = sec; out->stx_atime.tv_nsec = (uint32_t)nsec;
-	out->stx_mtime.tv_sec = sec; out->stx_mtime.tv_nsec = (uint32_t)nsec;
-	out->stx_ctime.tv_sec = sec; out->stx_ctime.tv_nsec = (uint32_t)nsec;
-	out->stx_mask = STATX_BASIC_STATS;
+	struct stat st;
+	long e = tawcroot_proc_shadow_stat(kind, &st);
+	if (e) return e;
+	tawcroot_stat_to_statx(&st, out);
 	/* Mount id: no backing fd for the synthetic file, but it claims to
 	 * live on the procfs mount, so an O_PATH fd of /proc answers for
 	 * it. Same reason the shm synthesizers fill one — systemd's

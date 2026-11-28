@@ -93,7 +93,7 @@ TESTHOST_CFLAGS := $(TAWC_CFLAGS) -DTAWCROOT_TESTHOST=1 -I$(TS)/testhost/include
 # Prod link order decides the shipped bytes (reproducible builds), so it is
 # pinned here; files not listed are appended in sorted order.
 PROD_ORDER := main io strings filter filter_build handler dispatch rescue path \
-    path_scratch path_fold path_orchestrate path_resolve proc_rewrite \
+    path_scratch path_walk \
     proc_shadow identity syscalls_fs syscalls_fs_legacy syscalls_link \
     syscalls_stat syscalls_xattr syscalls_fd linkstore dirent_filter \
     syscalls_control chroot shm signal_shadow sigalt syscalls_socket rtnl_emu \

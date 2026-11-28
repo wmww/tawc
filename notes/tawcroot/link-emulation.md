@@ -132,7 +132,7 @@ form and keep behaving as plain symlinks; no migration.
    (memfd, O_EXCL temps, fully unlinked) → deliberate EXDEV.
 4. Hardlink-of-a-symlink: NEW stores the symlink itself as the object.
    The resolver splices a symlink object's target back into the guest
-   walk (`readlink_store` oracle member) — relative targets resolve
+   walk (`readlink_store` in path_walk.c) — relative targets resolve
    against each NAME's parent dir, absolute targets through the guest
    view, exactly like real hardlinked symlinks. NOFOLLOW stats report
    the object's real S_IFLNK mode; readlink forwards the object's

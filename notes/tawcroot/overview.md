@@ -156,9 +156,8 @@ demand, not proactively.
 emulation uses `tawcroot_rootfs_fd` + `tawcroot_rootfs_host_path`
 + `active`-flagged bind entries as the "current root view";
 chroot swaps all of them in place and rebuilds the symlink memo
-cache. The handler lives in one .c file (`src/chroot.c`) plus a
-pure helper (`tawcroot_path_binds_reanchor` in
-`path_orchestrate.c`).
+cache. The handler lives in `src/chroot.c`, plus a pure helper
+(`tawcroot_path_binds_reanchor` in `path.c`).
 
 The architecture is therefore deliberately structured to make adding
 those things later cheap, not just to ship MVP fast:
