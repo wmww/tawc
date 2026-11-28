@@ -25,6 +25,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/auxv.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -63,6 +64,7 @@ static const char *errname(int e)
 	case ENOEXEC:      return "ENOEXEC";
 	case ENOMEM:       return "ENOMEM";
 	case ELOOP:        return "ELOOP";
+	case EBADF:        return "EBADF";
 	}
 	snprintf(buf, sizeof buf, "errno %d", e);
 	return buf;
@@ -186,6 +188,56 @@ static void shebang_cases(void)
 	}
 }
 
+static void try_fexecve(const char *name, int fd)
+{
+	/* fexecve() is execveat(fd, "", AT_EMPTY_PATH) in glibc. */
+	pid_t pid = fork();
+	if (pid == 0) {
+		char *v[] = { "x", "ok", NULL }, *e[] = { NULL };
+		fexecve(fd, v, e);
+		_exit(100 + errno);
+	}
+	int st;
+	waitpid(pid, &st, 0);
+	if (WIFEXITED(st) && WEXITSTATUS(st) >= 100)
+		printf("%s: %s\n", name, errname(WEXITSTATUS(st) - 100));
+	else if (WIFEXITED(st) && WEXITSTATUS(st) == 0)
+		printf("%s: ok\n", name);
+	else
+		printf("%s: status %d\n", name, st);
+	fflush(stdout);
+	close(fd);
+}
+
+static int copy_self(int to)
+{
+	int from = open(self, O_RDONLY);
+	char buf[65536];
+	ssize_t n;
+	while ((n = read(from, buf, sizeof buf)) > 0)
+		if (write(to, buf, (size_t)n) != n) return -1;
+	close(from);
+	return 0;
+}
+
+static void fexecve_cases(void)
+{
+	int m = memfd_create("exec-limits", 0);
+	copy_self(m);
+	try_fexecve("fexecve_memfd", m);
+
+	char p[1200];
+	snprintf(p, sizeof p, "%s/exec-limits-%d-unlinked", tmpdir, (int)getpid());
+	int f = open(p, O_RDWR | O_CREAT | O_TRUNC, 0755);
+	copy_self(f);
+	close(f);
+	f = open(p, O_RDONLY);
+	unlink(p);
+	try_fexecve("fexecve_unlinked", f);
+
+	try_fexecve("fexecve_bad_fd", 999);
+}
+
 static void report(void)
 {
 	char *noenv[] = { NULL };
@@ -282,6 +334,9 @@ static void report(void)
 	sigemptyset(&pre_block);
 
 	shebang_cases();
+
+	/* fexecve of files with no path: a memfd, an unlinked copy. */
+	fexecve_cases();
 
 	/* The guest auxv carries the host's entries and the virtual ids. */
 	char *ax[] = { "x", "auxv", NULL };

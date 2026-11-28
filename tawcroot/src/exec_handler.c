@@ -363,8 +363,9 @@ static long splice_shebang_argv(struct exec_scratch *s, struct collect *c,
  * errors, post-shebang E2BIG). `path` is the untranslated guest path;
  * argv/envp are guest pointer arrays (NULL = empty). */
 static long prepare(struct exec_scratch *s, const char *path,
-                    const char *const *argv, const char *const *envp,
-                    uint64_t sigmask, struct exec_prep *prep)
+                    int empty_path_fd, const char *const *argv,
+                    const char *const *envp, uint64_t sigmask,
+                    struct exec_prep *prep)
 {
 	/* execve("/proc/self/exe") names libtawcroot.so to the kernel;
 	 * re-exec the guest binary instead, as readlinkat reports it.
@@ -375,6 +376,23 @@ static long prepare(struct exec_scratch *s, const char *path,
 	/* (1) Like the kernel, lookup and permission errors win over
 	 * E2BIG. */
 	long probe = exec_open(path);
+	/* fexecve of a file with no path in the view (a memfd, an
+	 * unlinked file): exec the fd itself, named /dev/fd/N like the
+	 * kernel's bprm->filename. */
+	if (probe == TAWC_ENOENT && empty_path_fd >= 0) {
+		char proc[32];
+		long pn = tawc_proc_fd_path(proc, sizeof proc, empty_path_fd, 0);
+		if (pn < 0) return pn;
+		probe = tawc_openat(AT_FDCWD, proc, O_RDONLY | O_CLOEXEC, 0);
+		size_t pos = 0;
+		s->path[0] = 0;
+		long ar = tawc_str_append(s->path, sizeof s->path, &pos,
+		                          "/dev/fd/");
+		if (!ar) ar = tawc_str_append_dec(s->path, sizeof s->path,
+		                                  &pos, empty_path_fd);
+		if (ar < 0 && probe >= 0) { tawc_close((int)probe); probe = ar; }
+		path = s->path;
+	}
 	if (probe < 0) return probe;
 	long r = probe_check_executable((int)probe);
 	if (r < 0) { tawc_close((int)probe); return r; }
@@ -611,11 +629,11 @@ static long commit(struct exec_prep *prep)
 
 /* prepare on `s` (which this unmaps), then commit. */
 static long exec_run(struct exec_scratch *s, const char *path,
-                     const char *const *argv, const char *const *envp,
-                     uint64_t sigmask)
+                     int empty_path_fd, const char *const *argv,
+                     const char *const *envp, uint64_t sigmask)
 {
 	struct exec_prep prep;
-	long r = prepare(s, path, argv, envp, sigmask, &prep);
+	long r = prepare(s, path, empty_path_fd, argv, envp, sigmask, &prep);
 	(void)tawc_munmap(s, sizeof *s);
 	if (r < 0) return r;
 	/* commit() execveats past the dispatch wrapper, which would then
@@ -636,9 +654,11 @@ static uint64_t guest_sigmask(const ucontext_t *uc)
 }
 
 /* Copy the guest path into s->path and, for a dirfd-relative
- * execveat, join it onto the dirfd's guest path in s->resolved. */
+ * execveat, join it onto the dirfd's guest path in s->resolved. An
+ * fexecve-shaped call sets *empty_path_fd to the fd. */
 static long exec_path(struct exec_scratch *s, int dirfd,
-                      const char *guest_path, int flags, const char **out)
+                      const char *guest_path, int flags, const char **out,
+                      int *empty_path_fd)
 {
 	if (!guest_path) return TAWC_EFAULT;
 	long pn = tawc_copy_string_from_guest(s->path, sizeof s->path,
@@ -647,21 +667,26 @@ static long exec_path(struct exec_scratch *s, int dirfd,
 	*out = s->path;
 	if (dirfd == AT_FDCWD || s->path[0] == '/') return 0;
 	if (s->path[0] == 0 && !(flags & AT_EMPTY_PATH)) return TAWC_ENOENT;
+	if (tawc_fcntl(dirfd, F_GETFD, 0) < 0) return TAWC_EBADF;
 
 	long rn = tawcroot_fd_to_guest_abs(dirfd, s->resolved,
 	                                   sizeof s->resolved);
-	if (rn < 0) return rn;
-	if (s->path[0] != 0) {
-		size_t len = (size_t)rn;
-		long ar = 0;
-		if (len == 0) return TAWC_EINVAL;
-		if (s->resolved[len - 1] != '/')
-			ar = tawc_str_append(s->resolved, sizeof s->resolved,
-			                     &len, "/");
-		if (!ar) ar = tawc_str_append(s->resolved, sizeof s->resolved,
-		                              &len, s->path);
-		if (ar < 0) return ar;
+	if (s->path[0] == 0) {
+		/* No guest path for the fd: prepare execs the fd itself. */
+		*empty_path_fd = dirfd;
+		if (rn < 0) s->resolved[0] = 0;
+		*out = s->resolved;
+		return 0;
 	}
+	if (rn < 0) return rn;
+	size_t len = (size_t)rn;
+	long ar = 0;
+	if (len == 0) return TAWC_EINVAL;
+	if (s->resolved[len - 1] != '/')
+		ar = tawc_str_append(s->resolved, sizeof s->resolved, &len, "/");
+	if (!ar) ar = tawc_str_append(s->resolved, sizeof s->resolved, &len,
+	                              s->path);
+	if (ar < 0) return ar;
 	*out = s->resolved;
 	return 0;
 }
@@ -678,12 +703,14 @@ static long exec_trapped(int dirfd, const char *guest_path,
 	struct exec_scratch *s = anon_map(sizeof *s);
 	if (!s) return TAWC_ENOMEM;
 	const char *path;
-	long r = exec_path(s, dirfd, guest_path, flags, &path);
+	int empty_path_fd = -1;
+	long r = exec_path(s, dirfd, guest_path, flags, &path, &empty_path_fd);
 	if (r < 0) {
 		(void)tawc_munmap(s, sizeof *s);
 		return r;
 	}
-	return exec_run(s, path, argv, envp, guest_sigmask(uc));
+	return exec_run(s, path, empty_path_fd, argv, envp,
+	                guest_sigmask(uc));
 }
 
 static long handle_execve(const tawcroot_syscall_args *args, ucontext_t *uc)
@@ -717,5 +744,5 @@ long tawcroot_exec_handler_perform(const char *path,
 	}
 	struct exec_scratch *s = anon_map(sizeof *s);
 	if (!s) return TAWC_ENOMEM;
-	return exec_run(s, path, argv, envp, 0);
+	return exec_run(s, path, -1, argv, envp, 0);
 }
