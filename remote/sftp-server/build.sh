@@ -56,16 +56,31 @@ build_abi() {
     touch "$work/configure" "$work/config.h.in"
 
     echo "==> configuring sftp-server ($abi)"
+    # Always cross: without --build, a host with qemu binfmt runs the
+    # test programs and gets different answers than F-Droid's VM, which
+    # broke v6's reproducible build. The cache vars and the config.h
+    # fixup below restore what bionic really does.
     # recallocarray: in libc.a but undeclared by bionic's headers.
-    (cd "$work" && ./configure --host="$abi-linux-android" \
+    (cd "$work" && ./configure --build=x86_64-pc-linux-gnu --host="$abi-linux-android" \
         CC="$cc" AR="$NDK_BIN/llvm-ar" RANLIB="$NDK_BIN/llvm-ranlib" \
         CFLAGS="-O2 -D__sentinel__=__sentinel__ -include $HERE/android-compat.h" \
         LDFLAGS="-static -Wl,-z,max-page-size=16384 -Wl,--trace-symbol=getpwuid,--trace-symbol=getpwnam,--trace-symbol=getgrgid,--trace-symbol=getgrnam,--trace-symbol=initgroups" \
         ac_cv_func_recallocarray=no \
+        ac_cv_func_malloc_0_nonnull=yes ac_cv_func_realloc_0_nonnull=yes \
+        --with-maildir=/var/spool/mail \
         --without-openssl --without-zlib --without-pam --without-selinux \
         --without-security-key-builtin --disable-lastlog --disable-utmp \
         --disable-wtmp --disable-utmpx --disable-wtmpx \
         >"$work/configure.log" 2>&1) || { tail -20 "$work/configure.log" >&2; exit 1; }
+    grep -q 'cross compiling\.\.\. yes' "$work/configure.log" \
+        || { echo "ERROR: configure did not cross compile" >&2; exit 1; }
+    # Uncached run tests: bionic's d_name is 256 bytes, and /dev/ptmx exists.
+    local h="$work/config.h"
+    grep -qx '#define BROKEN_ONE_BYTE_DIRENT_D_NAME 1' "$h" \
+        && grep -qx '/\* #undef HAVE_DEV_PTMX \*/' "$h" \
+        || { echo "ERROR: unexpected config.h; update the fixup" >&2; exit 1; }
+    sed -i -e 's|^#define BROKEN_ONE_BYTE_DIRENT_D_NAME 1$|/* #undef BROKEN_ONE_BYTE_DIRENT_D_NAME */|' \
+        -e 's|^/\* #undef HAVE_DEV_PTMX \*/$|#define HAVE_DEV_PTMX 1|' "$h"
 
     "$cc" -O2 -Wall -Wextra -Werror -c "$HERE/guest-passwd.c" -o "$work/guest-passwd.o"
 

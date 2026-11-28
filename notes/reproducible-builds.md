@@ -46,6 +46,16 @@ binary matches the tagged source.
 - Checked 2026-09-18: cold caches, warm caches and 6 vs 24 cores gave
   byte-identical APKs. None of the usual suspects (`__DATE__`, hostname,
   parallel link order, AGP packaging order, Rust) showed up.
+- Host binfmt is a suspect those checks can't see: they all ran on one
+  host. v6 failed F-Droid's check because this host's qemu-aarch64
+  binfmt (flag `F`, so it works in podman too) ran the static
+  sftp-server's configure test programs, so configure decided it was
+  not cross compiling. F-Droid's VM has no binfmt. Autotools builds must
+  pass `--build` so they always take the cross path, and must preset any
+  `AC_RUN_IFELSE` answer that matters. The NDK's dynamic test binaries
+  can't run under qemu (no `/system/bin/linker64`), and neither can
+  libhybris's glibc ones (no aarch64 loader), so only static builds have
+  leaked so far.
 - `scripts/fdroid/compare-apks.py A B` compares entry by entry, ignoring
   the signing block. Run the spot-check before every tag.
 

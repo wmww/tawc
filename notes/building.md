@@ -541,7 +541,9 @@ remote/sftp-server/build.sh [--abi=aarch64|x86_64|both]
 Output: `app/src/main/jniLibs/<abi>/libsftp-server.so`, installed into each
 rootfs at `/usr/lib/tawc/sftp-server`. The bionic workarounds and the
 passwd-lookup guard are in [remote-access.md](remote-access.md)
-"sftp-server".
+"sftp-server". configure is forced into cross mode with bionic's answers preset,
+so the result does not depend on host binfmt
+([reproducible-builds.md](reproducible-builds.md)).
 
 ### proot (Termux fork → ships in APK as jniLib)
 
