@@ -80,11 +80,14 @@ test(hosted_reserved_fd_dup_family_ebadf)
 	test_int_eq(th_sys(TAWC_SYS_fcntl, rfd, F_GETFD, 0, 0, 0, 0),
 		    TAWC_EBADF);
 	test_int_eq(th_sys(TAWC_SYS_fchdir, rfd, 0, 0, 0, 0, 0), TAWC_EBADF);
+	/* fstat: EBADF before the buffer's EFAULT, like the kernel. */
+	test_int_eq(th_sys(TAWC_SYS_fstat, rfd, 0, 0, 0, 0, 0), TAWC_EBADF);
 
 	/* dup3 onto a reserved newfd: -EBADF (would otherwise clobber). */
 	long fd = th_sys(TAWC_SYS_openat, AT_FDCWD, "/etc/probe",
 			 O_RDONLY, 0, 0, 0);
 	test_true(fd >= 0);
+	test_int_eq(th_sys(TAWC_SYS_fstat, fd, 0, 0, 0, 0, 0), TAWC_EFAULT);
 	test_int_eq(th_sys(TAWC_SYS_dup3, fd, rfd, 0, 0, 0, 0), TAWC_EBADF);
 	test_int_eq(close((int)fd), 0);
 
