@@ -458,27 +458,44 @@ routes into a `/proc` bind whose suffix matches
 
 - **Own `root` is rewritten:** `/proc/self/root/X` is re-translated as
   `/X` in the current view — kernel-faithful for a chrooted process,
-  composes with emulated chroot. Bounded at 8 hops, then `-ELOOP`.
-- **Everything else resolves, then contains:** readlink exactly the
-  link, join the remainder, reverse-translate; out of view is
-  `-ENOENT`. Non-path targets (`pipe:[…]`, `anon_inode:…`) pass, and an
-  unreadable link keeps the kernel's errno.
-- **Own `fd/<n>` and `map_files/<n>` are exempt:** the guest already
-  holds that fd, so it grants nothing new; this keeps `/dev/stdin`,
-  `/dev/fd/<n>` and process substitution working. Another process's fd
-  links are contained.
+  composes with emulated chroot.
+- **Resolving through any other link is re-translated:** readlink
+  exactly the link, join the remainder, reverse-translate, and translate
+  that guest path again, so a guest `..` symlink behind
+  `/proc/self/fd/<n>/` or `/proc/self/cwd/` clamps at the view root
+  instead of being resolved by the kernel from the host inode. Out of
+  view is `-ENOENT`, except behind our own fd/map_files links, where
+  the guest holds the fd anyway and the kernel resolves as for a dirfd
+  outside the view. Non-path targets (`pipe:[…]`) and unreadable links
+  keep the kernel's errno.
+- **Our reserved fds are absent:** `fd/<n>` of our own process for a
+  reserved `n` (rootfs, bind srcs, link store, …; fdtab.h) is
+  `-ENOENT` in every mode — open, stat, lstat, readlink, traversal —
+  as for a closed fd, matching their absence from getdents.
+- **Bare leaf links:** a FOLLOW of our own `fd/<n>` is the kernel's
+  re-open (`/dev/stdin`, `/dev/fd/<n>` and process substitution for
+  pipes and sockets); any other leaf link must resolve in view.
+- **A bind's links into `/proc`:** host `/dev/fd`, `/dev/stdin`,
+  `/dev/stdout`, `/dev/stderr` are absolute links the kernel would
+  resolve on the host. When the first component under a bind is one of
+  those names, is traversed and links to `/proc[/…]`, its target is
+  spliced and re-translated, so `/dev/fd/<n>/x` meets the rules above
+  (a real chroot resolves it in the chroot too). Deeper or other-named
+  links into `/proc` under a bind are not checked.
 
-Both fire only when the operation acts on what the link points at (a
-remainder after the link, or FOLLOW on the leaf): `readlink
+Rewrites are bounded at 8 hops, then `-ELOOP`. The policy fires only
+when the operation acts on what the link points at (a remainder after
+the link, or FOLLOW on the leaf), reserved fds aside: `readlink
 /proc/self/root` still answers `/`, as in a real chroot. The same
 readlink feeds the RO check (§"Read-only binds"). Residues: an in-view
 host path stays reachable through a link (an alias, not an escape);
 cross-process bare-link readlinks are verbatim (status.md
-§"Accepted syscall-fidelity divergences"); one readlink per contained path, rare outside the
-exempt `self/fd/<n>`. Tests: `tests/hosted/test_proc_chroot.c`
-(`proc_magic_link_classify_table`, `hosted_proc_self_root_*`,
-`hosted_proc_other_pid_root_contained`, `hosted_proc_cwd_link_contained`,
-`hosted_proc_own_fd_links_not_contained`).
+§"Accepted syscall-fidelity divergences"); re-translation follows the
+target's current path, like a dirfd lift. Tests:
+`tests/hosted/test_proc_chroot.c` (`proc_magic_link_classify_table`,
+`hosted_proc_self_root_*`, `hosted_proc_other_pid_root_contained`,
+`hosted_proc_cwd_link_contained`, `hosted_proc_own_fd_links_not_contained`,
+`hosted_proc_magic_link_traversal_stays_in_view`).
 
 ### chroot emulation
 

@@ -6,6 +6,7 @@
 #include <sys/stat.h>
 
 #include "errno_neg.h"
+#include "fdtab.h"
 #include "io.h"
 #include "loader_map.h"
 #include "path.h"
@@ -142,26 +143,29 @@ static int resolve_mine(long tid)
 }
 
 /* See proc_shadow.h. Ownership (a /proc/<n>/status read for a numeric
- * pid that isn't ours) is resolved only when `kind` is asked for and
- * the grammar matched. */
-size_t tawcroot_proc_magic_link_classify(const char *suf, int *kind)
+ * pid that isn't ours) is resolved only for a traversal or a reserved
+ * fd number. */
+size_t tawcroot_proc_magic_link_classify(const char *suf, int follow,
+					 int *kind)
 {
-	if (kind) *kind = TAWCROOT_PROC_MAGIC_NONE;
+	*kind = TAWCROOT_PROC_MAGIC_NONE;
 	long tid;
 	const char *tail = strip_pid_prefix_rel(suf, &tid);
 	if (!tail) return 0;
 	const char *p;
+	int is_fd = 0;
 	if (tawc_starts_with(tail, "fd/")) {
 		p = tail + 3;
+		is_fd = 1;
 	} else if (tawc_starts_with(tail, "map_files/")) {
 		p = tail + 10;
 	} else if (tawc_starts_with(tail, "cwd") &&
 		   (tail[3] == 0 || tail[3] == '/')) {
-		if (kind) *kind = TAWCROOT_PROC_MAGIC_CONTAIN;
+		if (tail[3] || follow) *kind = TAWCROOT_PROC_MAGIC_CONTAIN;
 		return (size_t)(tail + 3 - suf);
 	} else if (tawc_starts_with(tail, "root") &&
 		   (tail[4] == 0 || tail[4] == '/')) {
-		if (kind)
+		if (tail[4] || follow)
 			*kind = resolve_mine(tid) ? TAWCROOT_PROC_MAGIC_ROOT_OWN
 						  : TAWCROOT_PROC_MAGIC_CONTAIN;
 		return (size_t)(tail + 4 - suf);
@@ -169,12 +173,26 @@ size_t tawcroot_proc_magic_link_classify(const char *suf, int *kind)
 		return 0;
 	}
 	const char *start = p;
-	while (*p && *p != '/') p++;
+	long n = 0;
+	int numeric = 1;
+	while (*p && *p != '/') {
+		if (*p < '0' || *p > '9' || n > 0x7fffffff) numeric = 0;
+		else n = n * 10 + (*p - '0');
+		p++;
+	}
 	if (p == start) return 0;
-	if (kind)
+	size_t ml = (size_t)(p - suf);
+	/* Our reserved fds don't exist for the guest, whatever the mode. */
+	if (is_fd && numeric && n <= 0x7fffffff &&
+	    tawcroot_fd_is_reserved((int)n) &&
+	    resolve_mine(tid)) {
+		*kind = TAWCROOT_PROC_MAGIC_HIDDEN;
+		return ml;
+	}
+	if (*p || follow)
 		*kind = resolve_mine(tid) ? TAWCROOT_PROC_MAGIC_FD_OWN
 					  : TAWCROOT_PROC_MAGIC_CONTAIN;
-	return (size_t)(p - suf);
+	return ml;
 }
 
 

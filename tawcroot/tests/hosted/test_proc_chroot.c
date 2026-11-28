@@ -751,39 +751,72 @@ test(hosted_readlink_proc_self_exe_returns_guest_path)
 
 test(proc_magic_link_classify_table)
 {
-	char own_root[64], own_task_fd[64];
+	th_view v;
+	th_setup(&v, "proc-mlclass");
+	/* The reserved rootfs fd is the hidden one. */
+	int rfd = tawcroot_rootfs_fd;
+	char own_root[64], own_task_fd[64], own_hidden[64], self_hidden[64],
+	     ts_hidden[64], zero_hidden[64], mf_hidden[64];
 	snprintf(own_root, sizeof own_root, "%d/root", getpid());
 	snprintf(own_task_fd, sizeof own_task_fd, "self/task/%d/fd/3", getpid());
-	const struct { const char *suf; long len; int kind; } T[] = {
+	snprintf(own_hidden, sizeof own_hidden, "%d/fd/%d", getpid(), rfd);
+	snprintf(self_hidden, sizeof self_hidden, "self/fd/%d", rfd);
+	snprintf(ts_hidden, sizeof ts_hidden, "thread-self/fd/%d/x", rfd);
+	snprintf(zero_hidden, sizeof zero_hidden, "self/fd/0%d", rfd);
+	snprintf(mf_hidden, sizeof mf_hidden, "self/map_files/%d", rfd);
+	/* `follow` is the FOLLOW kind; NOFOLLOW only differs on bare links. */
+	const struct { const char *suf; long len; int follow, nofollow; } T[] = {
 		/* Own root: rewritten, not refused. */
-		{ "self/root",                     9, TAWCROOT_PROC_MAGIC_ROOT_OWN },
-		{ "self/root/etc/probe",           9, TAWCROOT_PROC_MAGIC_ROOT_OWN },
-		{ own_root, (long)strlen(own_root),   TAWCROOT_PROC_MAGIC_ROOT_OWN },
+		{ "self/root", 9, TAWCROOT_PROC_MAGIC_ROOT_OWN,
+				  TAWCROOT_PROC_MAGIC_NONE },
+		{ "self/root/etc/probe", 9, TAWCROOT_PROC_MAGIC_ROOT_OWN,
+					    TAWCROOT_PROC_MAGIC_ROOT_OWN },
+		{ own_root, (long)strlen(own_root), TAWCROOT_PROC_MAGIC_ROOT_OWN,
+						     TAWCROOT_PROC_MAGIC_NONE },
 		/* Another process's root, and any cwd: contained. */
-		{ "1/root",                        6, TAWCROOT_PROC_MAGIC_CONTAIN },
-		{ "self/cwd",                      8, TAWCROOT_PROC_MAGIC_CONTAIN },
-		{ "self/cwd/x",                    8, TAWCROOT_PROC_MAGIC_CONTAIN },
-		/* Our own fd / map_files: exempt. Another process's: not. */
-		{ "self/fd/3",                     9, TAWCROOT_PROC_MAGIC_FD_OWN },
-		{ "thread-self/fd/3/sub",         16, TAWCROOT_PROC_MAGIC_FD_OWN },
-		{ "self/map_files/400000-401000", 28, TAWCROOT_PROC_MAGIC_FD_OWN },
-		{ own_task_fd, (long)strlen(own_task_fd), TAWCROOT_PROC_MAGIC_FD_OWN },
-		{ "1/fd/3",                        6, TAWCROOT_PROC_MAGIC_CONTAIN },
+		{ "1/root", 6, TAWCROOT_PROC_MAGIC_CONTAIN, TAWCROOT_PROC_MAGIC_NONE },
+		{ "self/cwd", 8, TAWCROOT_PROC_MAGIC_CONTAIN, TAWCROOT_PROC_MAGIC_NONE },
+		{ "self/cwd/x", 8, TAWCROOT_PROC_MAGIC_CONTAIN,
+				   TAWCROOT_PROC_MAGIC_CONTAIN },
+		/* Our own fd / map_files: the guest's. Another process's: not. */
+		{ "self/fd/3", 9, TAWCROOT_PROC_MAGIC_FD_OWN, TAWCROOT_PROC_MAGIC_NONE },
+		{ "thread-self/fd/3/sub", 16, TAWCROOT_PROC_MAGIC_FD_OWN,
+					      TAWCROOT_PROC_MAGIC_FD_OWN },
+		{ "self/map_files/400000-401000", 28, TAWCROOT_PROC_MAGIC_FD_OWN,
+						      TAWCROOT_PROC_MAGIC_NONE },
+		{ own_task_fd, (long)strlen(own_task_fd), TAWCROOT_PROC_MAGIC_FD_OWN,
+							   TAWCROOT_PROC_MAGIC_NONE },
+		{ "1/fd/3", 6, TAWCROOT_PROC_MAGIC_CONTAIN, TAWCROOT_PROC_MAGIC_NONE },
+		/* Our reserved fds: absent in every mode and spelling. */
+		{ self_hidden, (long)strlen(self_hidden),
+		  TAWCROOT_PROC_MAGIC_HIDDEN, TAWCROOT_PROC_MAGIC_HIDDEN },
+		{ ts_hidden, (long)strlen(ts_hidden) - 2,
+		  TAWCROOT_PROC_MAGIC_HIDDEN, TAWCROOT_PROC_MAGIC_HIDDEN },
+		{ own_hidden, (long)strlen(own_hidden),
+		  TAWCROOT_PROC_MAGIC_HIDDEN, TAWCROOT_PROC_MAGIC_HIDDEN },
+		/* procfs ENOENTs leading zeros anyway. */
+		{ zero_hidden, (long)strlen(zero_hidden),
+		  TAWCROOT_PROC_MAGIC_HIDDEN, TAWCROOT_PROC_MAGIC_HIDDEN },
+		{ mf_hidden, (long)strlen(mf_hidden),
+		  TAWCROOT_PROC_MAGIC_FD_OWN, TAWCROOT_PROC_MAGIC_NONE },
 		/* Not magic links. */
-		{ "self/maps",                     0, TAWCROOT_PROC_MAGIC_NONE },
-		{ "self/fd",                       0, TAWCROOT_PROC_MAGIC_NONE },
-		{ "self/fd/",                      0, TAWCROOT_PROC_MAGIC_NONE },
-		{ "self/rootx",                    0, TAWCROOT_PROC_MAGIC_NONE },
-		{ "stat",                          0, TAWCROOT_PROC_MAGIC_NONE },
+		{ "self/maps", 0, TAWCROOT_PROC_MAGIC_NONE, TAWCROOT_PROC_MAGIC_NONE },
+		{ "self/fd",   0, TAWCROOT_PROC_MAGIC_NONE, TAWCROOT_PROC_MAGIC_NONE },
+		{ "self/fd/",  0, TAWCROOT_PROC_MAGIC_NONE, TAWCROOT_PROC_MAGIC_NONE },
+		{ "self/rootx", 0, TAWCROOT_PROC_MAGIC_NONE, TAWCROOT_PROC_MAGIC_NONE },
+		{ "stat",      0, TAWCROOT_PROC_MAGIC_NONE, TAWCROOT_PROC_MAGIC_NONE },
 	};
 	for (size_t i = 0; i < sizeof T / sizeof T[0]; i++) {
 		int k = -1;
-		test_int_eq((long)tawcroot_proc_magic_link_classify(T[i].suf, &k),
+		test_int_eq((long)tawcroot_proc_magic_link_classify(T[i].suf, 1, &k),
 			    T[i].len);
-		test_int_eq(k, T[i].kind);
-		test_int_eq((long)tawcroot_proc_magic_link_classify(T[i].suf, 0),
+		test_int_eq(k, T[i].follow);
+		k = -1;
+		test_int_eq((long)tawcroot_proc_magic_link_classify(T[i].suf, 0, &k),
 			    T[i].len);
+		test_int_eq(k, T[i].nofollow);
 	}
+	th_teardown(&v);
 }
 
 static int g_status_reads;
@@ -1052,6 +1085,142 @@ test(hosted_proc_own_fd_links_not_contained)
 	th_teardown(&v);
 }
 
+/* Resolving THROUGH a magic link is re-translated in view, so a guest
+ * `..` link behind it clamps at the root; our reserved fds are absent
+ * in every spelling, as a closed fd would be. */
+static void expect_root_dir(TestCtx *test_ctx, const th_view *v,
+			    const char *path)
+{
+	long fd = th_sys(TAWC_SYS_openat, AT_FDCWD, path,
+			 O_RDONLY | O_DIRECTORY, 0, 0, 0);
+	test_true(fd >= 0);
+	struct stat got, root;
+	test_int_eq(fstat((int)fd, &got), 0);
+	test_int_eq(stat(v->root, &root), 0);
+	test_true(got.st_dev == root.st_dev && got.st_ino == root.st_ino);
+	test_int_eq(close((int)fd), 0);
+}
+
+test(hosted_proc_magic_link_traversal_stays_in_view)
+{
+	th_view v;
+	th_setup(&v, "proc-mltrav");
+	test_int_eq(tawcroot_path_add_bind("/proc", "/proc", 0), 0);
+	test_int_eq(tawcroot_path_add_bind("/dev", "/dev", 0), 0);
+	test_int_eq(th_sys(TAWC_SYS_symlinkat, "..", AT_FDCWD, "/up1",
+			   0, 0, 0), 0);
+	int rfd = tawcroot_rootfs_fd;
+	int bfd = tawcroot_binds[0].src_fd;
+	long gfd = th_sys(TAWC_SYS_openat, AT_FDCWD, "/",
+			  O_RDONLY | O_DIRECTORY, 0, 0, 0);
+	test_true(gfd >= 0);
+	char p[128];
+	struct stat st;
+	char buf[64];
+
+	/* A guest fd on the root, every spelling: the root again. */
+	const char *own[] = { "/proc/self/fd/%ld/up1", "/proc/thread-self/fd/%ld/up1",
+			      "/dev/fd/%ld/up1", "/dev/fd/%ld/up1/up1/." };
+	for (size_t i = 0; i < sizeof own / sizeof own[0]; i++) {
+		snprintf(p, sizeof p, own[i], gfd);
+		expect_root_dir(test_ctx, &v, p);
+	}
+	snprintf(p, sizeof p, "/proc/%d/fd/%ld/up1", getpid(), gfd);
+	expect_root_dir(test_ctx, &v, p);
+	test_int_eq(th_sys(TAWC_SYS_chdir, "/", 0, 0, 0, 0, 0), 0);
+	expect_root_dir(test_ctx, &v, "/proc/self/cwd/up1");
+	expect_root_dir(test_ctx, &v, "/proc/self/root/up1");
+
+	/* A write behind the link lands in the rootfs, not its host parent. */
+	snprintf(p, sizeof p, "/proc/self/fd/%ld/up1/escaped", gfd);
+	long wfd = th_sys(TAWC_SYS_openat, AT_FDCWD, p,
+			  O_WRONLY | O_CREAT | O_EXCL, 0644, 0, 0);
+	test_true(wfd >= 0);
+	test_int_eq(close((int)wfd), 0);
+	char host[4300];
+	snprintf(host, sizeof host, "%s/escaped", v.root);
+	test_int_eq(unlink(host), 0);
+
+	/* Reserved fds: rootfs and a bind src, through /proc and /dev, as
+	 * the leaf, a traversal, and after a guest symlink hop. */
+	int resv[] = { rfd, bfd };
+	const char *hidden[] = { "/proc/self/fd/%d", "/proc/self/fd/%d/up1",
+				 "/proc/thread-self/fd/%d/x", "/dev/fd/%d",
+				 "/dev/fd/%d/up1", "/proc/self/fd/%d/" };
+	for (size_t r = 0; r < 2; r++) {
+		for (size_t i = 0; i < sizeof hidden / sizeof hidden[0]; i++) {
+			snprintf(p, sizeof p, hidden[i], resv[r]);
+			test_int_eq(th_sys(TAWC_SYS_openat, AT_FDCWD, p,
+					   O_RDONLY, 0, 0, 0), TAWC_ENOENT);
+			test_int_eq(th_sys(TAWC_SYS_openat, AT_FDCWD, p,
+					   O_PATH | O_NOFOLLOW, 0, 0, 0),
+				    TAWC_ENOENT);
+			test_int_eq(th_sys(TAWC_SYS_fstatat, AT_FDCWD, p, &st,
+					   AT_SYMLINK_NOFOLLOW, 0, 0),
+				    TAWC_ENOENT);
+			test_int_eq(th_sys(TAWC_SYS_fstatat, AT_FDCWD, p, &st,
+					   0, 0, 0), TAWC_ENOENT);
+		}
+		snprintf(p, sizeof p, "/proc/self/fd/%d", resv[r]);
+		test_int_eq(th_sys(TAWC_SYS_readlinkat, AT_FDCWD, p, buf,
+				   sizeof buf, 0, 0), TAWC_ENOENT);
+		snprintf(p, sizeof p, "/proc/%d/task/%ld/fd/%d/up1", getpid(),
+			 (long)gettid(), resv[r]);
+		test_int_eq(th_sys(TAWC_SYS_openat, AT_FDCWD, p, O_RDONLY,
+				   0, 0, 0), TAWC_ENOENT);
+		snprintf(p, sizeof p, "/proc/self/fd/%d", resv[r]);
+		test_int_eq(th_sys(TAWC_SYS_symlinkat, p, AT_FDCWD, "/hop",
+				   0, 0, 0), 0);
+		test_int_eq(th_sys(TAWC_SYS_openat, AT_FDCWD, "/hop/up1",
+				   O_RDONLY, 0, 0, 0), TAWC_ENOENT);
+		test_int_eq(th_sys(TAWC_SYS_unlinkat, AT_FDCWD, "/hop", 0,
+				   0, 0, 0), 0);
+	}
+
+	/* Dirfd-relative: an fd on /proc/self/fd, then "<n>/x". */
+	long pfd = th_sys(TAWC_SYS_openat, AT_FDCWD, "/proc/self/fd",
+			  O_RDONLY | O_DIRECTORY, 0, 0, 0);
+	test_true(pfd >= 0);
+	snprintf(p, sizeof p, "%d/up1", rfd);
+	test_int_eq(th_sys(TAWC_SYS_openat, pfd, p, O_RDONLY, 0, 0, 0),
+		    TAWC_ENOENT);
+	snprintf(p, sizeof p, "%d", rfd);
+	test_int_eq(th_sys(TAWC_SYS_readlinkat, pfd, p, buf, sizeof buf,
+			   0, 0), TAWC_ENOENT);
+	snprintf(p, sizeof p, "%ld/up1", gfd);
+	long via = th_sys(TAWC_SYS_openat, pfd, p, O_RDONLY | O_DIRECTORY,
+			  0, 0, 0);
+	test_true(via >= 0);
+	test_int_eq(close((int)via), 0);
+	test_int_eq(close((int)pfd), 0);
+
+	/* Non-reserved leaf re-opens are untouched: a pipe through
+	 * /dev/fd (process substitution) and /dev/stdin-style links. */
+	int pp[2];
+	test_int_eq(pipe(pp), 0);
+	test_int_eq(write(pp[1], "hi\n", 3), 3);
+	snprintf(p, sizeof p, "/dev/fd/%d", pp[0]);
+	long rd = th_sys(TAWC_SYS_openat, AT_FDCWD, p, O_RDONLY, 0, 0, 0);
+	test_true(rd >= 0);
+	memset(buf, 0, sizeof buf);
+	test_int_eq(read((int)rd, buf, sizeof buf), 3);
+	test_int_eq(close((int)rd), 0);
+	test_int_eq(close(pp[0]), 0);
+	test_int_eq(close(pp[1]), 0);
+	struct stat in0;
+	if (fstat(0, &in0) == 0) {
+		test_int_eq(th_sys(TAWC_SYS_fstatat, AT_FDCWD, "/dev/stdin",
+				   &st, 0, 0, 0), 0);
+		test_true(st.st_ino == in0.st_ino && st.st_dev == in0.st_dev);
+	}
+	memset(buf, 0, sizeof buf);
+	test_int_eq(th_sys(TAWC_SYS_readlinkat, AT_FDCWD, "/dev/stdin", buf,
+			   sizeof buf, 0, 0), (long)strlen("/proc/self/fd/0"));
+
+	test_int_eq(close((int)gfd), 0);
+	th_teardown(&v);
+}
+
 /* The per-thread fd dir lists the same table as /proc/self/fd and must
  * hide tawcroot's reserved fds the same way. */
 test(hosted_getdents64_hides_reserved_fds_in_task_fd_dir)
@@ -1213,6 +1382,64 @@ test(hosted_chroot_bind_outside_new_root_deactivated)
 	test_int_eq(th_sys(TAWC_SYS_openat, AT_FDCWD, "/mnt/outside/probe.txt",
 			   O_RDONLY, 0, 0, 0), TAWC_ENOENT);
 	test_int_eq(tawcroot_binds[0].active, 0);
+
+	th_teardown(&v);
+}
+
+/* After a chroot, our root and cwd links answer in the new view, the
+ * old root fd is as hidden as the new one, and nothing walks back out. */
+test(hosted_chroot_proc_root_cwd_virtualised)
+{
+	th_view v;
+	th_setup(&v, "chroot-proclinks");
+	char p[4300];
+	snprintf(p, sizeof p, "%s/usr/proc", v.root);
+	test_true(rh_mkdir_p(p, 0755));
+	snprintf(p, sizeof p, "%s/usr/lib/sub", v.root);
+	test_true(rh_mkdir_p(p, 0755));
+	test_int_eq(tawcroot_path_add_bind("/proc", "/usr/proc", 0), 0);
+	int old_root = tawcroot_rootfs_fd;
+
+	test_int_eq(th_sys(TAWC_SYS_chroot, "/usr", 0, 0, 0, 0, 0), 0);
+	test_int_eq(th_sys(TAWC_SYS_symlinkat, "../../..", AT_FDCWD,
+			   "/lib/sub/up3", 0, 0, 0), 0);
+	test_int_eq(th_sys(TAWC_SYS_chdir, "/lib/sub", 0, 0, 0, 0, 0), 0);
+
+	char buf[64] = {0};
+	test_int_eq(th_sys(TAWC_SYS_readlinkat, AT_FDCWD, "/proc/self/root",
+			   buf, sizeof buf - 1, 0, 0), 1);
+	test_str_eq(buf, "/");
+	memset(buf, 0, sizeof buf);
+	test_int_eq(th_sys(TAWC_SYS_readlinkat, AT_FDCWD, "/proc/self/cwd",
+			   buf, sizeof buf - 1, 0, 0), (long)strlen("/lib/sub"));
+	test_str_eq(buf, "/lib/sub");
+
+	/* Through either link, `..` past the new root clamps at it. */
+	struct stat st, nr;
+	snprintf(p, sizeof p, "%s/usr", v.root);
+	test_int_eq(stat(p, &nr), 0);
+	const char *ups[] = { "/proc/self/cwd/up3", "/proc/self/root/lib/sub/up3",
+			      "/proc/self/root/proc/self/cwd/up3" };
+	for (size_t i = 0; i < sizeof ups / sizeof ups[0]; i++) {
+		test_int_eq(th_sys(TAWC_SYS_fstatat, AT_FDCWD, ups[i], &st,
+				   0, 0, 0), 0);
+		test_true(st.st_ino == nr.st_ino && st.st_dev == nr.st_dev);
+	}
+	test_int_eq(th_sys(TAWC_SYS_openat, AT_FDCWD,
+			   "/proc/self/root/probe.so", O_RDONLY, 0, 0, 0),
+		    TAWC_ENOENT);
+	long fd = th_sys(TAWC_SYS_openat, AT_FDCWD,
+			 "/proc/self/root/lib/probe.so", O_RDONLY, 0, 0, 0);
+	test_true(fd >= 0);
+	test_int_eq(close((int)fd), 0);
+
+	/* Both root fds stay reserved, so both are absent. */
+	int roots[] = { old_root, tawcroot_rootfs_fd };
+	for (size_t i = 0; i < 2; i++) {
+		snprintf(p, sizeof p, "/proc/self/fd/%d/lib", roots[i]);
+		test_int_eq(th_sys(TAWC_SYS_fstatat, AT_FDCWD, p, &st, 0,
+				   0, 0), TAWC_ENOENT);
+	}
 
 	th_teardown(&v);
 }
