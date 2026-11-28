@@ -551,11 +551,6 @@ static long file_lock(int fd, short type, int wait)
 	return rv;
 }
 
-/* Mutex, then the fcntl lock (lazily opened, reserved, O_CLOEXEC: an
- * exec releases it, which recovery treats as a crashed holder). Then
- * re-check the version (a newer APK may have migrated the store under
- * a long-lived guest) and repair any leftover intent. 0, or -errno
- * with everything released. */
 /* Under mu: open a LATENT store that another process (or a killed
  * child) has created since configure — or create it. The subdir
  * mkdirs are EEXIST-tolerant, which heals a half-created store. */
@@ -567,6 +562,11 @@ static void latent_open_locked(int create)
 		g_state = TAWCROOT_STORE_OFF;
 }
 
+/* Mutex, then the fcntl lock (lazily opened, reserved, O_CLOEXEC: an
+ * exec releases it, which recovery treats as a crashed holder). Then
+ * re-check the version (a newer APK may have migrated the store under
+ * a long-lived guest) and repair any leftover intent. 0, or -errno
+ * with everything released. */
 static long store_lock(void)
 {
 	mu_lock();
@@ -694,7 +694,10 @@ int tawcroot_linkstore_state(void)
 int tawcroot_linkstore_latent_upgrade(void)
 {
 	if (tawcroot_store_link_fd >= 0) return tawcroot_store_link_fd;
-	if (g_state != TAWCROOT_STORE_LATENT) return -1;
+	/* Lock-free probe first: getdents calls this on every listing. */
+	if (g_state != TAWCROOT_STORE_LATENT ||
+	    !xexists(AT_FDCWD, tawcroot_store_host_path))
+		return -1;
 	mu_lock();
 	latent_open_locked(0);
 	mu_unlock();

@@ -586,8 +586,9 @@ static long handle_mknodat(const tawcroot_syscall_args *args, ucontext_t *uc)
 	long rv = TAWC_RAW(TAWC_SYS_mknodat, t.fd, (long)p, args->c, args->d,
 			   0, 0);
 	unsigned int ifmt = mode & S_IFMT;
+	/* Only a fake-root-swallowable device refusal gets a placeholder. */
 	if ((ifmt != S_IFCHR && ifmt != S_IFBLK) || rv == 0 ||
-	    fake_root_swallow(rv))
+	    fake_root_swallow(rv) != 0)
 		return rv;
 	long fd = TAWC_RAW(TAWC_SYS_openat, t.fd, (long)p,
 			   O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC,
@@ -702,17 +703,20 @@ static long handle_utimensat(const tawcroot_syscall_args *args,
 	int dirfd = (int)args->a;
 	const char *gpath = (const char *)(uintptr_t)args->b;
 	int flags = (int)args->d;
-	/* NULL path (futimens) or AT_EMPTY_PATH: the fd itself, which
-	 * may be an O_PATH fd. */
-	if (!gpath || (flags & AT_EMPTY_PATH)) {
+	/* NULL path (futimens) or AT_EMPTY_PATH on a real fd: the fd
+	 * itself, which may be an O_PATH fd. Our own "" goes to the kernel,
+	 * never the guest's pointer a sibling thread could rewrite. The
+	 * AT_FDCWD empty path keeps going through translation (cwd RO). */
+	if (!gpath || ((flags & AT_EMPTY_PATH) && dirfd != AT_FDCWD)) {
 		long empty = tawcroot_fs_path_is_empty(gpath);
 		if (empty < 0) return empty;
 		if (empty) {
 			if (tawcroot_fd_is_reserved(dirfd)) return TAWC_EBADF;
 			if (tawcroot_fs_fd_in_ro_bind(dirfd, 0))
 				return TAWC_EROFS;
-			return TAWC_RAW(TAWC_SYS_utimensat, dirfd, (long)gpath,
-					args->c, flags, 0, 0);
+			return TAWC_RAW(TAWC_SYS_utimensat, dirfd,
+					gpath ? (long)"" : 0, args->c, flags,
+					0, 0);
 		}
 	}
 	TAWCROOT_PATH_SCRATCH_AUTO(scratch);

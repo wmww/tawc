@@ -927,3 +927,30 @@ test(hosted_legacy_fs_aliases)
 	th_teardown(&v);
 }
 #endif
+
+/* AT_EMPTY_PATH utimensat must hand the kernel our own "", never the
+ * guest pointer a sibling thread could rewrite after the check. */
+static long seen_utimens_path;
+static bool utimens_path_hook(long nr, const long args[6], long *ret)
+{
+	(void)ret;
+	if (nr == TAWC_SYS_utimensat) seen_utimens_path = args[1];
+	return false;
+}
+
+test(hosted_utimensat_empty_path_uses_own_copy)
+{
+	th_view v;
+	th_setup(&v, "fs-utimeep");
+	long fd = th_sys(TAWC_SYS_openat, AT_FDCWD, "/etc/probe",
+			 O_RDONLY, 0, 0, 0);
+	test_true(fd >= 0);
+	static char guest_empty[1];
+	tawcroot_test_raw_hook = utimens_path_hook;
+	test_int_eq(th_sys(TAWC_SYS_utimensat, fd, guest_empty, 0,
+			   AT_EMPTY_PATH, 0, 0), 0);
+	tawcroot_test_raw_hook = NULL;
+	test_true(seen_utimens_path != (long)guest_empty);
+	test_int_eq(close((int)fd), 0);
+	th_teardown(&v);
+}
