@@ -33,8 +33,9 @@ Real gaps, not deliberate choices. The bigger ones have issue files:
   (`fdtab.h`) is shared by the rootfs, binds, link store, socket
   parents, `/dev/shm` memfds and every `chroot(2)` (each keeps its old
   root fd reserved, since another thread may be mid-translation on it).
-  A process that chroots many times eventually gets `-ENOSPC`; a shm
-  memfd that misses a slot is left unprotected against guest `close`.
+  A process that chroots many times eventually gets `-ENOSPC`, and so
+  does a `shm_open` that would need a slot; a shm memfd inherited across
+  an exec that misses one is left unprotected against guest `close`.
 - **Fork during a seqlock write can hang the child on pre-4.14
   kernels.** Identity and the guest SIGSYS action are seqlocks
   (`include/seqlock.h`); a fork while another thread is mid-write leaves

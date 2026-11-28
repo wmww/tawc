@@ -163,15 +163,14 @@ static long reopen_for_guest(struct tawcroot_shm_entry *e, int flags)
 }
 
 /* Publish through fdtab's one entry point (it owns the memory ordering
- * for the lock-free readers in the SIGSYS handler). A failure means the
- * table was full: the fd stays usable internally but is NOT protected —
- * tawcroot_fd_is_reserved won't recognise it, so the trapped close()
- * forwards to the kernel and the guest really closes our memfd.
- * The table is shared with the rootfs, binds, linkstore and socket
- * parents; shm_unlink gives its slot back. */
-static void add_to_reserved_list(int fd)
+ * for the lock-free readers in the SIGSYS handler). -ENOSPC when the
+ * table is full: unrecorded, the trapped close() would forward and the
+ * guest could really close our memfd. The table is shared with the
+ * rootfs, binds, linkstore and socket parents; shm_unlink gives its
+ * slot back. */
+static long add_to_reserved_list(int fd)
 {
-	(void)tawcroot_fd_record_reserved(fd);
+	return tawcroot_fd_record_reserved(fd);
 }
 
 long tawcroot_shm_open(const char *name, int flags, int mode)
@@ -228,13 +227,19 @@ long tawcroot_shm_open(const char *name, int flags, int mode)
 			shm_unlock();
 			return internal;
 		}
-		add_to_reserved_list((int)internal);
+		long rr = add_to_reserved_list((int)internal);
+		if (rr < 0) {
+			tawc_close((int)internal);
+			shm_unlock();
+			return rr;
+		}
 		guest_fd = proc_reopen((int)internal, flags);
 		if (guest_fd < 0)
 			guest_fd = tawc_fcntl((int)internal,
 					      (flags & O_CLOEXEC)
 					      ? F_DUPFD_CLOEXEC : F_DUPFD, 0);
 		if (guest_fd < 0) {
+			tawcroot_fd_forget_reserved((int)internal);
 			tawc_close((int)internal);
 			shm_unlock();
 			return guest_fd;
@@ -703,7 +708,9 @@ long tawcroot_shm_register(const char *name, int fd)
 	slot->guest_fd = -1;
 	slot->pid = 0;
 	slot->in_use = 1;
-	add_to_reserved_list(fd);
+	/* Unprotected if the table is full: failing here would kill the
+	 * guest after its exec, and losing the segment is worse. */
+	(void)add_to_reserved_list(fd);
 	shm_unlock();
 	return 0;
 }
