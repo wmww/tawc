@@ -89,7 +89,7 @@
 #define OUT_CAP   (32 * 1024)
 #define SCRATCH_SIZE (REQ_CAP + RECV_CAP + OUT_CAP)
 
-/* Datagram size for synthesized replies. The kernel's own dump skbs
+/* Datagram size for replies to the guest. The kernel's own dump skbs
  * are ~NLMSG_GOODSIZE (a page minus overhead); staying under that keeps
  * 4 KiB reader buffers (glibc's) from seeing MSG_TRUNC. */
 #define OUT_DGRAM 3584
@@ -517,13 +517,13 @@ static long relay(struct ctx *c, const struct nlmsghdr *req)
 	}
 	if (e < 0) return e;
 
-	flush(c);
+	/* The kernel's later dump datagrams grow to our recv size, far
+	 * past the page a reader like glibc's getifaddrs takes whole, so
+	 * replies are repacked at message boundaries (reserve()). */
 	for (;;) {
 		long n = priv_recv(c);
-		if (n < 0) return n;
-		if (n == 0) return 0;
+		if (n <= 0) return n;
 		int done = 0;
-		size_t keep = 0;
 		int left = (int)n;
 		for (struct nlmsghdr *h = (struct nlmsghdr *)c->rbuf;
 		     MSG_OK(h, left); h = NLMSG_NEXT(h, left)) {
@@ -534,13 +534,11 @@ static long relay(struct ctx *c, const struct nlmsghdr *req)
 			    h->nlmsg_len >= NLMSG_LENGTH(sizeof(int32_t)) &&
 			    *(const int32_t *)NLMSG_DATA(h) == 0)
 				continue;
-			h->nlmsg_pid = c->port;
-			size_t len = NLMSG_ALIGN(h->nlmsg_len);
-			if ((size_t)left < len) len = (size_t)left;
-			memmove(c->rbuf + keep, h, len);
-			keep += len;
+			struct nlmsghdr *o = reserve(c, h->nlmsg_len);
+			if (!o) return TAWC_ENOBUFS;
+			memcpy(o, h, h->nlmsg_len);
+			o->nlmsg_pid = c->port;
 		}
-		post(c, c->rbuf, keep);
 		if (done) return 0;
 	}
 }

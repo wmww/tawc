@@ -332,3 +332,80 @@ test(hosted_rtnl_relay)
 	android_off();
 	th_teardown(&v);
 }
+
+/* A long dump the kernel sends in big datagrams (its dump skbs grow to
+ * our 64 KiB recv size) must reach the guest in datagrams a page-sized
+ * reader takes whole: glibc's getifaddrs fails on MSG_TRUNC. */
+#define BIG_MSGS 200
+static int      big_phase;
+static uint32_t big_seq;
+
+static bool big_dump_hook(long nr, const long args[6], long *ret)
+{
+	if (android_policy_hook(nr, args, ret)) return true;
+	if (nr == TAWC_SYS_sendto && is_netlink_fd(args[0])) {
+		big_seq = ((const struct nlmsghdr *)args[1])->nlmsg_seq;
+		big_phase = 1;
+		*ret = args[2];
+		return true;
+	}
+	if (nr != TAWC_SYS_recvfrom || !is_netlink_fd(args[0])) return false;
+	char *buf = (char *)args[1];
+	size_t off = 0, n = big_phase == 1 ? BIG_MSGS : 1;
+	for (size_t i = 0; i < n; i++) {
+		struct nlmsghdr *h = (struct nlmsghdr *)(buf + off);
+		size_t len = big_phase == 1 ? 100 : NLMSG_LENGTH(4);
+		memset(h, 0, len);
+		h->nlmsg_len = (uint32_t)len;
+		h->nlmsg_type = big_phase == 1 ? RTM_NEWADDR : NLMSG_DONE;
+		h->nlmsg_flags = NLM_F_MULTI;
+		h->nlmsg_seq = big_seq;
+		off += NLMSG_ALIGN(len);
+	}
+	big_phase = 2;
+	*ret = (long)off;
+	return true;
+}
+
+test(hosted_rtnl_relay_rechunks_big_datagrams)
+{
+	th_view v;
+	th_setup(&v, "rtnl-big");
+	android_on(0);
+	long fd = nl_socket(test_ctx, SOCK_RAW);
+	tawcroot_test_raw_hook = big_dump_hook;
+
+	struct {
+		struct nlmsghdr  h;
+		struct ifaddrmsg m;
+	} rq;
+	memset(&rq, 0, sizeof rq);
+	rq.h.nlmsg_len = NLMSG_LENGTH(sizeof rq.m);
+	rq.h.nlmsg_type = RTM_GETADDR;
+	rq.h.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
+	rq.h.nlmsg_seq = 21;
+	struct sockaddr_nl k = { .nl_family = AF_NETLINK };
+	test_int_eq(th_sys(TAWC_SYS_sendto, fd, &rq, rq.h.nlmsg_len, 0,
+			   &k, sizeof k), (long)rq.h.nlmsg_len);
+	tawcroot_test_raw_hook = android_policy_hook;
+
+	int msgs = 0, done = 0;
+	static char buf[65536];
+	for (;;) {
+		ssize_t n = recv((int)fd, buf, sizeof buf, MSG_DONTWAIT);
+		if (n <= 0) break;
+		test_true(n <= 4096);
+		int left = (int)n;
+		for (struct nlmsghdr *h = (struct nlmsghdr *)buf;
+		     NLMSG_OK(h, left); h = NLMSG_NEXT(h, left)) {
+			if (h->nlmsg_type == RTM_NEWADDR) msgs++;
+			if (h->nlmsg_type == NLMSG_DONE) done = 1;
+		}
+	}
+	test_int_eq(msgs, BIG_MSGS);
+	test_true(done);
+
+	close((int)fd);
+	android_off();
+	th_teardown(&v);
+}
