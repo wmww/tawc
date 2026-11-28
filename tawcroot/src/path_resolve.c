@@ -2,7 +2,8 @@
  *
  * Walk the suffix left to right, readlinking each prefix (the leaf too
  * in FOLLOW mode). A symlink's target is spliced in, the path re-folded
- * so its `..`/`.` collapse, and the walk restarts. Scratch buffers come
+ * so its `..`/`.` collapse, and the walk resumes after whatever walked
+ * prefix survived. Scratch buffers come
  * from path_scratch.c: this runs on the guest's signal stack. */
 
 #include <stddef.h>
@@ -244,6 +245,15 @@ long tawcroot_path_resolve_symlinks(int root_fd, char *suf, size_t cap,
 				       tmp, TAWCROOT_PATH_SCRATCH_SIZE);
 		if (!e) e = tawcroot_path_fold_absolute(tmp, suf, cap);
 		if (e < 0) return e;
+		/* Resume after the longest already-walked (symlink-free)
+		 * prefix the new path still starts with. tmp+1 holds the old
+		 * prefix for a relative target; an absolute one restarts. */
+		const char *pre = tmp + 1;
+		size_t plen = (splice[0] == '/' || start == 0) ? 0 : start - 1;
 		i = 0;
+		while (i < plen && suf[i] == pre[i]) i++;
+		while (i > 0 && !((i == plen || pre[i] == '/') &&
+				  (suf[i] == '/' || suf[i] == 0)))
+			i--;
 	}
 }

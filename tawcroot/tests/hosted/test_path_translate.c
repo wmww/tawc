@@ -273,6 +273,9 @@ test(translate_readlink_counts)
 	th_setup(&v, "xlate-count");
 	mklink(test_ctx, &v, "libfoo.so.1", "usr/lib/libfoo.so");
 	mklink(test_ctx, &v, "libfoo.so.1.2", "usr/lib/libfoo.so.1");
+	mkdirs(test_ctx, &v, "a/b");
+	mkdirs(test_ctx, &v, "a/d");
+	mklink(test_ctx, &v, "../d", "a/b/c");
 
 	static const struct {
 		const char *path;
@@ -282,7 +285,10 @@ test(translate_readlink_counts)
 		{ "/etc/probe",            N, 1 },
 		{ "/usr/lib/probe.so",     F, 3 },
 		{ "/lib/probe.so",         F, 3 },   /* "lib" memoized */
-		{ "/usr/lib/libfoo.so",    F, 9 },
+		/* A leaf chain re-probes only the new leaf. */
+		{ "/usr/lib/libfoo.so",    F, 5 },
+		/* "../d" keeps "a/" walked. */
+		{ "/a/b/c/leaf",           F, 5 },
 	};
 	tawcroot_test_raw_hook = count_readlink_hook;
 	for (size_t i = 0; i < sizeof T / sizeof T[0]; i++) {
