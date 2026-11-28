@@ -567,11 +567,16 @@ test(hosted_bind_of_host_root_reverse_translates)
 	test_int_eq(tawcroot_path_add_bind("/", "/host", 0), 0);
 	test_int_eq(tawcroot_path_add_bind("/proc", "/proc", 0), 0);
 
-	test_int_eq(th_sys(TAWC_SYS_chdir, "/host/etc", 0, 0, 0, 0, 0), 0);
-	char buf[256] = {0};
+	/* A canonical host dir outside the rootfs: its parent. */
+	char want[4200];
+	snprintf(want, sizeof want, "/host%s", tawcroot_rootfs_host_path);
+	*strrchr(want, '/') = 0;
+
+	test_int_eq(th_sys(TAWC_SYS_chdir, want, 0, 0, 0, 0, 0), 0);
+	char buf[4200] = {0};
 	long n = th_sys(TAWC_SYS_getcwd, buf, sizeof buf, 0, 0, 0, 0);
-	test_str_eq(buf, "/host/etc");
-	test_int_eq(n, (long)strlen("/host/etc") + 1);
+	test_str_eq(buf, want);
+	test_int_eq(n, (long)strlen(want) + 1);
 
 	/* Relative resolution goes through the same reverse translation. */
 	long fd = th_sys(TAWC_SYS_openat, AT_FDCWD, ".",
@@ -582,7 +587,7 @@ test(hosted_bind_of_host_root_reverse_translates)
 	memset(buf, 0, sizeof buf);
 	n = th_sys(TAWC_SYS_readlinkat, AT_FDCWD, link, buf,
 		   sizeof buf - 1, 0, 0);
-	test_str_eq(buf, "/host/etc");
+	test_str_eq(buf, want);
 	test_int_eq(close((int)fd), 0);
 
 	/* The rootfs itself sits under the "/" bind src but wins by the
