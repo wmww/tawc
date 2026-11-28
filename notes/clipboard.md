@@ -27,6 +27,9 @@ eagerly:
   announce only when a live selection exists AND (it's our own write or
   the timestamp matches the last announced clip). Otherwise it installs
   a payloadless `SelectionUserData::Android` selection and notifies xwm.
+  (`X11Wm::new_selection` flushes in our smithay fork; upstream it only
+  buffers `SetSelectionOwner`, and with CLIPBOARD unowned nothing else
+  flushes, so X clients saw no owner and every paste was refused.)
   `ts == 0` (OEMs that don't stamp clips) always re-announces. Mostly
   idempotent, but on those devices every focus gain over a foreign clip
   re-announces, which replaces a client selection whose mirror never

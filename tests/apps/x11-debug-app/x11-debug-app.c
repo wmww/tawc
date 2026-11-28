@@ -2,7 +2,6 @@
  * x11-debug-app: small Xlib probe for TAWC's XWayland tests.
  *
  * Commands:
- *   paste         Read CLIPBOARD as UTF8_STRING and print TAWC_DEBUG
  *   paste-loop    Re-read CLIPBOARD every 250ms, reporting each attempt
  *   copy <text>   Own CLIPBOARD and serve text until killed
  *   window        Keep the window up until killed
@@ -314,25 +313,6 @@ static char *convert_clipboard(struct x11_app *app)
     return text;
 }
 
-static int cmd_paste(struct x11_app *app, int argc, char **argv)
-{
-    (void)argv;
-    if (argc != 0)
-        fatal("paste takes no arguments");
-
-    /* Let the Rust test inject a tap after READY so XWayland grants
-     * selection access to this focused X11 client. Keep painting while
-     * the compositor resizes the X11 window to the host. */
-    pump_x_events(app, 2000);
-
-    char *text = convert_clipboard(app);
-    if (!text)
-        fatal("selection owner refused UTF8_STRING");
-    debug_emit("CLIPBOARD_PASTE", text);
-    free(text);
-    return 0;
-}
-
 /* Poll CLIPBOARD until killed, reporting every attempt as
  * `CLIPBOARD_TRY:ok=<text>` or `CLIPBOARD_TRY:denied`. Lets a test watch
  * one client's access change as focus moves to and from another. */
@@ -464,13 +444,12 @@ static char *join_args(int argc, char **argv)
 int main(int argc, char **argv)
 {
     if (argc < 2)
-        fatal("usage: %s paste|paste-loop|copy <text>|window", argv[0]);
+        fatal("usage: %s paste-loop|copy <text>|window", argv[0]);
 
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
 
     const struct command commands[] = {
-        { "paste", "paste", cmd_paste },
         { "paste-loop", "paste-loop", cmd_paste_loop },
         { "copy", "copy <text>", cmd_copy },
         { "window", "window", cmd_window },

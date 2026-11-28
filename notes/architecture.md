@@ -222,7 +222,8 @@ backends (DRM, GBM, libinput, udev, libseat).
 **Patches:** Android loads `libEGL.so` instead of `libEGL.so.1`
 (`src/backend/egl/ffi.rs`), and TAWC adds a generic external-buffer renderer
 hook so AHB-backed `wl_buffer`s can populate Smithay renderer state without
-Smithay linking Android APIs.
+Smithay linking Android APIs. `X11Wm::new_selection` flushes the X
+connection (see notes/clipboard.md).
 
 **wayland-rs:** Pure Rust Wayland protocol implementation (do NOT enable `server_system`
 feature -- no `libwayland-server.so` needed).

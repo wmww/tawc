@@ -269,8 +269,10 @@ build_meson() {
             "$@"
         printf '%s\n' "$setup_sig" >"$setup_stamp"
     elif [ ! -f "$setup_stamp" ] || [ "$(cat "$setup_stamp")" != "$setup_sig" ]; then
-        echo "==> meson reconfigure $name"
-        meson setup --reconfigure "$build" "$src" \
+        # --wipe, not --reconfigure: reconfigure keeps the old builddir's
+        # cross-file values (e.g. c_link_args), so flag changes never land.
+        echo "==> meson re-setup $name"
+        meson setup --wipe "$build" "$src" \
             --cross-file "$CROSS_FILE" \
             --native-file "$NATIVE_FILE" \
             --prefix="$PREFIX" \

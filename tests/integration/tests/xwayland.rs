@@ -97,22 +97,6 @@ fn wait_for_x11_socket(expected: bool, timeout: Duration) {
     }
 }
 
-fn inject_touch_logical_when_focused(x: f32, y: f32, timeout: Duration) {
-    let deadline = Instant::now() + timeout;
-    loop {
-        let last_error = match adb::inject_touch_logical(x, y) {
-            Ok(_) => return,
-            Err(e) => e.to_string(),
-        };
-        assert!(
-            Instant::now() < deadline,
-            "touch injection never found a focused host; last error={}",
-            last_error
-        );
-        std::thread::sleep(Duration::from_millis(100));
-    }
-}
-
 fn shell_quote_single(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
 }
@@ -242,13 +226,13 @@ fn test_android_clipboard_text_to_x11() {
     wait_for_android_clipboard(android_text, XWAYLAND_LAUNCH_TIMEOUT);
 
     let bin = rootfs::ensure_x11_debug_app().expect("build x11-debug-app");
-    let app = DebugApp::start(SHM_BACKEND, &bin, "paste", "DISPLAY=:0")
-        .expect("start x11-debug-app paste");
+    let mut app = DebugApp::start(SHM_BACKEND, &bin, "paste-loop", "DISPLAY=:0")
+        .expect("start x11-debug-app paste-loop");
     app.wait_ready()
-        .expect("x11-debug-app paste did not map its X11 window");
-    inject_touch_logical_when_focused(40.0, 40.0, Duration::from_secs(2));
-    app.wait_for_tag_value("CLIPBOARD_PASTE", android_text, XWAYLAND_LAUNCH_TIMEOUT)
-        .expect("X11 client did not receive Android clipboard text");
+        .expect("x11-debug-app did not map its X11 window");
+    wait_for_x11_clipboard_try(&app, &format!("ok={android_text}"), "focused");
+    app.stop()
+        .expect("x11-debug-app crashed or failed to stop cleanly");
 
     assert_compositor_clean();
 }
