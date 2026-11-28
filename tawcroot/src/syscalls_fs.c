@@ -833,6 +833,6 @@ void tawcroot_fs_register(void)
 	tawcroot_fs_link_register();
 	tawcroot_fs_xattr_register();
 #if defined(__x86_64__)
-	tawcroot_fs_legacy_register();
+	tawcroot_legacy_x86_register();
 #endif
 }

@@ -84,5 +84,5 @@ void tawcroot_fs_stat_register(void);
 void tawcroot_fs_link_register(void);
 void tawcroot_fs_xattr_register(void);
 #if defined(__x86_64__)
-void tawcroot_fs_legacy_register(void);
+void tawcroot_legacy_x86_register(void);
 #endif

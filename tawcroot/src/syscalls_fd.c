@@ -358,36 +358,6 @@ static long handle_getdents64(const tawcroot_syscall_args *args,
 }
 
 #if defined(__x86_64__)
-/* x86_64 legacy NRs Android's policy traps (status.md audit): reissue
- * the modern sibling it allows, never the legacy NR (a nested SIGSYS
- * kills). Untrapped they'd be ENOSYS. */
-
-/* poll → ppoll: negative timeout is NULL (infinite). The remaining-time
- * write-back to our stack copy is dropped. */
-static long handle_poll(const tawcroot_syscall_args *args, ucontext_t *uc)
-{
-	(void)uc;
-	long fds_p   = args->a;
-	long nfds    = args->b;
-	int  tmo_ms  = (int)args->c;
-	if (tmo_ms < 0) {
-		return TAWC_RAW(TAWC_SYS_ppoll, fds_p, nfds, 0, 0, 8, 0);
-	}
-	struct { long tv_sec; long tv_nsec; } ts = {
-		(long)tmo_ms / 1000,
-		(long)(tmo_ms % 1000) * 1000000L,
-	};
-	return TAWC_RAW(TAWC_SYS_ppoll, fds_p, nfds, (long)&ts, 0, 8, 0);
-}
-
-/* epoll_wait → epoll_pwait (mio treats ENOSYS as fatal). */
-static long handle_epoll_wait(const tawcroot_syscall_args *args, ucontext_t *uc)
-{
-	(void)uc;
-	return TAWC_RAW(TAWC_SYS_epoll_pwait,
-	                args->a, args->b, args->c, args->d, 0, 8);
-}
-
 /* Legacy getdents is allowed by Android but needs the same filtering:
  * run getdents64 and repack in place (same reclen on x86_64). */
 static long handle_getdents(const tawcroot_syscall_args *args, ucontext_t *uc)
@@ -396,63 +366,6 @@ static long handle_getdents(const tawcroot_syscall_args *args, ucontext_t *uc)
 	if (n <= 0) return n;
 	return tawcroot_dirent_filter_repack_legacy(
 		(void *)(uintptr_t)args->b, n);
-}
-
-/* select → pselect6. Legacy select's remaining-time write-back is
- * dropped, as for poll. */
-static long handle_select(const tawcroot_syscall_args *args, ucontext_t *uc)
-{
-	(void)uc;
-	if (args->e == 0)
-		return TAWC_RAW(TAWC_SYS_pselect6, args->a, args->b,
-		                args->c, args->d, 0, 0);
-	struct { long tv_sec; long tv_usec; } tv;
-	long cr = tawc_copy_from_guest(&tv, sizeof tv, (const void *)args->e);
-	if (cr < 0) return cr;
-	/* select normalizes an overflowing tv_usec; pselect6 would EINVAL. */
-	if (tv.tv_sec < 0 || tv.tv_usec < 0) return TAWC_EINVAL;
-	struct { long tv_sec; long tv_nsec; } ts = {
-		tv.tv_sec + tv.tv_usec / 1000000L,
-		(tv.tv_usec % 1000000L) * 1000L,
-	};
-	return TAWC_RAW(TAWC_SYS_pselect6, args->a, args->b, args->c,
-	                args->d, (long)&ts, 0);
-}
-
-static long handle_pipe(const tawcroot_syscall_args *args, ucontext_t *uc)
-{
-	(void)uc;
-	return TAWC_RAW(TAWC_SYS_pipe2, args->a, 0, 0, 0, 0, 0);
-}
-
-static long handle_eventfd(const tawcroot_syscall_args *args, ucontext_t *uc)
-{
-	(void)uc;
-	return TAWC_RAW(TAWC_SYS_eventfd2, args->a, 0, 0, 0, 0, 0);
-}
-
-static long handle_signalfd(const tawcroot_syscall_args *args, ucontext_t *uc)
-{
-	(void)uc;
-	return TAWC_RAW(TAWC_SYS_signalfd4, args->a, args->b, args->c,
-	                0, 0, 0);
-}
-
-static long handle_epoll_create(const tawcroot_syscall_args *args,
-                                ucontext_t *uc)
-{
-	(void)uc;
-	/* `size` is only a hint, but still validated. */
-	if ((int)args->a <= 0) return TAWC_EINVAL;
-	return TAWC_RAW(TAWC_SYS_epoll_create1, 0, 0, 0, 0, 0, 0);
-}
-
-static long handle_inotify_init(const tawcroot_syscall_args *args,
-                                ucontext_t *uc)
-{
-	(void)args;
-	(void)uc;
-	return TAWC_RAW(TAWC_SYS_inotify_init1, 0, 0, 0, 0, 0, 0);
 }
 #endif
 
@@ -565,14 +478,6 @@ void tawcroot_fd_register(void)
 	tawcroot_dispatch_install(TAWC_SYS_ioctl,       handle_ioctl);
 #if defined(__x86_64__)
 	tawcroot_dispatch_install(TAWC_SYS_dup2,        handle_dup2);
-	tawcroot_dispatch_install(TAWC_SYS_poll,        handle_poll);
-	tawcroot_dispatch_install(TAWC_SYS_epoll_wait,  handle_epoll_wait);
 	tawcroot_dispatch_install(TAWC_SYS_getdents,     handle_getdents);
-	tawcroot_dispatch_install(TAWC_SYS_select,       handle_select);
-	tawcroot_dispatch_install(TAWC_SYS_pipe,         handle_pipe);
-	tawcroot_dispatch_install(TAWC_SYS_eventfd,      handle_eventfd);
-	tawcroot_dispatch_install(TAWC_SYS_signalfd,     handle_signalfd);
-	tawcroot_dispatch_install(TAWC_SYS_epoll_create, handle_epoll_create);
-	tawcroot_dispatch_install(TAWC_SYS_inotify_init, handle_inotify_init);
 #endif
 }

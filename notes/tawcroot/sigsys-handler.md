@@ -215,7 +215,7 @@ real test — not "old enough for the kernel". seccomp runs *before*
 the kernel's unknown-syscall check, so a new kernel does not rescue a
 new NR from an old policy either.
 
-Known instances, all in `src/syscalls_fd.c`:
+Known instances (`src/syscalls_fd.c`, `src/syscalls_legacy_x86.c`):
 
 - `close_range` (NR 436, bionic API 34): **emulated**, never
   re-issued. `handle_close_range` opens `/proc/self/fd`,
