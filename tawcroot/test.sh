@@ -1,44 +1,14 @@
 #!/bin/bash
-# Run the cleat-driven tawcroot test runner.
+# Run the cleat tawcroot test runner (layers: notes/tawcroot/testing.md).
 #
-# A single binary at `build/tawcroot-host/tests` runs five layers of
-# tests (per `notes/tawcroot/testing.md` "Testing strategy"):
+#   tawcroot/test.sh [--host|--device] [--no-build] [FILTER...]
 #
-#   - tawcroot/tests/unit/         pure-function unit tests (cleat-direct)
-#   - tawcroot/tests/hosted/       handler-logic tests, in-process against
-#                                  the full production tree (host build is
-#                                  ASan+UBSan; raw syscalls go through the
-#                                  hosted shim + test hook)
-#   - tawcroot/tests/handler/      handler/filter tests (fork tawcroot-testhost)
-#   - tawcroot/tests/integration/  full-supervisor tests (fork production tawcroot)
-#   - tawcroot/tests/diff/         (future) differential tests vs proot
-#
-# The existing three are registered through cleat and share one filter
-# syntax, one exit code, one report. Positional args are full-match regexes
-# against `module`, `name`, or `module::name` (e.g.
-# `handler/test_foundation_smoke`, `rootfs_syscalls_smoke`, `.*smoke.*`).
-# Multiple args are
-# combined with OR. See cleat docs/test_framework.md.
-#
-# Modes:
-#   - host (default) — runs the cleat binary directly on the dev box.
-#   - device         — cross-builds the cleat orchestrator + tawcroot +
-#                tawcroot-testhost + fixtures via the NDK, pushes the lot
-#                to $TAWC_SCRATCH (see scripts/lib/tawc-scratch.sh), and runs
-#                the orchestrator as the adb shell uid. Same four cleat layers
-#                as host mode (unit / handler / integration), same filter
-#                syntax, same exit code semantics — `--device` just changes
-#                where the orchestrator runs. Selection within device mode
-#                follows the rest of the TAWC tree: `.tawctarget` /
-#                `TAWC_TARGET=physical|emulator` (sourced from
-#                `scripts/lib/select-device.sh` — the only TAWC-app coupling
-#                in this script).
-#
-# Usage:
-#   tawcroot/test.sh                # everything, host
-#   tawcroot/test.sh --device       # everything, device
-#   tawcroot/test.sh foundation_smoke # filter (host)
-#   tawcroot/test.sh --no-build     # reuse existing build/
+# FILTERs are full-match regexes on `module`, `name` or `module::name`,
+# OR-combined (e.g. `handler/test_foundation_smoke`, `.*smoke.*`).
+# --device cross-builds runner, binaries and fixtures, pushes them to
+# $TAWC_SCRATCH and runs there as the shell uid; the device comes from
+# scripts/lib/select-device.sh. TAWC_TARGET=physical|emulator also selects
+# device mode unless --host is given.
 
 set -euo pipefail
 
@@ -96,15 +66,14 @@ if [ "$MODE" = "host" ]; then
 fi
 
 # ---- device mode ---------------------------------------------------------
-# Cleat cross-compiles cleanly under the NDK (it's plain POSIX C + a
-# vendored stc). We push the cross-built `tests` orchestrator alongside
-# tawcroot / tawcroot-testhost / fixtures and run it as adb shell, exactly
-# the same shape as host mode. PASSTHROUGH filters work everywhere; pass/fail
-# detection is the orchestrator's exit code, not adb-grep heuristics.
 # shellcheck disable=SC1091
-source "$REPO_DIR/scripts/lib/select-device.sh"   # sets ANDROID_SERIAL (TAWC-app glue)
+source "$REPO_DIR/scripts/lib/select-device.sh"   # sets ANDROID_SERIAL
 # shellcheck disable=SC1091
-source "$REPO_DIR/scripts/lib/tawc-scratch.sh"    # sets TAWC_SCRATCH, ensures it
+source "$REPO_DIR/scripts/lib/tawc-scratch.sh"    # sets TAWC_SCRATCH
+
+# $TAWC_SCRATCH is one dir per device: serialize runs from all checkouts.
+exec 8>"/tmp/tawcroot-device-test-$ANDROID_SERIAL.lock"
+flock -n 8 || { echo "==> waiting for another device test run on $ANDROID_SERIAL"; flock 8; }
 
 DEVICE_ABI=$(adb shell getprop ro.product.cpu.abi | tr -d '\r\n')
 case "$DEVICE_ABI" in
@@ -117,68 +86,45 @@ if [ "$BUILD" = "1" ]; then
     "$TAWCROOT_DIR/build.sh" "--abi=$BUILD_ABI" --testhost --tests
 fi
 
-LOCAL_BIN="$REPO_DIR/build/tawcroot-$BUILD_ABI/libtawcroot-testhost.so"
-LOCAL_PROD="$REPO_DIR/build/tawcroot-$BUILD_ABI/libtawcroot.so"
-LOCAL_TESTS="$REPO_DIR/build/tawcroot-$BUILD_ABI/tests"
-LOCAL_FIXTURES_DIR="$REPO_DIR/build/tawcroot-$BUILD_ABI/programs"
-[ -f "$LOCAL_BIN" ]   || { echo "ERROR: $LOCAL_BIN missing — drop --no-build?" >&2; exit 1; }
-[ -f "$LOCAL_PROD" ]  || { echo "ERROR: $LOCAL_PROD missing — drop --no-build?" >&2; exit 1; }
-[ -f "$LOCAL_TESTS" ] || { echo "ERROR: $LOCAL_TESTS missing — drop --no-build?" >&2; exit 1; }
-
-# On-device layout — must match RUN_DIR / TEST_TMPDIR in tawcroot/Makefile.
-TESTS=$TAWC_SCRATCH/tests
-TR=$TAWC_SCRATCH/tawcroot-testhost
-PROD=$TAWC_SCRATCH/tawcroot
-FIXTURES=$TAWC_SCRATCH/programs
+# On-device paths are baked into `tests` (RUN_DIR in tawcroot/Makefile).
+LOCAL="$REPO_DIR/build/tawcroot-$BUILD_ABI"
+for f in libtawcroot-testhost.so libtawcroot.so tests programs/wrap; do
+    [ -f "$LOCAL/$f" ] || { echo "ERROR: $LOCAL/$f missing — drop --no-build?" >&2; exit 1; }
+done
 TMPDIR_ON_DEVICE=$TAWC_SCRATCH/tt-rootless
 
-# $TAWC_SCRATCH is shell-uid-writable (it's under /data/local/tmp), so a
-# single rootless `adb push` lands the binary at its final path with
-# execute bits preserved from the host — no `su cp` second hop needed.
-adb shell "mkdir -p $FIXTURES $TMPDIR_ON_DEVICE" >/dev/null
-push_one() {
-    local local_path="$1" device_path="$2"
-    adb push "$local_path" "$device_path" > /dev/null
-}
+# A rooted adbd would run everything as real root, which production never
+# is and which makes the identity/DAC checks self-skip: drop to shell.
+AS_SHELL=""
+if [ "$(adb shell id -u | tr -d '\r\n')" = "0" ]; then
+    AS_SHELL="su shell"
+fi
 
-push_one "$LOCAL_BIN"   "$TR"
-push_one "$LOCAL_PROD"  "$PROD"
-push_one "$LOCAL_TESTS" "$TESTS"
+adb shell "rm -rf $TAWC_SCRATCH/programs" >/dev/null
+adb push "$LOCAL/libtawcroot-testhost.so" "$TAWC_SCRATCH/tawcroot-testhost" >/dev/null
+adb push "$LOCAL/libtawcroot.so" "$TAWC_SCRATCH/tawcroot" >/dev/null
+adb push "$LOCAL/tests" "$TAWC_SCRATCH/tests" >/dev/null
+adb push "$LOCAL/programs" "$TAWC_SCRATCH/" >/dev/null
 
-[ -f "$LOCAL_FIXTURES_DIR/wrap" ] || { echo "ERROR: fixtures missing — drop --no-build?" >&2; exit 1; }
+# Fresh scratch rootfs dir (chmod first: a dead run can leave a 0555 tree).
+# FIFO/mknod and successful AF_UNIX bind checks are host-only (shell
+# SELinux denies them on shell_data_file); the tests self-skip.
+adb shell "chmod -R u+rwx $TMPDIR_ON_DEVICE 2>/dev/null; rm -rf $TMPDIR_ON_DEVICE && mkdir -p $TMPDIR_ON_DEVICE"
+if [ -n "$AS_SHELL" ]; then
+    adb shell "chown -R shell:shell $TAWC_SCRATCH/tawcroot $TAWC_SCRATCH/tawcroot-testhost $TAWC_SCRATCH/tests $TAWC_SCRATCH/programs $TMPDIR_ON_DEVICE"
+fi
 
-for f in "$LOCAL_FIXTURES_DIR"/*; do
-    [ -f "$f" ] || continue
-    push_one "$f" "$FIXTURES/$(basename "$f")"
-done
-
-# Cleat tests create rootfs trees under TAWCROOT_TEST_TMPDIR. Use a shell-owned
-# directory so prior root-run leftovers under the old `tt` path do not matter.
-# The FIFO/mknod checks are host-only: Android shell SELinux denies mknod on
-# shell_data_file, and that one syscall is not worth making device tests need
-# root. Same story for the successful-bind AF_UNIX socket tests (they create a
-# sock_file); test_socket_handlers.c probes and self-skips them on device.
-# chmod first: a dead run can leave a 0555 rootfs behind.
-adb shell "chmod -R u+rwx $TMPDIR_ON_DEVICE 2>/dev/null; rm -rf $TMPDIR_ON_DEVICE/tawcroot-test-rootfs-* && mkdir -p $TMPDIR_ON_DEVICE"
-
-# Forward PASSTHROUGH filters verbatim — the cross-compiled cleat
-# orchestrator parses them with the same grammar as the host build.
+# Filters are single-quoted for the device shell (they never contain ').
 PT_QUOTED=""
-for a in "${PASSTHROUGH[@]}"; do
-    # Single-quote each arg for the adb shell; literal `'` in args
-    # would need escaping but cleat filters never contain one.
-    PT_QUOTED+=" '$a'"
-done
+for a in "${PASSTHROUGH[@]}"; do PT_QUOTED+=" '$a'"; done
+CMD="cd $TAWC_SCRATCH && ./tests$PT_QUOTED"
+[ -z "$AS_SHELL" ] || CMD="$AS_SHELL sh -c \"$CMD\""
 
-echo "=== running cleat tests on $ANDROID_SERIAL ($BUILD_ABI) ==="
-# adb shell doesn't always forward inner exit codes reliably across vendor
-# shells; capture the orchestrator's exit explicitly via a sentinel line and
-# grep for `__exit=0`. Output streams live so cleat's coloured pass/fail stays
-# visible.
+echo "=== running cleat tests on $ANDROID_SERIAL ($BUILD_ABI, uid $([ -n "$AS_SHELL" ] && echo "shell via su" || echo "adb shell")) ==="
+# Vendor adb shells don't always forward exit codes: use a sentinel line.
 TMPLOG=$(mktemp)
 trap 'rm -f "$TMPLOG"' EXIT
-adb shell "cd $TAWC_SCRATCH && $TESTS$PT_QUOTED; echo __exit=\$?" \
-    | tee "$TMPLOG"
+adb shell "$CMD; echo __exit=\$?" | tee "$TMPLOG"
 got=$(grep -oE '__exit=[0-9]+' "$TMPLOG" | tail -1 | cut -d= -f2 || true)
 if [ "${got:-}" != "0" ]; then
     echo "FAIL: cleat orchestrator exit code = ${got:-<missing>}" >&2

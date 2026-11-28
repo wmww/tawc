@@ -314,17 +314,14 @@ libhybris/AHB syscall coverage.
 
 ### Device-environment sensitivities (learned the hard way)
 
-- **Rooted adbd (rooted emulator variant)**: the testhost runs as
-  real uid 0, so the "dropped identity → real EPERM/EACCES" smoke
-  steps can't hold — the drop is virtual-only and real root
-  chmods/chowns root-owned `/dev/null` fine. The smoke captures the
-  real euid pre-filter and `tawc_io_skip`s those steps under real
-  root.
-- **Rooted adbd, part two**: the lazy DAC-override tests
-  (`tests/hosted/test_dac_override.c`, and the smoke's
-  `test_dac_override_on_unwritable_root`) need DAC to actually bind.
-  Under real uid 0 the kernel never refuses, so the hosted cases
-  register only when `geteuid() != 0` and the smoke step `tawc_io_skip`s.
+- **Rooted adbd (rooted emulator variant)**: `test.sh --device` drops
+  to the shell uid with `su shell` (domain stays `su`, so no SELinux
+  shell-domain denials). Under real uid 0 — e.g. running `tests` by hand
+  as root — the "dropped identity → real EPERM/EACCES" smoke steps and
+  the lazy DAC-override tests (`tests/hosted/test_dac_override.c`,
+  `test_dac_override_on_unwritable_root`) can't hold: root chmods
+  root-owned `/dev/null` fine and DAC never refuses. They self-skip on
+  `geteuid() == 0`.
   `dac_not_owned_route_is_not_rescued` also probes for a directory the
   test uid does not own where `mkdir` gives EACCES specifically — on
   Android `/` is a read-only rootfs (EROFS), which never reaches the
