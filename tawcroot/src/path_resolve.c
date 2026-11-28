@@ -159,6 +159,19 @@ static long readlink_store(const char *tok, char *out, size_t cap)
 			(long)cap, 0, 0);
 }
 
+/* A bind mounted at exactly suf[0..len)? The rootfs's own entries
+ * under a bind dst are shadowed and must not steer the walk. */
+static int is_bind_dst(const char *suf, size_t len)
+{
+	for (size_t i = 0; i < tawcroot_n_binds; i++) {
+		const struct tawcroot_bind *b = &tawcroot_binds[i];
+		if (b->active && b->dst_len == len &&
+		    memcmp(b->dst, suf, len) == 0)
+			return 1;
+	}
+	return 0;
+}
+
 long tawcroot_path_resolve_symlinks(int root_fd, char *suf, size_t cap,
 				    tawcroot_path_mode mode, int *token_hit)
 {
@@ -178,6 +191,8 @@ long tawcroot_path_resolve_symlinks(int root_fd, char *suf, size_t cap,
 		size_t end = i;
 		/* NOFOLLOW / PARENT_*: the syscall takes the leaf as-is. */
 		if (end >= len && mode != TAWCROOT_PATH_FOLLOW) return 0;
+		/* A splice landed in a bind: the caller routes the rest. */
+		if (is_bind_dst(suf, end)) return 0;
 
 		long n = memo_readlink(memo, suf, end, target);
 		if (n < 0) {

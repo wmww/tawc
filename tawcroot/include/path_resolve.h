@@ -19,10 +19,12 @@
  * readlinking against `root_fd`. Parents are always followed; the leaf
  * only in FOLLOW mode.
  *
- * A missing component stops the walk with success (the syscall then
- * reports the kernel's own error). Any other readlink error is
- * returned. -ELOOP past SYMLOOP_MAX (40) links, -ENAMETOOLONG when a
- * splice overflows `cap`.
+ * Reaching an active bind dst stops the walk with success: the caller
+ * routes the rest into the bind, and the rootfs's shadowed entries
+ * under the mount point play no part. A missing component also stops
+ * the walk with success (the syscall reports the kernel's own error).
+ * Any other readlink error is returned; -ELOOP past SYMLOOP_MAX (40)
+ * links, -ENAMETOOLONG when a splice overflows `cap`.
  *
  * Hardlink emulation (linkstore.h): a `tawcroot:link:<token>` target
  * that is not a symlink object stops the walk with `suf` rewritten to

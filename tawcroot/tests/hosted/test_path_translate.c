@@ -197,6 +197,26 @@ test(translate_table)
 	th_teardown(&v);
 }
 
+/* The rootfs's own entries under a bind dst are shadowed: a rootfs
+ * symlink into the bind must not be steered by the mount point's old
+ * contents. */
+test(translate_symlink_into_bind_ignores_shadowed_rootfs)
+{
+	th_view v;
+	th_setup(&v, "xlate-shadow");
+	th_add_bind(&v, "/dev");
+	mkdirs(test_ctx, &v, "dev");
+	mklink(test_ctx, &v, "../etc/probe", "dev/x");
+	mklink(test_ctx, &v, "/dev/x", "etc/foo");
+	mklink(test_ctx, &v, "dev", "devlink");
+	static const struct row T[] = {
+		{ "/etc/foo",   F, R, 0, 0, "x", 0 },
+		{ "/devlink/x", F, R, 0, 0, "x", 0 },
+	};
+	CHECK(T);
+	th_teardown(&v);
+}
+
 test(translate_ro_root_view)
 {
 	th_view v;
