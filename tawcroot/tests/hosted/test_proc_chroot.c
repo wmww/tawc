@@ -7,6 +7,7 @@
 #include <cleat/test.h>
 
 #include <fcntl.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -1532,6 +1533,62 @@ test(hosted_chroot_proc_root_cwd_virtualised)
 				   0, 0), TAWC_ENOENT);
 	}
 
+	th_teardown(&v);
+}
+
+static long sys_chroot(const char *path)
+{
+	tawcroot_syscall_args a = { .nr = TAWC_SYS_chroot, .a = (long)path };
+	return tawcroot_dispatch_get(TAWC_SYS_chroot)(&a, NULL);
+}
+
+/* A translation racing a chroot sees one view or the other: it waits
+ * out the swap (paused here in the memo rebuild) rather than finishing
+ * on a half-written view. */
+static pid_t g_writer_tid;
+static int   g_paused, g_reader_go, g_reader_rv = 1, g_reader_saw_pause = -1;
+
+static bool pause_swap_hook(long nr, const long args[6], long *ret)
+{
+	(void)ret;
+	if (nr != TAWC_SYS_readlinkat || gettid() != g_writer_tid ||
+	    strcmp((const char *)args[1], "lib") != 0 ||
+	    __atomic_load_n(&g_reader_go, __ATOMIC_ACQUIRE))
+		return false;
+	__atomic_store_n(&g_paused, 1, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_reader_go, 1, __ATOMIC_RELEASE);
+	usleep(200 * 1000);
+	__atomic_store_n(&g_paused, 0, __ATOMIC_RELEASE);
+	return false;
+}
+
+static void *racing_reader(void *arg)
+{
+	(void)arg;
+	while (!__atomic_load_n(&g_reader_go, __ATOMIC_ACQUIRE)) usleep(100);
+	tawcroot_syscall_args a = { .nr = TAWC_SYS_openat, .a = AT_FDCWD,
+				    .b = (long)"/etc/probe", .c = O_RDONLY };
+	long fd = tawcroot_dispatch_get(TAWC_SYS_openat)(&a, NULL);
+	g_reader_saw_pause = __atomic_load_n(&g_paused, __ATOMIC_ACQUIRE);
+	if (fd >= 0) close((int)fd);
+	g_reader_rv = fd < 0 ? (int)fd : 0;
+	return NULL;
+}
+
+test(hosted_chroot_swap_is_atomic_for_readers)
+{
+	th_view v;
+	th_setup(&v, "chroot-atomic");
+	pthread_t t;
+	test_int_eq(pthread_create(&t, NULL, racing_reader, NULL), 0);
+	g_writer_tid = gettid();
+	tawcroot_test_raw_hook = pause_swap_hook;
+	test_int_eq(sys_chroot("/usr"), 0);
+	tawcroot_test_raw_hook = NULL;
+	test_int_eq(pthread_join(t, NULL), 0);
+	test_int_eq(g_reader_saw_pause, 0);
+	/* The new view: /usr has no etc/. */
+	test_int_eq(g_reader_rv, TAWC_ENOENT);
 	th_teardown(&v);
 }
 

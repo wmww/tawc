@@ -541,10 +541,13 @@ every scriptlet and hook, so `src/chroot.c` swaps the root view:
 
 `chroot("/")` is identity; missing or non-directory targets return the
 kernel's errno with no state change; chroots nest; a cwd outside the
-new view makes getcwd and relative paths `-ENOENT`. The swap is ordered
-(zero the host-path length, write it, publish the length, swap the fd)
-but not atomic: a translation racing it on another thread can fail
-`-ENOENT`. Chroot is a startup event in every workload we target.
+new view makes getcwd and relative paths `-ENOENT`. The swap runs in a
+seqlock write section (`tawcroot_view_write_begin`/`end`, path.c); the
+view-reading entry points (translate, reverse translation, the RO
+checks) retry a pass that raced it, so another thread sees the old view
+or the new one, never a mix (`hosted_chroot_swap_is_atomic_for_readers`).
+Direct reads of the view globals elsewhere (exec ferry, shm, getdents'
+delink gate, linkat's in-bind test) are outside it.
 `pivot_root` stays `-EPERM`.
 
 ## Read-only binds

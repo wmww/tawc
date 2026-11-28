@@ -34,17 +34,12 @@ Real gaps, not deliberate choices. The bigger ones have issue files:
   A process that chroots many times eventually gets `-ENOSPC`; a shm
   memfd that misses a slot is left unprotected against guest `close`.
 - **Fork during a seqlock write can hang the child.** Identity and the
-  guest SIGSYS action share one seqlock (`include/seqlock.h`); a fork
-  while another thread is mid-write (a `set*id` or `rt_sigaction(SIGSYS)`)
-  leaves the child's sequence odd, so its readers spin forever. Needs a
+  guest SIGSYS action share one seqlock (`include/seqlock.h`), and the
+  root view has its own (path.c); a fork while another thread is
+  mid-write (a `set*id`, `rt_sigaction(SIGSYS)` or `chroot`) leaves the
+  child's sequence odd, so its readers spin forever. Needs a
   multithreaded guest racing those calls against fork; not seen in the
   field.
-- **`chroot(2)` swaps the root view without full ordering.** `chroot.c`
-  zeroes the host-path length before rewriting it, so a concurrent
-  translation sees the old or an empty view, but the fd/path/bind
-  updates are plain stores with no barriers, so on aarch64 another
-  thread could in principle mix old and new view state. Guests chroot
-  single-threaded in practice.
 - **Pre-4.11 kernels (Android 11 on 4.9) are untested.** `statx` is
   emulated from `newfstatat` there (wmww/tawc#30, covered by the
   `androidfilter_nostatx` smoke and `test_prod_no_statx`); every other

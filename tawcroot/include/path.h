@@ -12,6 +12,13 @@
  * Replaced by chroot(2) emulation. */
 extern int tawcroot_rootfs_fd;
 
+/* chroot.c's root-view swap: between these, every view-reading entry
+ * point here (translate, reverse translation, the RO checks) waits and
+ * retries, so readers see the old view or the new one, never a mix.
+ * Single writer; nothing in the section may read the view through them. */
+void tawcroot_view_write_begin(void);
+void tawcroot_view_write_end(void);
+
 /* Kernel-canonical host path of the current root. */
 extern char   tawcroot_rootfs_host_path[4096];
 extern size_t tawcroot_rootfs_host_path_len;

@@ -19,6 +19,7 @@
 #include "proc_shadow.h"
 #include "raw_sys.h"
 #include "rescue.h"
+#include "seqlock.h"
 #include "sysnr.h"
 #include "tawc_string.h"
 #include "tawc_uapi.h"
@@ -128,6 +129,38 @@ static size_t view_match(const char *host, size_t n,
 	return best;
 }
 
+/* Root-view sequence, even = stable. chroot swaps the view (rootfs fd
+ * and host path, RO bit, bind table, memo) inside a write section; the
+ * view-reading entry points below retry a pass that raced it, so no
+ * thread acts on a mix of two views. */
+static uint32_t g_view_seq;
+
+static uint32_t view_read_begin(void)
+{
+	for (;;) {
+		uint32_t s = __atomic_load_n(&g_view_seq, __ATOMIC_ACQUIRE);
+		if (!(s & 1)) return s;
+	}
+}
+
+static int view_read_retry(uint32_t s)
+{
+	__atomic_thread_fence(__ATOMIC_ACQUIRE);
+	return __atomic_load_n(&g_view_seq, __ATOMIC_RELAXED) != s;
+}
+
+static uint32_t g_view_write_s;
+
+void tawcroot_view_write_begin(void)
+{
+	g_view_write_s = tawc_seq_write_begin(&g_view_seq);
+}
+
+void tawcroot_view_write_end(void)
+{
+	__atomic_store_n(&g_view_seq, g_view_write_s + 2, __ATOMIC_RELEASE);
+}
+
 /* host[pl..n) under `dst` (NULL: the root) as "/<dst>/<rest>". */
 static long guest_abs_from(const char *host, size_t n, size_t pl,
 			   const struct tawcroot_bind *b, char *out,
@@ -149,20 +182,31 @@ static long guest_abs_from(const char *host, size_t n, size_t pl,
 	return (long)off;
 }
 
-long tawcroot_host_path_to_guest_abs(const char *host, size_t n,
-				     char *out, size_t out_cap)
+static long guest_abs_once(const char *host, size_t n, char *out,
+			   size_t out_cap)
 {
-	if (!host || !out) return TAWC_EFAULT;
 	const struct tawcroot_bind *b;
 	size_t pl = view_match(host, n, &b);
 	if (pl == 0) return TAWC_ENOENT;
 	return guest_abs_from(host, n, pl, b, out, out_cap);
 }
 
-long tawcroot_host_path_to_guest_abs_via(int route_fd, const char *host,
-					 size_t n, char *out, size_t out_cap)
+long tawcroot_host_path_to_guest_abs(const char *host, size_t n,
+				     char *out, size_t out_cap)
 {
 	if (!host || !out) return TAWC_EFAULT;
+	long rv;
+	uint32_t s;
+	do {
+		s = view_read_begin();
+		rv = guest_abs_once(host, n, out, out_cap);
+	} while (view_read_retry(s));
+	return rv;
+}
+
+static long guest_abs_via_once(int route_fd, const char *host, size_t n,
+			       char *out, size_t out_cap)
+{
 	if (route_fd == tawcroot_rootfs_fd &&
 	    tawcroot_host_path_under(host, n, tawcroot_rootfs_host_path,
 				     tawcroot_rootfs_host_path_len))
@@ -175,14 +219,34 @@ long tawcroot_host_path_to_guest_abs_via(int route_fd, const char *host,
 			return guest_abs_from(host, n, b->src_len, b, out,
 					      out_cap);
 	}
-	return tawcroot_host_path_to_guest_abs(host, n, out, out_cap);
+	return guest_abs_once(host, n, out, out_cap);
+}
+
+long tawcroot_host_path_to_guest_abs_via(int route_fd, const char *host,
+					 size_t n, char *out, size_t out_cap)
+{
+	if (!host || !out) return TAWC_EFAULT;
+	long rv;
+	uint32_t s;
+	do {
+		s = view_read_begin();
+		rv = guest_abs_via_once(route_fd, host, n, out, out_cap);
+	} while (view_read_retry(s));
+	return rv;
 }
 
 int tawcroot_host_path_in_ro_bind(const char *host, size_t n)
 {
-	const struct tawcroot_bind *b;
-	if (!host || view_match(host, n, &b) == 0) return 0;
-	return b ? b->read_only : tawcroot_root_ro;
+	if (!host) return 0;
+	int ro;
+	uint32_t s;
+	do {
+		s = view_read_begin();
+		const struct tawcroot_bind *b;
+		ro = view_match(host, n, &b) == 0 ? 0
+		     : b ? b->read_only : tawcroot_root_ro;
+	} while (view_read_retry(s));
+	return ro;
 }
 
 long tawcroot_fd_to_guest_abs(int fd, char *out, size_t out_cap)
@@ -227,10 +291,15 @@ long tawcroot_fd_deep_owner(int fd, int *ro)
 		 * view root nor a bind dst sits at or below this level. */
 		if ((size_t)n < longest + sizeof tawcroot_binds[0].dst)
 			return TAWC_ENAMETOOLONG;
-		const struct tawcroot_bind *b;
-		if (view_match(host, (size_t)n, &b) == 0) return TAWC_ENOENT;
-		*ro = b ? b->read_only : tawcroot_root_ro;
-		return (long)k;
+		size_t pl;
+		uint32_t s;
+		do {
+			s = view_read_begin();
+			const struct tawcroot_bind *b;
+			pl = view_match(host, (size_t)n, &b);
+			*ro = b ? b->read_only : tawcroot_root_ro;
+		} while (view_read_retry(s));
+		return pl ? (long)k : TAWC_ENOENT;
 	}
 	return TAWC_ENAMETOOLONG;
 }
@@ -349,13 +418,24 @@ long tawcroot_cwd_to_guest_abs(char *out, size_t out_cap)
 /* /proc magic-link policy and RO companions, applied by              */
 /* tawcroot_path_translate on top of tawcroot_path_walk.              */
 
-int tawcroot_view_has_ro(void)
+static int view_has_ro_once(void)
 {
 	if (tawcroot_root_ro) return 1;
 	for (size_t i = 0; i < tawcroot_n_binds; i++)
 		if (tawcroot_binds[i].active && tawcroot_binds[i].read_only)
 			return 1;
 	return 0;
+}
+
+int tawcroot_view_has_ro(void)
+{
+	int ro;
+	uint32_t s;
+	do {
+		s = view_read_begin();
+		ro = view_has_ro_once();
+	} while (view_read_retry(s));
+	return ro;
 }
 
 /* 1 iff `fd` is the src fd of an active bind of host /proc — the one
@@ -491,16 +571,12 @@ static long ro_refusal_errno(int base_fd, const char *suffix,
 	return TAWC_EROFS;
 }
 
-tawcroot_path_result tawcroot_path_translate(const char *guest_path,
-					     char *out_suffix, size_t out_cap,
-					     tawcroot_path_mode mode,
-					     tawcroot_path_intent intent)
+static tawcroot_path_result translate_once(const char *guest_path,
+					   char *out_suffix, size_t out_cap,
+					   tawcroot_path_mode mode,
+					   tawcroot_path_intent intent)
 {
 	tawcroot_path_result r = { .base_fd = -1 };
-	if (!guest_path || !out_suffix || out_cap == 0) {
-		r.err = TAWC_EFAULT;
-		return r;
-	}
 	if (tawcroot_rootfs_fd < 0) {
 		r.err = TAWC_ENOENT;
 		return r;
@@ -598,6 +674,25 @@ tawcroot_path_result tawcroot_path_translate(const char *guest_path,
 	else if (r.err == 0 && ml)
 		r.err = check_magic_link(mode, intent, kind, r.base_fd,
 					 out_suffix, ml);
+	return r;
+}
+
+tawcroot_path_result tawcroot_path_translate(const char *guest_path,
+					     char *out_suffix, size_t out_cap,
+					     tawcroot_path_mode mode,
+					     tawcroot_path_intent intent)
+{
+	tawcroot_path_result r = { .base_fd = -1 };
+	if (!guest_path || !out_suffix || out_cap == 0) {
+		r.err = TAWC_EFAULT;
+		return r;
+	}
+	uint32_t s;
+	do {
+		s = view_read_begin();
+		r = translate_once(guest_path, out_suffix, out_cap, mode,
+				   intent);
+	} while (view_read_retry(s));
 	/* THE recording point for the DAC-override rescue (rescue.h):
 	 * every path-bearing handler funnels through here. */
 	if (r.err == 0) tawcroot_rescue_note(r.base_fd, out_suffix);

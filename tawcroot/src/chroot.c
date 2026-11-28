@@ -5,6 +5,8 @@
 #include <stdint.h>
 #include <ucontext.h>
 
+#include <sys/stat.h>
+
 #include "chroot.h"
 #include "dispatch.h"
 #include "errno_neg.h"
@@ -16,6 +18,7 @@
 #include "sysnr.h"
 #include "tawc_uapi.h"
 #include "usercopy.h"
+#include "tawc_string.h"
 
 /* Open the chroot target O_PATH (not yet reserved). Chroot is a read
  * and is allowed into an RO bind, like the kernel; *ro_out reports it
@@ -74,22 +77,19 @@ static long handle_chroot(const tawcroot_syscall_args *args, ucontext_t *uc)
 		return resv;
 	}
 
+	/* The old root fd stays reserved: another thread may be
+	 * mid-translation on it. */
+	tawcroot_view_write_begin();
 	tawcroot_path_binds_reanchor(tawcroot_binds, tawcroot_n_binds,
 				     gn < 0 ? NULL : guest);
-
-	/* Zero the length first: a concurrent reader sees the old view or
-	 * an empty one (-ENOENT), not a torn path. Not a full ordering
-	 * guarantee; see the notes. The old root fd stays reserved — another
-	 * thread may be mid-translation on it. */
-	tawcroot_rootfs_host_path_len = 0;
 	for (size_t i = 0; i < (size_t)hn; i++)
 		tawcroot_rootfs_host_path[i] = host[i];
 	tawcroot_rootfs_host_path[hn] = 0;
 	tawcroot_rootfs_host_path_len = (size_t)hn;
 	tawcroot_rootfs_fd = (int)resv;
 	tawcroot_root_ro = ro;
-
 	tawcroot_path_memoize_well_known();
+	tawcroot_view_write_end();
 	return 0;
 }
 
