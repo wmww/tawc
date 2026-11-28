@@ -12,8 +12,8 @@ A change lands with its tests.
 - **`tawcroot-testhost`** — the same sources plus `tests/testhost/src/`,
   built with `-DTAWCROOT_TESTHOST`: same `_start`, stub, filter and
   handler, but argv goes to `tawcroot_testhost_main` (foundation smoke,
-  `-r` rootfs smoke) or the `#ifdef TAWCROOT_TESTHOST` loader flags in
-  `main.c` (`--exec`, `--exec-via-handler`). Never packaged.
+  `-r` rootfs smoke) or the testhost-only `--exec-via-handler` in
+  `main.c` (the guest-exec path without a trap). Never packaged.
 - **`tests`** — the cleat runner: `tests/{unit,hosted,handler,integration}/*.c`
   plus the whole production tree, linked against cleat/STC and libc, with
   `tests/hosted/raw_syscall_host.c` standing in for the asm stub. The
@@ -145,3 +145,28 @@ dropped-identity EPERM).
   the emulation's EXDEV, not the kernel's ENOENT. Smoke cases clean up
   their own `/run` names; with a case per fork no cleanup bug can cascade
   into later cases.
+
+## Parallel agents / worktrees
+
+What has worked for several agents editing tawcroot at once:
+
+- `git worktree add <dir> -b <branch> <base>`, with `<dir>` outside the
+  repo. `deps/` checkouts are gitignored, so a fresh worktree has none:
+  `ln -s <main checkout>/deps/cleat <worktree>/deps/cleat` avoids a
+  network clone and satisfies `dep_ensure`'s pin check.
+- `tawcroot/test.sh` is safe to run concurrently across worktrees: the
+  build dir is per checkout, the scratch dir is
+  `/tmp/tawcroot-test-<hash of checkout path>`, and a per-checkout lock
+  serialises runs within one. `--device` runs serialise per device
+  serial (`/tmp/tawcroot-device-test-<serial>.lock`), since
+  `$TAWC_SCRATCH` is one dir per device.
+- A clean host build plus the full suite takes ~10–25 s, so per-worktree
+  builds are cheap. Don't duplicate the app/Gradle build per worktree.
+- `.tawctarget` is untracked, so a worktree has none and device scripts
+  refuse to pick a target: pass `TAWC_TARGET=emulator` (or `physical`).
+- Test builds (`--testhost`/`--tests`, as `test.sh --device` does) and
+  `EXTRA_CFLAGS` builds don't stage into `app/src/main/jniLibs`, so they
+  can't clobber the APK binary.
+- Merge conflicts concentrate in the Makefile's `PROD_ORDER` list and in
+  these notes; keep edits to both small and rebase often.
+
