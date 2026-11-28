@@ -43,6 +43,17 @@ reserved (`include/fdtab.h`) so the guest can't close or reuse them.
   and any other lift failure on an in-view dirfd fails closed. The lift
   follows the dirfd's *current* path, so a renamed-away dirfd diverges
   from inode resolution (same trade as proot).
+- A dirfd too deep for `/proc` to name (host path ≥ 4095 bytes; fts
+  walkers such as `rm -rf`, `find`, `cp -r` past PATH_MAX): its view
+  owner comes from the nearest ancestor `/proc` can name, probed with
+  `../` × 1, 2, 4, … (`tawcroot_fd_deep_owner`), and is trusted only
+  when that ancestor is longer than every view prefix plus a bind dst,
+  so nothing of the view starts at or below it. The path then passes
+  to the kernel off the dirfd if it climbs no higher than that ancestor
+  and has no symlink component the kernel would follow (one readlinkat
+  per such component; racy against a guest swapping a link in). Write
+  intents into an RO owner are `-EROFS`; anything else is
+  `-ENAMETOOLONG` (`hosted_deep_dirfd_relative_ops`).
 - An empty path is `-ENOENT`; `AT_EMPTY_PATH` callers are handled by
   the handler before translation (one-byte peek, so glibc's
   `fstatat(fd, "", AT_EMPTY_PATH)` with a non-NULL `""` stats the fd,
@@ -155,9 +166,12 @@ we do the same only on the error path (`src/rescue.c`):
   `tawcroot_rescue_restore()` before its commit `execveat`. In the
   `--exec-child`, the PT_INTERP re-open goes through
   `tawcroot_rescue_open_in_view()`.
-- Re-running a handler that hit EACCES partway is safe: the link-store
-  mutations are the only multi-syscall ones, and they over-count at
-  worst (link-emulation.md).
+- Re-running a handler that hit EACCES partway is safe because every
+  multi-step mutation rolls back before returning it: link NEW/ADD/DEL,
+  clobbering rename and the v1 fallback undo their earlier steps
+  (`linkstore_rescue_rerun_*` fail each rename step once), O_TMPFILE
+  scratch fails before creating anything, and the `mknodat` placeholder
+  only returns EACCES when it created nothing.
 
 Caps, all degrading to "no rescue" rather than a wrong answer: 16
 threads rescuing at once, two routes per run, 1024 bytes per route, 40
@@ -211,7 +225,8 @@ virtual `euid == 0`.
 - `mknodat`: FIFOs and sockets go to the kernel. A refused char/block
   device at euid 0 becomes an empty regular-file placeholder (proot's
   fake_id0; makedev/postinst proceed and use fails later); if even that
-  is refused (a host-`/dev` bind), plain success.
+  is refused (a host-`/dev` bind), plain success — except an EACCES in
+  an app-owned dir, which the DAC rescue lifts.
 - `getsockopt(SO_PEERCRED)` reports uid/gid 0 for peers whose kernel
   uid is ours (tmux, dbus peer-cred checks). `SCM_CREDENTIALS` is not
   rewritten (that would mean trapping `recvmsg`).
@@ -419,9 +434,13 @@ kernel exe is the same file (`ls` reading bash's link must not get
 `execve("/proc/self/exe", ...)` is substituted the same way before the
 probe, so the guest re-execs its own binary rather than libtawcroot.so
 (busybox's standalone shell runs most applets like this; guarded by
-`prod_rootfs_execve_proc_self_exe_is_self`). Only readlink and exec are
-substituted: `open`/`stat` of `/proc/self/exe` still reach
-libtawcroot.so. chroot doesn't change the stash, as on Linux.
+`prod_rootfs_execve_proc_self_exe_is_self`). Everything else that
+follows our exe link through the `/proc` bind (open, stat, access, any
+spelling) is rewritten to the stash by `tawcroot_path_translate`
+(§"`/proc` magic-link containment"), so self-reading programs read
+their own binary; lstat still sees the kernel's link
+(`hosted_open_stat_proc_self_exe_is_guest_binary`). chroot doesn't
+change the stash, as on Linux.
 
 ### `/proc/<pid>/fd/<n>` reverse translation
 
@@ -453,32 +472,50 @@ path. `readlink("/proc/self/cwd")` uses the same function
 `map_files/<n>` to host inodes. An ordinary `open()` through that bind
 would land anywhere on the host. `tawcroot_path_translate` handles
 routes into a `/proc` bind whose suffix matches
-`(self|thread-self|<pid>)/(task/<tid>/)?(fd/<n>|map_files/<n>|cwd|root)`
+`(self|thread-self|<pid>)/(task/<tid>/)?(fd/<n>|map_files/<n>|cwd|root|exe)`
 (`tawcroot_proc_magic_link_classify`, proc_shadow.c):
 
 - **Own `root` is rewritten:** `/proc/self/root/X` is re-translated as
   `/X` in the current view — kernel-faithful for a chrooted process,
-  composes with emulated chroot. Bounded at 8 hops, then `-ELOOP`.
-- **Everything else resolves, then contains:** readlink exactly the
-  link, join the remainder, reverse-translate; out of view is
-  `-ENOENT`. Non-path targets (`pipe:[…]`, `anon_inode:…`) pass, and an
-  unreadable link keeps the kernel's errno.
-- **Own `fd/<n>` and `map_files/<n>` are exempt:** the guest already
-  holds that fd, so it grants nothing new; this keeps `/dev/stdin`,
-  `/dev/fd/<n>` and process substitution working. Another process's fd
-  links are contained.
+  composes with emulated chroot. Own `exe` is likewise rewritten to the
+  stashed guest exe path (§"`/proc/self/exe`").
+- **Resolving through any other link is re-translated:** readlink
+  exactly the link, join the remainder, reverse-translate, and translate
+  that guest path again, so a guest `..` symlink behind
+  `/proc/self/fd/<n>/` or `/proc/self/cwd/` clamps at the view root
+  instead of being resolved by the kernel from the host inode. Out of
+  view is `-ENOENT`, except behind our own fd/map_files links, where
+  the guest holds the fd anyway and the kernel resolves as for a dirfd
+  outside the view. Non-path targets (`pipe:[…]`) and unreadable links
+  keep the kernel's errno.
+- **Our reserved fds are absent:** `fd/<n>` of our own process for a
+  reserved `n` (rootfs, bind srcs, link store, …; fdtab.h) is
+  `-ENOENT` in every mode — open, stat, lstat, readlink, traversal —
+  as for a closed fd, matching their absence from getdents.
+- **Bare leaf links:** a FOLLOW of our own `fd/<n>` is the kernel's
+  re-open (`/dev/stdin`, `/dev/fd/<n>` and process substitution for
+  pipes and sockets); any other leaf link must resolve in view.
+- **A bind's links into `/proc`:** host `/dev/fd`, `/dev/stdin`,
+  `/dev/stdout`, `/dev/stderr` are absolute links the kernel would
+  resolve on the host. When the first component under a bind is one of
+  those names, is traversed and links to `/proc[/…]`, its target is
+  spliced and re-translated, so `/dev/fd/<n>/x` meets the rules above
+  (a real chroot resolves it in the chroot too). Deeper or other-named
+  links into `/proc` under a bind are not checked.
 
-Both fire only when the operation acts on what the link points at (a
-remainder after the link, or FOLLOW on the leaf): `readlink
+Rewrites are bounded at 8 hops, then `-ELOOP`. The policy fires only
+when the operation acts on what the link points at (a remainder after
+the link, or FOLLOW on the leaf), reserved fds aside: `readlink
 /proc/self/root` still answers `/`, as in a real chroot. The same
 readlink feeds the RO check (§"Read-only binds"). Residues: an in-view
 host path stays reachable through a link (an alias, not an escape);
 cross-process bare-link readlinks are verbatim (status.md
-§"Accepted syscall-fidelity divergences"); one readlink per contained path, rare outside the
-exempt `self/fd/<n>`. Tests: `tests/hosted/test_proc_chroot.c`
-(`proc_magic_link_classify_table`, `hosted_proc_self_root_*`,
-`hosted_proc_other_pid_root_contained`, `hosted_proc_cwd_link_contained`,
-`hosted_proc_own_fd_links_not_contained`).
+§"Accepted syscall-fidelity divergences"); re-translation follows the
+target's current path, like a dirfd lift. Tests:
+`tests/hosted/test_proc_chroot.c` (`proc_magic_link_classify_table`,
+`hosted_proc_self_root_*`, `hosted_proc_other_pid_root_contained`,
+`hosted_proc_cwd_link_contained`, `hosted_proc_own_fd_links_not_contained`,
+`hosted_proc_magic_link_traversal_stays_in_view`).
 
 ### chroot emulation
 
@@ -487,14 +524,19 @@ every scriptlet and hook, so `src/chroot.c` swaps the root view:
 
 - The target is translated `FOLLOW` + READ (symlinks and `..` clamp at
   the current root), opened O_PATH, and reserved as the new
-  `tawcroot_rootfs_fd`. The old fd stays reserved, since another thread
-  may be translating on it: one fd per chroot from the 64-slot
-  reserved table (shared with binds, link store, socket parents, shm),
-  so a process that chroots dozens of times gets `-ENOSPC`.
+  `tawcroot_rootfs_fd`. The old fd is closed and its slot freed when
+  the process has one thread (`/proc/self/status`); otherwise it stays
+  reserved, since another thread may be translating on it — one slot
+  per such chroot from the 64-slot table (shared with binds, link
+  store, socket parents, shm). A target that is the current root
+  (`chroot("/")`) changes nothing and takes no slot.
 - `tawcroot_rootfs_host_path` becomes the new root's kernel-canonical
   path.
 - Binds re-anchor in **guest** coordinates (they are mount points):
-  the new root's guest path `G` in the old view, then
+  the new root's guest path `G` in the old view (reverse-translated
+  through the bind or rootfs the target routed through, so a host dir
+  bound twice or a bind src inside the rootfs keeps the name the guest
+  used), then
   `tawcroot_path_binds_reanchor` keeps binds strictly under `G` with
   their tail as the new dst and deactivates the rest. So chroot into a
   bind dst keeps binds nested under it; a root with no guest name drops
@@ -505,10 +547,13 @@ every scriptlet and hook, so `src/chroot.c` swaps the root view:
 
 `chroot("/")` is identity; missing or non-directory targets return the
 kernel's errno with no state change; chroots nest; a cwd outside the
-new view makes getcwd and relative paths `-ENOENT`. The swap is ordered
-(zero the host-path length, write it, publish the length, swap the fd)
-but not atomic: a translation racing it on another thread can fail
-`-ENOENT`. Chroot is a startup event in every workload we target.
+new view makes getcwd and relative paths `-ENOENT`. The swap runs in a
+seqlock write section (`tawcroot_view_write_begin`/`end`, path.c); the
+view-reading entry points (translate, reverse translation, the RO
+checks) retry a pass that raced it, so another thread sees the old view
+or the new one, never a mix (`hosted_chroot_swap_is_atomic_for_readers`).
+Direct reads of the view globals elsewhere (exec ferry, shm, getdents'
+delink gate, linkat's in-bind test) are outside it.
 `pivot_root` stays `-EPERM`.
 
 ## Read-only binds
@@ -538,7 +583,8 @@ shaped so a missing check can't happen silently:
   `utimensat(fd, NULL/"" + AT_EMPTY_PATH)`, `fchownat` `AT_EMPTY_PATH`,
   `fsetxattr`, `fremovexattr`) check the fd's `/proc/self/fd` link with
   `tawcroot_host_path_in_ro_bind` — stateless, so inherited and
-  SCM_RIGHTS fds are covered. Caveat: it is dst-blind, so a host dir
+  SCM_RIGHTS fds are covered. `AT_FDCWD` with `""` + `AT_EMPTY_PATH`
+  acts on the cwd, like the kernel, and checks the raw `getcwd`. Caveat: it is dst-blind, so a host dir
   bound twice (`:ro` and RW) resolves by longest prefix then bind order.
 - **`/proc` magic links:** `open("/proc/self/fd/<n>", O_RDWR)` would
   re-open a read-only fd writable, and `cwd`/`root` resolve through to

@@ -383,8 +383,10 @@ tawcroot_path_result tawcroot_path_walk(const char *guest_path,
 						   walk_mode, &token_hit);
 		/* An unsearchable directory on the way: hand the walked part
 		 * to the DAC-override rescue so a fake-root retry can widen
-		 * it. Only the walked prefix — its components are verified
-		 * symlink-free, so widening can't follow a link off the view. */
+		 * it. Its components are verified symlink-free except the
+		 * denied last one, which the rescue's widen_one stats
+		 * NOFOLLOW before any chmod, so widening never follows a link
+		 * off the view. */
 		if (e == TAWC_EACCES) tawcroot_rescue_note(root_fd, out_suffix);
 		if (e < 0) { r.err = e; return r; }
 		if (token_hit) {

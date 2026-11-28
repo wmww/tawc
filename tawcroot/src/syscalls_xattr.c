@@ -22,14 +22,17 @@
 /* Path xattr calls have no *at form (tawcroot_fs_proc_path). An
  * emulated NOFOLLOW leaf targets the object; a dangling one keeps
  * acting on the name. */
-static const struct {
-	int nr, nofollow, write;
-} path_xattrs[] = {
-	{ TAWC_SYS_setxattr,     0, 1 }, { TAWC_SYS_lsetxattr,    1, 1 },
-	{ TAWC_SYS_getxattr,     0, 0 }, { TAWC_SYS_lgetxattr,    1, 0 },
-	{ TAWC_SYS_listxattr,    0, 0 }, { TAWC_SYS_llistxattr,   1, 0 },
-	{ TAWC_SYS_removexattr,  0, 1 }, { TAWC_SYS_lremovexattr, 1, 1 },
-};
+static int xattr_nofollow(long nr)
+{
+	return nr == TAWC_SYS_lsetxattr || nr == TAWC_SYS_lgetxattr ||
+	       nr == TAWC_SYS_llistxattr || nr == TAWC_SYS_lremovexattr;
+}
+
+static int xattr_writes(long nr)
+{
+	return nr == TAWC_SYS_setxattr || nr == TAWC_SYS_lsetxattr ||
+	       nr == TAWC_SYS_removexattr || nr == TAWC_SYS_lremovexattr;
+}
 
 static long xattr_at(const tawcroot_syscall_args *args,
 		     struct tawcroot_path_scratch *scratch, int fd,
@@ -45,16 +48,14 @@ static long handle_path_xattr(const tawcroot_syscall_args *args,
 			      ucontext_t *uc)
 {
 	(void)uc;
-	size_t i = 0;
-	while (path_xattrs[i].nr != args->nr) i++;
-	int nofollow = path_xattrs[i].nofollow;
+	int nofollow = xattr_nofollow(args->nr);
 	TAWCROOT_PATH_SCRATCH_AUTO(scratch);
 	struct fs_path t;
 	long e = tawcroot_fs_translate_at(
 		scratch, 0, AT_FDCWD, (const char *)(uintptr_t)args->a,
 		nofollow ? TAWCROOT_PATH_NOFOLLOW : TAWCROOT_PATH_FOLLOW,
-		path_xattrs[i].write ? TAWCROOT_PATH_INTENT_WRITE
-				     : TAWCROOT_PATH_INTENT_READ, &t);
+		xattr_writes(args->nr) ? TAWCROOT_PATH_INTENT_WRITE
+				       : TAWCROOT_PATH_INTENT_READ, &t);
 	if (e) return e;
 	char tok[TAWCROOT_LINK_TOKEN_MAX];
 	if (nofollow && tawcroot_fs_emulated_leaf(&t, tok)) {
@@ -90,9 +91,14 @@ static long handle_fremovexattr(const tawcroot_syscall_args *args,
 
 void tawcroot_fs_xattr_register(void)
 {
-	for (size_t i = 0; i < sizeof path_xattrs / sizeof *path_xattrs; i++)
-		tawcroot_dispatch_install(path_xattrs[i].nr,
-					  handle_path_xattr);
+	static const int nrs[] = {
+		TAWC_SYS_setxattr,    TAWC_SYS_lsetxattr,
+		TAWC_SYS_getxattr,    TAWC_SYS_lgetxattr,
+		TAWC_SYS_listxattr,   TAWC_SYS_llistxattr,
+		TAWC_SYS_removexattr, TAWC_SYS_lremovexattr,
+	};
+	for (size_t i = 0; i < sizeof nrs / sizeof *nrs; i++)
+		tawcroot_dispatch_install(nrs[i], handle_path_xattr);
 	tawcroot_dispatch_install(TAWC_SYS_fsetxattr,   handle_fsetxattr);
 	tawcroot_dispatch_install(TAWC_SYS_fremovexattr,handle_fremovexattr);
 }

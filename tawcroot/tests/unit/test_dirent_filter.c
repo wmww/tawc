@@ -391,3 +391,20 @@ test(repack_legacy_malformed_tail_returns_converted_prefix)
 	test_str_eq((const char *)(buf + DIRENT_LEGACY_NAME_OFF), "keep");
 	test_int_eq(buf[good - 1], 8);
 }
+
+test(may_filter_only_for_link_or_unknown_types)
+{
+	unsigned char buf[256];
+	long n = 0;
+	n = emit_dirent(buf, n, ".");
+	n = emit_dirent(buf, n, "a");
+	test_int_eq(tawcroot_dirent_filter_may_filter(buf, n), 0);
+	test_int_eq(tawcroot_dirent_filter_may_filter(buf, 0), 0);
+	long m = emit_dirent(buf, n, "l");
+	buf[n + 18] = 10 /*DT_LNK*/;
+	test_int_eq(tawcroot_dirent_filter_may_filter(buf, m), 1);
+	buf[n + 18] = 0 /*DT_UNKNOWN*/;
+	test_int_eq(tawcroot_dirent_filter_may_filter(buf, m), 1);
+	/* Malformed: classify as before. */
+	test_int_eq(tawcroot_dirent_filter_may_filter(buf, n - 1), 1);
+}

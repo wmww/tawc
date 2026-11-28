@@ -516,7 +516,7 @@ static void recover_locked(void)
  * whole process. Known bounded failures: a fork while a sibling thread
  * holds it wedges the child's first link op, and a guest signal handler
  * that links while interrupting a link op on the same thread
- * self-deadlocks. */
+ * self-deadlocks. Readers only ever take it bounded (mu_lock_bounded). */
 static int g_mu;
 
 static void mu_lock(void)
@@ -531,6 +531,28 @@ static void mu_lock(void)
 		(void)TAWC_RAW(TAWC_SYS_futex, (long)&g_mu,
 			       128 /*PRIVATE*/ | 0 /*WAIT*/, 2, 0, 0, 0);
 	}
+}
+
+/* mu_lock for the lock-free readers' upgrade (getdents, token hits):
+ * they must never wedge on a holder that can't release — a fork
+ * child's inherited lock, or this thread's own op interrupted by a
+ * guest signal handler. Gives up after ~20 ms; the caller treats the
+ * store as absent for this call and the next one retries. */
+static int mu_lock_bounded(void)
+{
+	int expected = 0;
+	if (__atomic_compare_exchange_n(&g_mu, &expected, 1, 0,
+					__ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+		return 1;
+	for (int i = 0; i < 20; i++) {
+		if (__atomic_exchange_n(&g_mu, 2, __ATOMIC_ACQUIRE) == 0)
+			return 1;
+		struct { long sec, nsec; } ts = { 0, 1000000 };
+		(void)TAWC_RAW(TAWC_SYS_futex, (long)&g_mu,
+			       128 /*PRIVATE*/ | 0 /*WAIT*/, 2, (long)&ts,
+			       0, 0);
+	}
+	return 0;
 }
 
 static void mu_unlock(void)
@@ -694,11 +716,11 @@ int tawcroot_linkstore_state(void)
 int tawcroot_linkstore_latent_upgrade(void)
 {
 	if (tawcroot_store_link_fd >= 0) return tawcroot_store_link_fd;
-	/* Lock-free probe first: getdents calls this on every listing. */
+	/* Lock-free probe first: listings with symlinks call this. */
 	if (g_state != TAWCROOT_STORE_LATENT ||
-	    !xexists(AT_FDCWD, tawcroot_store_host_path))
+	    !xexists(AT_FDCWD, tawcroot_store_host_path) ||
+	    !mu_lock_bounded())
 		return -1;
-	mu_lock();
 	latent_open_locked(0);
 	mu_unlock();
 	return tawcroot_store_link_fd;
@@ -708,22 +730,23 @@ int tawcroot_linkstore_latent_upgrade(void)
  * lock-free: -r may spell it through symlinks (/data/user/0 →
  * /data/data) and every compare against a /proc fd link (linkat
  * backstops, fd-nlink fixup, tmpfile publish) needs the kernel's
- * spelling. A not-yet-created store canonicalises its parent. */
+ * spelling. A not-yet-created store canonicalises its deepest existing
+ * ancestor; the missing tail holds no symlinks. */
 static void canonicalise_store_path(void)
 {
 	char *path = tawcroot_store_host_path;
 	size_t len = tawcroot_store_host_path_len;
-	const char *base = "";
-	long fd = tawc_openat(AT_FDCWD, path, O_PATH | O_CLOEXEC, 0);
-	if (fd < 0) {
-		size_t cut = len;
-		while (cut > 0 && path[cut - 1] != '/') cut--;
-		if (cut <= 1 || cut == len) return;
-		path[cut - 1] = 0;
+	size_t cut = len;
+	long fd;
+	for (;;) {
+		char saved = path[cut];
+		path[cut] = 0;
 		fd = tawc_openat(AT_FDCWD, path, O_PATH | O_CLOEXEC, 0);
-		path[cut - 1] = '/';
-		if (fd < 0) return;
-		base = path + cut;
+		path[cut] = saved;
+		if (fd >= 0) break;
+		while (cut > 0 && path[cut - 1] != '/') cut--;
+		while (cut > 1 && path[cut - 1] == '/') cut--;
+		if (cut <= 1) return;
 	}
 	TAWCROOT_PATH_SCRATCH_AUTO(scratch);
 	char *buf = scratch->buf[0];
@@ -731,11 +754,15 @@ static void canonicalise_store_path(void)
 					       TAWCROOT_PATH_SCRATCH_SIZE);
 	tawc_close((int)fd);
 	if (n <= 0) return;
+	/* The tail, slash runs collapsed as the kernel would spell it. */
 	size_t pos = (size_t)n;
-	if (base[0] &&
-	    (tawc_str_append(buf, TAWCROOT_PATH_SCRATCH_SIZE, &pos, "/") ||
-	     tawc_str_append(buf, TAWCROOT_PATH_SCRATCH_SIZE, &pos, base)))
-		return;
+	for (size_t i = cut; i < len; i++) {
+		if (path[i] == '/' && (buf[pos - 1] == '/' || i + 1 == len))
+			continue;
+		if (pos + 1 >= TAWCROOT_PATH_SCRATCH_SIZE) return;
+		buf[pos++] = path[i];
+	}
+	buf[pos] = 0;
 	if (tawc_str_copy(path, sizeof tawcroot_store_host_path, buf) > 0)
 		tawcroot_store_host_path_len = pos;
 }

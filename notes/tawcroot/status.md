@@ -27,29 +27,21 @@ Real gaps, not deliberate choices. The bigger ones have issue files:
   matches absolute guest paths (after a lexical fold) and dirfd-relative
   ones it can compose, so `cd /proc; cat version` still reaches the
   denied inode (`proc_shadow.c`, `syscalls_fs.c`).
-- **`open`/`stat` of `/proc/self/exe` reach libtawcroot.so.** Only
-  `readlink` (and exec) of it are substituted with the guest binary
-  (path-translation.md §"`/proc/self/exe`"); a program that re-reads its
-  own binary through that path (self-extracting tools, payload-in-ELF)
-  reads tawcroot instead.
 - **Reserved-fd table slots are finite.** The 64-entry table
   (`fdtab.h`) is shared by the rootfs, binds, link store, socket
-  parents, `/dev/shm` memfds and every `chroot(2)` (each keeps its old
-  root fd reserved, since another thread may be mid-translation on it).
-  A process that chroots many times eventually gets `-ENOSPC`; a shm
-  memfd that misses a slot is left unprotected against guest `close`.
+  parents and `/dev/shm` memfds. A `chroot(2)` gives its old root's
+  slot back only when the process has one thread (another may be
+  mid-translation on it), so a multithreaded process that chroots into
+  many distinct dirs eventually gets `-ENOSPC`; `chroot("/")` costs
+  nothing. A shm memfd that misses a slot is left unprotected against
+  guest `close`.
 - **Fork during a seqlock write can hang the child.** Identity and the
-  guest SIGSYS action share one seqlock (`include/seqlock.h`); a fork
-  while another thread is mid-write (a `set*id` or `rt_sigaction(SIGSYS)`)
-  leaves the child's sequence odd, so its readers spin forever. Needs a
+  guest SIGSYS action share one seqlock (`include/seqlock.h`), and the
+  root view has its own (path.c); a fork while another thread is
+  mid-write (a `set*id`, `rt_sigaction(SIGSYS)` or `chroot`) leaves the
+  child's sequence odd, so its readers spin forever. Needs a
   multithreaded guest racing those calls against fork; not seen in the
   field.
-- **`chroot(2)` swaps the root view without full ordering.** `chroot.c`
-  zeroes the host-path length before rewriting it, so a concurrent
-  translation sees the old or an empty view, but the fd/path/bind
-  updates are plain stores with no barriers, so on aarch64 another
-  thread could in principle mix old and new view state. Guests chroot
-  single-threaded in practice.
 - **Pre-4.11 kernels (Android 11 on 4.9) are untested.** `statx` is
   emulated from `newfstatat` there (wmww/tawc#30, covered by the
   `androidfilter_nostatx` smoke and `test_prod_no_statx`); every other

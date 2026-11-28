@@ -163,8 +163,14 @@ form and keep behaving as plain symlinks; no migration.
 - A process started before the store existed (LATENT) opens it the
   first time it MEETS a token: FOLLOW walks via the resolver, every
   NOFOLLOW surface via `tawcroot_fs_emulated_leaf` (the one emulated-
-  name gate), readlink on a token result, getdents of a rootfs dir,
-  linkat before source detection.
+  name gate), readlink on a token result, getdents of a rootfs dir
+  (only a batch holding a DT_LNK/DT_UNKNOWN entry probes; a
+  symlink-free listing costs its getdents alone), linkat before source
+  detection. That upgrade takes the mutex bounded (~20 ms, then "no
+  store" for the call), so a reader can't wedge on a lock a fork
+  inherited or its own interrupted op holds
+  (`linkstore_latent_probe_cost`,
+  `linkstore_latent_upgrade_reentry_is_bounded`).
 - Dangling token names (object lost: partial host copy, crashed-NEW
   window) behave as plain symlinks on NOFOLLOW surfaces — visible and
   unlinkable for cleanup — and ENOENT on FOLLOW/publish surfaces.

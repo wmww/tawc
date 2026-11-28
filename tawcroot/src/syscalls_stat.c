@@ -316,13 +316,12 @@ static long handle_newfstatat(const tawcroot_syscall_args *args,
 	return finish_stat(rv, &sx, out);
 }
 
-/* Reserved fds answer EBADF (fdtab.h). */
+/* Reserved fds answer EBADF (stat_fd, fdtab.h), before the EFAULT of
+ * a bad buffer, like the kernel. */
 static long handle_fstat(const tawcroot_syscall_args *args, ucontext_t *uc)
 {
 	(void)uc;
 	void *out = (void *)(uintptr_t)args->b;
-	if (tawcroot_fd_is_reserved((int)args->a)) return TAWC_EBADF;
-	if (!out) return TAWC_EFAULT;
 	struct statx sx;
 	long rv = stat_fd((int)args->a, NULL, 0, STATX_BASIC_STATS, &sx, 0);
 	return finish_stat(rv, &sx, out);

@@ -95,6 +95,46 @@ static long translate_abs(const char *abs, tawcroot_path_mode mode,
 	return 0;
 }
 
+/* A dirfd too deep for /proc to name (fts walkers: rm -rf, find, cp -r
+ * past PATH_MAX). With no guest path to fold, the kernel resolves off
+ * the dirfd, but only names that stay in the view: `..` climbing no
+ * further than the level tawcroot_fd_deep_owner vouched for, and no
+ * symlink component it would follow. The check is racy against a guest
+ * swapping a symlink in (not a sandbox: overview.md). 1: pass through
+ * as an out-of-view dirfd; 0 with `*ro` set; -errno. */
+static long deep_dirfd_check(int dirfd, char *rel, tawcroot_path_mode mode,
+			     int *ro)
+{
+	long k = tawcroot_fd_deep_owner(dirfd, ro);
+	if (k == TAWC_ENOENT) return 1;
+	if (k < 0) return TAWC_ENAMETOOLONG;
+	long depth = 0;
+	size_t i = 0;
+	for (;;) {
+		while (rel[i] == '/') i++;
+		if (!rel[i]) return 0;
+		size_t start = i;
+		while (rel[i] && rel[i] != '/') i++;
+		size_t len = i - start;
+		if (len == 1 && rel[start] == '.') continue;
+		if (len == 2 && rel[start] == '.' && rel[start + 1] == '.') {
+			if (--depth < -k) return TAWC_ENAMETOOLONG;
+			continue;
+		}
+		depth++;
+		/* A trailing '/' follows the leaf in every mode. */
+		if (!rel[i] && mode != TAWCROOT_PATH_FOLLOW) return 0;
+		char saved = rel[i];
+		rel[i] = 0;
+		char c;
+		long n = TAWC_RAW(TAWC_SYS_readlinkat, dirfd, (long)rel, (long)&c,
+				  1, 0, 0);
+		rel[i] = saved;
+		if (n >= 0) return TAWC_ENAMETOOLONG;
+		if (n != TAWC_EINVAL) return 0;  /* the kernel reports it */
+	}
+}
+
 /* Relative paths off a real dirfd are lifted to guest-absolute through
  * the dirfd's /proc link and fully translated, so `..` clamps at the
  * view root and in-view absolute symlinks never resolve against the host
@@ -138,7 +178,18 @@ long tawcroot_fs_translate_local(struct tawcroot_path_scratch *scratch,
 		 * win) passes through; any other lift failure on an in-view
 		 * dirfd would let `..` and absolute symlinks reach the host
 		 * root. */
-		if (al != TAWC_ENOENT && al != TAWC_EINVAL) return al;
+		if (al == TAWC_ENAMETOOLONG) {
+			int ro = 0;
+			long de = deep_dirfd_check(dirfd, path_buf, mode, &ro);
+			if (de < 0) return de;
+			int write = intent != TAWCROOT_PATH_INTENT_READ ||
+				    mode == TAWCROOT_PATH_PARENT_CREATE ||
+				    mode == TAWCROOT_PATH_PARENT_REMOVE;
+			if (de == 0 && ro && write) return TAWC_EROFS;
+			out->ro = de == 0 && ro;
+		} else if (al != TAWC_ENOENT && al != TAWC_EINVAL) {
+			return al;
+		}
 	}
 	/* The kernel resolves off the dirfd. An empty path stays empty
 	 * (is_root 0) so the kernel's own empty-path semantics apply. */
@@ -174,20 +225,28 @@ long tawcroot_fs_proc_path(struct tawcroot_path_scratch *scratch, int fd,
  * spelled as a path, the kernel refuses writes through read-only fds;
  * what is left is metadata writes through an fd opened read-only from
  * an RO bind. The verdict is the fd's /proc link against the RO bind
- * srcs, so inherited and SCM_RIGHTS fds are covered too.
- * `opath_passes`: callers whose syscall EBADFs an O_PATH fd let the
- * kernel say so. */
+ * srcs, so inherited and SCM_RIGHTS fds are covered too; AT_FDCWD is
+ * the kernel cwd. `opath_passes`: callers whose syscall EBADFs an
+ * O_PATH fd let the kernel say so. */
 int tawcroot_fs_fd_in_ro_bind(int fd, int opath_passes)
 {
 	if (!tawcroot_view_has_ro()) return 0;
-	if (opath_passes) {
+	if (opath_passes && fd != AT_FDCWD) {
 		long fl = tawc_fcntl(fd, F_GETFL, 0);
 		if (fl >= 0 && (fl & O_PATH)) return 0;
 	}
 	TAWCROOT_PATH_SCRATCH_AUTO(scratch);
 	char *hostp = scratch->buf[0];
-	long n = tawcroot_proc_fd_to_host_path(fd, hostp,
-					       TAWCROOT_PATH_SCRATCH_SIZE);
+	long n;
+	if (fd == AT_FDCWD) {
+		/* Counts the NUL; "(unreachable)" isn't absolute. */
+		n = TAWC_RAW(TAWC_SYS_getcwd, (long)hostp,
+			     TAWCROOT_PATH_SCRATCH_SIZE, 0, 0, 0, 0) - 1;
+		if (n <= 0 || hostp[0] != '/') return 0;
+	} else {
+		n = tawcroot_proc_fd_to_host_path(fd, hostp,
+						  TAWCROOT_PATH_SCRATCH_SIZE);
+	}
 	if (n <= 0) return 0;
 	return tawcroot_host_path_in_ro_bind(hostp, (size_t)n);
 }
@@ -566,11 +625,31 @@ static long handle_mkdirat(const tawcroot_syscall_args *args, ucontext_t *uc)
 			args->c, 0, 0, 0);
 }
 
+/* An app-owned parent of suffix `p` under `fd`: a DAC denial there is
+ * the rescue's to lift (rescue.h). */
+static int parent_app_owned(struct tawcroot_path_scratch *scratch, int fd,
+			    const char *p)
+{
+	char *parent = scratch->buf[2];
+	if (tawc_str_copy(parent, TAWCROOT_PATH_SCRATCH_SIZE, p) < 0) return 0;
+	char *slash = 0;
+	for (char *q = parent; *q; q++)
+		if (*q == '/') slash = q;
+	if (slash) *slash = 0;
+	struct stat st;
+	long uid = tawc_getuid();
+	return uid >= 0 &&
+	       TAWC_RAW(TAWC_SYS_fstatat, fd, (long)(slash ? parent : "."),
+			(long)&st, 0, 0, 0) == 0 &&
+	       (long)st.st_uid == uid;
+}
+
 /* Device nodes need CAP_MKNOD, which apps never have; a refused one
  * under fake root becomes an empty regular file (proot's fake_id0), so
  * postinst/debootstrap /dev population proceeds and use fails later. A
- * refused placeholder too (a host-/dev bind) is swallowed. Known
- * limit: overlay whiteouts (char 0:0) become plain files. */
+ * refused placeholder too (a host-/dev bind) is swallowed, except an
+ * EACCES in an app-owned dir, which goes to the rescue. Known limit:
+ * overlay whiteouts (char 0:0) become plain files. */
 static long handle_mknodat(const tawcroot_syscall_args *args, ucontext_t *uc)
 {
 	(void)uc;
@@ -593,6 +672,8 @@ static long handle_mknodat(const tawcroot_syscall_args *args, ucontext_t *uc)
 	long fd = TAWC_RAW(TAWC_SYS_openat, t.fd, (long)p,
 			   O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC,
 			   mode & 07777, 0, 0);
+	if (fd == TAWC_EACCES && parent_app_owned(scratch, t.fd, p))
+		return fd;
 	if (fd < 0) return fake_root_swallow(fd);
 	tawc_close((int)fd);
 	return 0;
@@ -626,9 +707,9 @@ static long handle_fchmod(const tawcroot_syscall_args *args, ucontext_t *uc)
 					  0, 0, 0, 0));
 }
 
-/* chown can't work for the app uid, so fake root only checks the
- * target exists (ENOENT stays honest) and reports success; a dropped
- * guest gets the real chown. */
+/* chown can't work for the app uid, so fake root only checks the fd
+ * (EBADF for a closed or O_PATH one, like the kernel's fdget) and
+ * reports success; a dropped guest gets the real chown. */
 static long handle_fchown(const tawcroot_syscall_args *args, ucontext_t *uc)
 {
 	(void)uc;
@@ -638,8 +719,9 @@ static long handle_fchown(const tawcroot_syscall_args *args, ucontext_t *uc)
 	if (tawcroot_identity_euid() != 0)
 		return TAWC_RAW(TAWC_SYS_fchown, fd, args->b, args->c,
 				0, 0, 0);
-	long r = tawc_fcntl(fd, F_GETFD, 0);
-	return r < 0 ? r : 0;
+	long fl = tawc_fcntl(fd, F_GETFL, 0);
+	if (fl < 0) return fl;
+	return (fl & O_PATH) ? TAWC_EBADF : 0;
 }
 
 static long handle_fchownat(const tawcroot_syscall_args *args, ucontext_t *uc)
@@ -703,11 +785,11 @@ static long handle_utimensat(const tawcroot_syscall_args *args,
 	int dirfd = (int)args->a;
 	const char *gpath = (const char *)(uintptr_t)args->b;
 	int flags = (int)args->d;
-	/* NULL path (futimens) or AT_EMPTY_PATH on a real fd: the fd
-	 * itself, which may be an O_PATH fd. Our own "" goes to the kernel,
-	 * never the guest's pointer a sibling thread could rewrite. The
-	 * AT_FDCWD empty path keeps going through translation (cwd RO). */
-	if (!gpath || ((flags & AT_EMPTY_PATH) && dirfd != AT_FDCWD)) {
+	/* NULL path (futimens) or AT_EMPTY_PATH: the fd itself, which may
+	 * be an O_PATH fd, or the cwd for AT_FDCWD. Our own "" goes to the
+	 * kernel, never the guest's pointer a sibling thread could
+	 * rewrite. */
+	if (!gpath || (flags & AT_EMPTY_PATH)) {
 		long empty = tawcroot_fs_path_is_empty(gpath);
 		if (empty < 0) return empty;
 		if (empty) {

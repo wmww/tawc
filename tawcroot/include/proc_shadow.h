@@ -87,29 +87,41 @@ int tawcroot_proc_self_fd_num(const char *path);
  * leading "/proc/"), 0 if none:
  *
  *   (self|thread-self|<pid>)/(task/<tid>/)?(fd|map_files)/<entry>
- *   (self|thread-self|<pid>)/(task/<tid>/)?(cwd|root)
+ *   (self|thread-self|<pid>)/(task/<tid>/)?(cwd|root|exe)
  *
  * These are the shapes where the kernel acts on (or resolves through)
  * the host inode the link names rather than on a procfs file. Shares
  * the pid/task grammar with the classifiers above.
  *
- * `kind`, if non-NULL, gets the containment rule (path.c):
+ * `*kind` gets the policy (path.c). The link is traversed when the
+ * operation acts on what it points at: a remainder follows it, or
+ * `follow` (FOLLOW mode) and it is the leaf. Untraversed, only HIDDEN
+ * is reported, else NONE.
  *
- *   FD_OWN    our own fd/<n> or map_files/<e>: not contained, the guest
- *             already holds that fd (also what keeps /dev/stdin and
- *             /dev/fd/<n> working for pipes and sockets).
+ *   HIDDEN    our own fd/<n> for a reserved n (fdtab.h): -ENOENT, as
+ *             for a closed fd, in every mode.
+ *   FD_OWN    our own fd/<n> or map_files/<e>: the guest holds that fd.
+ *             A bare leaf is the kernel's (re-open; /dev/stdin and
+ *             /dev/fd/<n> for pipes and sockets); a remainder is
+ *             re-translated in view when the target is in view.
  *   ROOT_OWN  our own root: the kernel resolves it to the HOST root, so
  *             it is rewritten to the guest root instead.
- *   CONTAIN   anything else (cwd, other processes' links): the kernel
- *             target must be in view.
+ *   EXE_OWN   our own exe: names libtawcroot.so to the kernel, so it
+ *             is rewritten to tawcroot_guest_exe_path.
+ *   CONTAIN   anything else (cwd, other processes' links but exe): the
+ *             target must be in view; a remainder is re-translated
+ *             there. Another process's exe is NONE: the kernel's.
  *
- * Asking for `kind` costs a /proc/<n>/status read for a numeric pid
- * that isn't ours. */
+ * Ownership of a numeric pid that isn't ours costs a /proc/<n>/status
+ * read, paid only for a traversal or a reserved fd number. */
 #define TAWCROOT_PROC_MAGIC_NONE      0
 #define TAWCROOT_PROC_MAGIC_FD_OWN    1
 #define TAWCROOT_PROC_MAGIC_ROOT_OWN  2
 #define TAWCROOT_PROC_MAGIC_CONTAIN   3
-size_t tawcroot_proc_magic_link_classify(const char *suf, int *kind);
+#define TAWCROOT_PROC_MAGIC_HIDDEN    4
+#define TAWCROOT_PROC_MAGIC_EXE_OWN   5
+size_t tawcroot_proc_magic_link_classify(const char *suf, int follow,
+					 int *kind);
 
 /* Fast-out for fd-relative accesses: can this relative leaf even
  * compose into a /proc path we shadow? Cheap first-byte test that skips

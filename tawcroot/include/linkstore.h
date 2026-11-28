@@ -65,8 +65,11 @@ long tawcroot_linkstore_tmp_dirfd(void);
 
 /* The link/ dirfd for token detection, opening a LATENT store in place
  * if another process has created it since (a shell whose `ln` child
- * minted the store must see the new names). -1 when no store is open.
- * While LATENT: one lock-free fstatat, the mutex only once it exists. */
+ * minted the store must see the new names). -1 when no store is open;
+ * the fd also in DEGRADED, so mutating callers check READY themselves.
+ * While LATENT: one lock-free fstatat, then the mutex only once the
+ * store exists, and bounded (~20 ms, then -1 for this call): a reader
+ * never wedges on a holder that can't release. */
 int tawcroot_linkstore_latent_upgrade(void);
 
 /* Pure: does `target` (NUL-terminated symlink target text) carry the

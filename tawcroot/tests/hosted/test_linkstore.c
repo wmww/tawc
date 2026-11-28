@@ -1074,6 +1074,17 @@ ls_test(linkstore_store_path_canonical_at_configure)
 	test_int_eq((long)st.st_nlink, 2);
 	test_int_eq(close((int)fd), 0);
 
+	/* Neither the store nor its parent exists yet: the deepest
+	 * existing ancestor is canonicalised, the tail kept. */
+	char deep[4600], deep_want[4600];
+	snprintf(deep, sizeof deep, "%s/m1//m2/store", alias);
+	*slash = 0;  /* alias names want's parent */
+	snprintf(deep_want, sizeof deep_want, "%s/m1/m2/store", want);
+	*slash = '/';
+	tawcroot_linkstore_configure(deep);
+	test_int_eq(tawcroot_linkstore_state(), TAWCROOT_STORE_LATENT);
+	test_str_eq(tawcroot_store_host_path, deep_want);
+
 	test_int_eq(unlink(alias), 0);
 }
 
@@ -1634,4 +1645,211 @@ ls_test(linkstore_tmpfile_sweep_age_gated)
 	test_int_eq(th_sys(TAWC_SYS_linkat, live, "",
 			   AT_FDCWD, "/run/kept", AT_EMPTY_PATH, 0), 0);
 	test_int_eq(close((int)live), 0);
+}
+/* ------------------------------------------------------------------ */
+/* Probe cost                                                          */
+
+/* Real syscalls issued, usercopy (gettid + process_vm_*) aside. */
+static int g_raw_calls;
+static bool count_raw_hook(long nr, const long args[6], long *ret)
+{
+	(void)args; (void)ret;
+	if (nr != SYS_gettid && nr != SYS_process_vm_readv &&
+	    nr != SYS_process_vm_writev)
+		g_raw_calls++;
+	return false;
+}
+
+static int raw_calls_of(TestCtx *test_ctx, long nr, long a, long b, long c,
+			long d, long e)
+{
+	g_raw_calls = 0;
+	tawcroot_test_raw_hook = count_raw_hook;
+	long rv = th_sys(nr, a, b, c, d, e, 0);
+	tawcroot_test_raw_hook = NULL;
+	test_true(rv >= 0);
+	return g_raw_calls;
+}
+
+/* A LATENT process learns of a sibling's store from what it reads, so
+ * only reads that can meet a token probe: a listing without a symlink
+ * costs its getdents alone; a symlink leaf one readlinkat. */
+ls_test(linkstore_latent_probe_cost)
+{
+	char buf[4096];
+	struct stat st;
+	write_file(test_ctx, "/run/f", "x\n");
+	test_int_eq(th_sys(TAWC_SYS_symlinkat, "f", AT_FDCWD, "/run/sl", 0, 0,
+			   0), 0);
+	int rfd = open(v->root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	char etc[4400];
+	snprintf(etc, sizeof etc, "%s/etc", v->root);
+	int efd = open(etc, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	test_true(rfd >= 0 && efd >= 0);
+	test_int_eq(raw_calls_of(test_ctx, TAWC_SYS_getdents64, efd, (long)buf,
+				 sizeof buf, 0, 0), 1);
+	/* "/" holds the lib symlink: readlink of the dirfd, store probe. */
+	test_int_eq(raw_calls_of(test_ctx, TAWC_SYS_getdents64, rfd, (long)buf,
+				 sizeof buf, 0, 0), 3);
+	/* Walk "run", the stat, the leaf token check. */
+	test_int_eq(raw_calls_of(test_ctx, TAWC_SYS_fstatat, AT_FDCWD,
+				 (long)"/run/sl", (long)&st, AT_SYMLINK_NOFOLLOW,
+				 0), 3);
+	test_int_eq(raw_calls_of(test_ctx, TAWC_SYS_unlinkat, AT_FDCWD,
+				 (long)"/run/sl", 0, 0, 0), 3);
+	test_int_eq(tawcroot_linkstore_state(), TAWCROOT_STORE_LATENT);
+	close(rfd);
+	close(efd);
+}
+
+/* A guest signal handler re-entering the upgrade on the thread that is
+ * mid-upgrade must not self-deadlock on the store mutex. */
+static int g_nested_rv = 99;
+static bool nested_upgrade_hook(long nr, const long args[6], long *ret)
+{
+	(void)ret;
+	if (nr == TAWC_SYS_mkdirat && g_nested_rv == 99 &&
+	    strcmp((const char *)args[1], g_store) == 0)
+		g_nested_rv = tawcroot_linkstore_latent_upgrade();
+	return false;
+}
+
+ls_test(linkstore_latent_upgrade_reentry_is_bounded)
+{
+	write_file(test_ctx, "/run/f", "x\n");
+	mint_pair_in_sibling(test_ctx, "/run/f", "/run/l");
+	g_nested_rv = 99;
+	tawcroot_test_raw_hook = nested_upgrade_hook;
+	int fd = tawcroot_linkstore_latent_upgrade();
+	tawcroot_test_raw_hook = NULL;
+	test_int_eq(g_nested_rv, -1);
+	test_true(fd >= 0);
+	test_int_eq(tawcroot_linkstore_state(), TAWCROOT_STORE_READY);
+}
+
+/* ------------------------------------------------------------------ */
+/* Rescue re-runs over half-done mutations                             */
+
+/* The rescue wrapper (rescue.c) re-runs a handler that returned EACCES
+ * at fake root, so every multi-step mutation must roll back before
+ * returning it. Each test fails one rename step EACCES, once, and
+ * checks that the re-run lands exactly one link op. */
+static const char *g_inj_old, *g_inj_new;
+static int g_inj_hits;
+
+static bool ends_with(const char *s, const char *suf)
+{
+	size_t n = strlen(s), m = strlen(suf);
+	return n >= m && strcmp(s + n - m, suf) == 0;
+}
+
+static bool eacces_rename_once_hook(long nr, const long args[6], long *ret)
+{
+	if (nr == TAWC_SYS_linkat) { *ret = TAWC_EPERM; return true; }
+	if (nr != TAWC_SYS_renameat2 || g_inj_hits) return false;
+	if (!ends_with((const char *)args[1], g_inj_old) ||
+	    !ends_with((const char *)args[3], g_inj_new))
+		return false;
+	g_inj_hits++;
+	*ret = TAWC_EACCES;
+	return true;
+}
+
+static void inject_rename_eacces(const char *old_suffix,
+				 const char *new_suffix)
+{
+	g_inj_old = old_suffix;
+	g_inj_new = new_suffix;
+	g_inj_hits = 0;
+	tawcroot_test_raw_hook = eacces_rename_once_hook;
+}
+
+/* No staged names, no journal, `entries` in link/ (objects + counts). */
+static void check_store_quiet(TestCtx *test_ctx, int entries)
+{
+	char p[4400];
+	snprintf(p, sizeof p, "%s/work", g_store);
+	test_int_eq(rh_count_dir_entries(p), 0);
+	snprintf(p, sizeof p, "%s/intent", g_store);
+	test_int_eq(access(p, F_OK), -1);
+	test_int_eq(store_link_entries(), entries);
+}
+
+static void check_nlink(TestCtx *test_ctx, const char *gpath, long want)
+{
+	struct stat st;
+	test_int_eq(lstat_guest(gpath, &st), 0);
+	test_true(S_ISREG(st.st_mode));
+	test_int_eq((long)st.st_nlink, want);
+}
+
+ls_test(linkstore_rescue_rerun_new_dst_publish)
+{
+	write_file(test_ctx, "/run/f", "x\n");
+	inject_rename_eacces(".dst", "run/l1");
+	test_int_eq(th_sys(TAWC_SYS_linkat, AT_FDCWD, "/run/f", AT_FDCWD,
+			   "/run/l1", 0, 0), 0);
+	tawcroot_test_raw_hook = NULL;
+	test_int_eq(g_inj_hits, 1);
+	check_nlink(test_ctx, "/run/f", 2);
+	check_nlink(test_ctx, "/run/l1", 2);
+	check_store_quiet(test_ctx, 2);
+}
+
+ls_test(linkstore_rescue_rerun_new_object_rename)
+{
+	write_file(test_ctx, "/run/f", "x\n");
+	inject_rename_eacces("run/f", "");
+	test_int_eq(th_sys(TAWC_SYS_linkat, AT_FDCWD, "/run/f", AT_FDCWD,
+			   "/run/l1", 0, 0), 0);
+	tawcroot_test_raw_hook = NULL;
+	test_int_eq(g_inj_hits, 1);
+	check_nlink(test_ctx, "/run/f", 2);
+	check_nlink(test_ctx, "/run/l1", 2);
+	check_content(test_ctx, "/run/l1", "x\n");
+	check_store_quiet(test_ctx, 2);
+}
+
+ls_test(linkstore_rescue_rerun_add_publish)
+{
+	write_file(test_ctx, "/run/f", "x\n");
+	make_pair(test_ctx, "/run/f", "/run/l1");
+	inject_rename_eacces(".add", "run/l2");
+	test_int_eq(th_sys(TAWC_SYS_linkat, AT_FDCWD, "/run/f", AT_FDCWD,
+			   "/run/l2", 0, 0), 0);
+	tawcroot_test_raw_hook = NULL;
+	test_int_eq(g_inj_hits, 1);
+	check_nlink(test_ctx, "/run/f", 3);
+	check_nlink(test_ctx, "/run/l2", 3);
+	check_store_quiet(test_ctx, 2);
+}
+
+ls_test(linkstore_rescue_rerun_del_park)
+{
+	write_file(test_ctx, "/run/f", "x\n");
+	make_pair(test_ctx, "/run/f", "/run/l1");
+	inject_rename_eacces("run/l1", ".del");
+	test_int_eq(th_sys(TAWC_SYS_unlinkat, AT_FDCWD, "/run/l1", 0, 0, 0,
+			   0), 0);
+	tawcroot_test_raw_hook = NULL;
+	test_int_eq(g_inj_hits, 1);
+	check_nlink(test_ctx, "/run/f", 1);
+	struct stat st;
+	test_int_eq(lstat_guest("/run/l1", &st), TAWC_ENOENT);
+	check_store_quiet(test_ctx, 2);
+}
+
+ls_test(linkstore_rescue_rerun_clobber)
+{
+	write_file(test_ctx, "/run/f", "x\n");
+	write_file(test_ctx, "/run/g", "g\n");
+	make_pair(test_ctx, "/run/f", "/run/l1");
+	inject_rename_eacces("run/g", "run/l1");
+	test_int_eq(th_sys(TAWC_SYS_renameat2, AT_FDCWD, "/run/g", AT_FDCWD,
+			   "/run/l1", 0, 0), 0);
+	tawcroot_test_raw_hook = NULL;
+	test_int_eq(g_inj_hits, 1);
+	check_nlink(test_ctx, "/run/f", 1);
+	check_content(test_ctx, "/run/l1", "g\n");
+	check_store_quiet(test_ctx, 2);
 }

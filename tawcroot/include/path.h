@@ -12,6 +12,13 @@
  * Replaced by chroot(2) emulation. */
 extern int tawcroot_rootfs_fd;
 
+/* chroot.c's root-view swap: between these, every view-reading entry
+ * point here (translate, reverse translation, the RO checks) waits and
+ * retries, so readers see the old view or the new one, never a mix.
+ * Single writer; nothing in the section may read the view through them. */
+void tawcroot_view_write_begin(void);
+void tawcroot_view_write_end(void);
+
 /* Kernel-canonical host path of the current root. */
 extern char   tawcroot_rootfs_host_path[4096];
 extern size_t tawcroot_rootfs_host_path_len;
@@ -144,9 +151,26 @@ long tawcroot_proc_fd_to_host_path(int fd, char *out, size_t out_cap);
 long tawcroot_host_path_to_guest_abs(const char *host, size_t n,
 				     char *out, size_t out_cap);
 
+/* The same, preferring the part of the view a translation routed
+ * through (`route_fd`: the rootfs fd or a bind src fd) when `host` lies
+ * under it: two binds of one src, or a bind src inside the rootfs, name
+ * one host path twice. */
+long tawcroot_host_path_to_guest_abs_via(int route_fd, const char *host,
+					 size_t n, char *out, size_t out_cap);
+
 /* The same for an fd, and for the kernel cwd. */
 long tawcroot_fd_to_guest_abs(int fd, char *out, size_t out_cap);
 long tawcroot_cwd_to_guest_abs(char *out, size_t out_cap);
+
+/* Where `fd` lies when its host path is too long for /proc (the
+ * ENAMETOOLONG of tawcroot_fd_to_guest_abs): the owner of its nearest
+ * probed ancestor /proc can name, which is the fd's own once that
+ * ancestor is longer than the rootfs path and every bind src, plus a
+ * bind dst's length (so no view root or bind dst lies at or below it).
+ * Returns that ancestor's level k > 0 (`..` may climb k levels and stay
+ * in the same part; *ro: it is RO), -ENOENT outside the view,
+ * -ENAMETOOLONG when undecidable. */
+long tawcroot_fd_deep_owner(int fd, int *ro);
 
 /* True iff `host[0..n)` lies, by the same longest-prefix match, in a
  * read-only part of the view: an RO bind src, or the rootfs while

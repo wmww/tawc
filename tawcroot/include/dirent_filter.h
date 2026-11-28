@@ -45,6 +45,11 @@ long tawcroot_dirent_filter_compact(void *buf, long n,
 				    const int *reserved_fds,
 				    size_t n_reserved);
 
+/* 1 iff some record of a linux_dirent64 buffer is DT_LNK or DT_UNKNOWN
+ * (or malformed): the only records either filter touches, since procfs
+ * types fd entries DT_LNK. 0 lets a listing skip classification. */
+int tawcroot_dirent_filter_may_filter(const void *buf, long n);
+
 /* Rewrite d_type DT_LNK → DT_UNKNOWN in a linux_dirent64 buffer, in
  * place (hardlink emulation: emulated names are symlinks on disk, but
  * DT_LNK would let type-trusting walkers — find's FTS_NOSTAT, fd,
