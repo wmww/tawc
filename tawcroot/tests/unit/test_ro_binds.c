@@ -21,6 +21,7 @@
 #include <fcntl.h>
 
 #include "exec_state.h"
+#include "exec_state_write.h"
 #include "path.h"
 #include "path_oracle.h"
 #include "path_orchestrate.h"

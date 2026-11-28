@@ -313,9 +313,7 @@ test(exec_via_handler_shebang_cmdline_has_interpreter)
 {
 	/* Shebang fidelity: like the kernel's binfmt_script, cmdline shows
 	 * [interp, script-path, ...] and comm is the SCRIPT's basename
-	 * (truncated to 15 chars, TASK_COMM_LEN), not the interpreter's.
-	 * The exec handler reserves arg-region space for the interpreter
-	 * prepend via cmdline_bytes (classify_loadable's shebang accounting). */
+	 * (truncated to 15 chars, TASK_COMM_LEN), not the interpreter's. */
 	const char *p = make_exec_file("title",
 		"#!/bin/sh\n"
 		"[ \"$(cat /proc/$$/comm)\" = tawcroot-classi ] || exit 7\n"

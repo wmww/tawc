@@ -234,21 +234,14 @@ test(prod_fork_then_execve_with_bind)
 
 /* /proc/self/exe must resolve to the *current* exec target after a
  * fork+execve, not the original guest binary. The Firefox libxul.so
- * regression (notes/tawcroot/phasing.md "Phase 5c"; exec_handler.c:91-101):
+ * regression (notes/tawcroot/phasing.md "Phase 5c"):
  * descendants saw "/bin/bash" through /proc/self/exe instead of their
  * own exec target, breaking $ORIGIN-relative dlopen.
  *
- * The fixture chain:
- *   tawcroot loads static_fork_exec_argv1 → forks → child execve's
- *   static_check_proc_exe_argv0 → handler runs exec_handler_perform
- *   with extras.guest_exe=NULL → --exec-child loader_exec_child sets
- *   guest_exe = st.path (the actual exec target) → readlink in the
- *   final binary returns "/bin/static_check_proc_exe_argv0", which
- *   matches argv[0] → exit 42.
- *
- * If the regression returns (handler ferries the parent's stashed
- * guest_exe through extras), readlink returns the static_fork_exec_argv1
- * path which doesn't match argv[0] → fixture exits 95 → test fails. */
+ * The fixture chain: tawcroot loads static_fork_exec_argv1 → forks →
+ * child execve's static_check_proc_exe_argv0 → its --exec-child
+ * stashes st.path as the guest exe → readlink matches argv[0] → 42.
+ * A stale (parent's) guest exe makes the fixture exit 95. */
 test(prod_fork_exec_proc_self_exe_correct_in_child)
 {
 	rh_rmrf(FAKE_ROOTFS);

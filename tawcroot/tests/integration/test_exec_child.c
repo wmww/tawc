@@ -1,19 +1,6 @@
-/* Integration test for `tawcroot --exec-child <fd>`.
- *
- * Mirrors the back half of the SIGSYS handler's re-exec dance: we
- * (the test harness) play the role the handler will play in the full
- * phase-2.6 flow:
- *
- *   1. memfd_create (non-CLOEXEC)
- *   2. write a serialized exec_state describing the guest binary
- *   3. fork
- *   4. in child: exec the production tawcroot with --exec-child <fd>
- *      (the fd survives execve because !CLOEXEC)
- *   5. in parent: waitpid, assert exit code
- *
- * If this passes, the back half of the dance is correct. The front
- * half (handler-side execve interception, register massaging,
- * triggering the re-exec via execveat) lands separately.
+/* `tawcroot --exec-child <fd>` with a hand-built exec_state: the
+ * loader half of a guest execve, its failure codes, and the entry's
+ * orphan / PDEATHSIG behaviour.
  */
 
 #include <cleat/test.h>
@@ -31,6 +18,7 @@
 #include <unistd.h>
 
 #include "exec_state.h"
+#include "../unit/exec_state_write.h"
 #include "rootfs_helpers.h"
 
 #ifndef TAWCROOT_PROD_BIN
@@ -60,20 +48,23 @@ static int memfd_create_wrap(const char *name, unsigned flags)
 	return (int)r;
 }
 
-/* Build an exec_state in a memfd and return the open fd (non-CLOEXEC
- * so it survives the upcoming exec). */
+/* Build an exec_state in a memfd and return the open fd. It and the
+ * guest's exec fd are non-CLOEXEC so they survive the upcoming exec
+ * (the guest fd stays open in the harness; harmless). */
 static int build_state_memfd(const char *guest_path,
                              int argc, const char *const *argv,
                              const char *const *envp)
 {
 	int fd = memfd_create_wrap("tawc-exec-state", 0 /* not MFD_CLOEXEC */);
 	if (fd < 0) return -1;
+	tawcroot_exec_state_extras ex = { .exec_fd = open(guest_path, O_RDONLY) };
+	if (ex.exec_fd < 0) { close(fd); return -1; }
 
 	size_t need = tawcroot_exec_state_estimate_bytes(guest_path, argc,
-	                                                 argv, envp, NULL);
+	                                                 argv, envp, &ex);
 	uint8_t *buf = malloc(need);
 	if (!buf) { close(fd); return -1; }
-	long w = tawcroot_exec_state_write(buf, need, guest_path, argc, argv, envp, NULL);
+	long w = tawcroot_exec_state_write(buf, need, guest_path, argc, argv, envp, &ex);
 	if (w < 0) { free(buf); close(fd); return -1; }
 	if (write(fd, buf, (size_t)w) != w) { free(buf); close(fd); return -1; }
 	free(buf);

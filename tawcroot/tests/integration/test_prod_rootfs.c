@@ -2,17 +2,16 @@
  *
  *   tawcroot -r ROOTFS [-b SRC:DST]... -- CMD [ARGS...]
  *
- * This is the full phase-2d/2f path: parse argv, open the rootfs, build
- * the bind table, install handler+filter, translate the guest cmd path,
- * and manual-load. The guest's syscalls trap into our handler and route
- * through tawcroot_path_translate.
+ * Parse argv, open the rootfs, build the bind table, install handler
+ * and filter, exec CMD in the view. The guest's syscalls trap into our
+ * handler and route through tawcroot_path_translate.
  *
  * Coverage today:
  *   - static binary inside the rootfs runs and exits cleanly
  *   - argv0 visible to the guest is the GUEST path (not the host path)
  *   - bind dst routes the guest open to the bind src
  *   - missing -- separator and missing -r both exit with usage code 2
- *   - non-existent guest under -r returns the loader open-failed code
+ *   - an unrunnable CMD exits 127 / 126
  */
 
 #include <cleat/test.h>
@@ -235,40 +234,26 @@ test(prod_rootfs_relative_rootfs_is_usage)
 	test_int_eq(run_with(args), 80);
 }
 
-test(prod_rootfs_nonexistent_guest_returns_loader_code)
+/* CMD fails like a shell's exec: 127 not found, 126 not runnable. */
+test(prod_rootfs_unrunnable_cmd_exits_like_a_shell)
 {
 	rh_rmrf(FAKE_ROOTFS);
 	test_true(build_rootfs());
 
-	const char *args[] = {
+	const char *missing[] = {
 		"-r", FAKE_ROOTFS, "--", "/this/does/not/exist", NULL
 	};
-	/* loader_exec.h: 60 = open guest failed. */
-	test_int_eq(run_with(args), 60);
+	test_int_eq(run_with(missing), 127);
+	const char *dir[] = { "-r", FAKE_ROOTFS, "--", "/etc", NULL };
+	test_int_eq(run_with(dir), 126);
 
 	rh_rmrf(FAKE_ROOTFS);
 }
 
-/* Phase 2g: a guest does execve() and the new process runs.
- *
- *   1. tawcroot starts in -r mode, installs handler+filter, manual-loads
- *      /bin/static_execve_exit42.
- *   2. The fixture issues execve("/bin/static_exit42"). Filter traps,
- *      handler dispatches to the exec handler's prepare/commit pair.
- *   3. prepare translates the path against the rootfs, probes that
- *      it's openable, builds an exec_state with rootfs + bind specs +
- *      guest_exe, and writes the memfd; commit execveats
- *      /proc/self/exe with --exec-child <fd>.
- *   4. The new tawcroot incarnation reads exec_state, re-establishes
- *      the rootfs view (open rootfs fd, bind table, handler reinstall),
- *      then manual-loads /bin/static_exit42 inside the rootfs.
- *   5. /bin/static_exit42 runs and exits 42.
- *
- * If any step fails the fixture or the loader exits with a code outside
- * the [42, 42] range. The encoding 90+errno from the fixture and 60..89
- * from the loader is disjoint from 42 so the test pinpoints which
- * link in the chain broke.
- */
+/* A guest execve runs the new image: the handler probes the target in
+ * the rootfs, writes exec_state (view, binds, ...) and re-execs as
+ * --exec-child, which restores the view and loads /bin/static_exit42.
+ * The fixture's own failures are 90+errno, the loader's 61..83. */
 test(prod_rootfs_guest_does_execve)
 {
 	rh_rmrf(FAKE_ROOTFS);

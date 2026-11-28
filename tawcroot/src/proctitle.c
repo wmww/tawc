@@ -30,8 +30,6 @@ void tawcroot_proctitle_stash(int argc, char **argv)
 void tawcroot_proctitle_apply(const char *exec_path,
                               int argc, const char *const *argv)
 {
-	/* comm first — it reads exec_path, which may live inside the
-	 * region the cmdline rewrite below overwrites (prod entry). */
 	if (exec_path) {
 		const char *base = exec_path;
 		for (const char *p = exec_path; *p; p++)
@@ -50,9 +48,7 @@ void tawcroot_proctitle_apply(const char *exec_path,
 
 	/* NUL-join argv into a bounce buffer (sources may overlap the
 	 * region), then copy over the region and NUL-fill the tail. The
-	 * exec handler sizes the region to the exact post-shebang argv byte
-	 * count, so truncation only happens when the file changed between
-	 * the handler's probe and our load (TOCTOU). */
+	 * exec handler sizes the region to the argv's exact byte count. */
 	size_t cap = (size_t)(g_arg_end - g_arg_start);
 	long m = tawc_mmap((void *)0, cap,
 	                   TAWC_MM_PROT_READ | TAWC_MM_PROT_WRITE,

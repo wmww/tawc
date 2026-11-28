@@ -27,6 +27,7 @@
 #include "shm.h"
 #include "signal_shadow.h"
 #include "syscalls_fs.h"
+#include "tawc_string.h"
 #include "usercopy.h"
 
 #define MiB (1024u * 1024u)
@@ -62,6 +63,8 @@ struct exec_scratch {
 	uint8_t pbuf[TAWC_LOADER_PHDR_MAX];
 	char interp[EXEC_PATH_MAX];
 	char shebang[TAWC_SHEBANG_MAX_DEPTH + 1][TAWC_SHEBANG_BUF];
+	struct { const char *interp, *arg; } sb[TAWC_SHEBANG_MAX_DEPTH + 1];
+	int n_sb;
 	const char   *bind_src[TAWCROOT_MAX_BINDS];
 	const char   *bind_dst[TAWCROOT_MAX_BINDS];
 	unsigned char bind_ro[TAWCROOT_MAX_BINDS];
@@ -72,6 +75,7 @@ struct exec_scratch {
 
 /* A prepared exec: the state memfd and prepare's mapping of it. */
 struct exec_prep {
+	int     exec_fd;  /* the ELF to load, O_CLOEXEC until commit */
 	int     mfd;
 	void   *map;      /* MAP_SHARED, map_cap bytes */
 	size_t  map_cap;
@@ -176,57 +180,63 @@ static long classify_elf(struct exec_scratch *s, int fd)
 	return r;
 }
 
-/* Shebang accounting for classify_loadable. binfmt_script drops
- * argv[0] and adds the script path, the interpreter and its optional
- * argument; the kernel charges those against the same budget as the
- * caller's strings, so a near-limit script exec is E2BIG. */
-struct shebang_acct {
-	size_t extra;       /* interpreter + arg bytes added, all levels */
-	size_t argv0_bytes; /* caller's argv[0] incl. NUL ("" if argc 0) */
-	size_t path_bytes;  /* exec path incl. NUL */
-	size_t left;        /* budget remaining after the caller's strings */
-};
-
-/* Check, before the execveat point of no return, that the loader can
- * run this file: anything it would only discover post-commit kills
- * the caller instead of returning an errno. Walks the shebang chain
- * like the kernel; the final file must be a loadable ELF. The child
- * re-opens by path, so a file swapped in between can still fail late. */
-static long classify_loadable(struct exec_scratch *s, int fd, int depth,
-                              struct shebang_acct *a)
+static long shebang_read(int fd, char *line, const char **interp,
+                         const char **arg)
 {
-	if (depth > TAWC_SHEBANG_MAX_DEPTH) return TAWC_ELOOP;
+	long n = tawc_pread64(fd, line, TAWC_SHEBANG_BUF, 0);
+	if (n < 2) return TAWC_ENOEXEC;
+	return tawc_shebang_parse(line, (size_t)n, interp, arg);
+}
 
-	uint8_t magic[2];
-	long n = tawc_pread64(fd, magic, 2, 0);
-	if (n < 0) return n;
-	if (n < 2 || !(magic[0] == '#' && magic[1] == '!'))
-		return classify_elf(s, fd);
+/* Walk the "#!" chain from *fdp like binfmt_script, before the
+ * execveat point of no return: anything the loader would only find
+ * post-commit kills the caller instead of returning an errno. On
+ * return *fdp is the last file opened (the caller closes it); on
+ * success it is the ELF to load, and s->sb[0..n_sb) the levels. Each
+ * level drops argv[0] and adds the script path, the interpreter and
+ * its argument; the kernel charges those against the same budget, so
+ * a near-limit script exec is E2BIG. `left` is the budget after the
+ * caller's strings, `argv0_bytes` the argv[0] being replaced. */
+static long classify_loadable(struct exec_scratch *s, int *fdp,
+                              size_t left, size_t argv0_bytes,
+                              size_t path_bytes)
+{
+	s->n_sb = 0;
+	for (int depth = 0;; depth++) {
+		if (depth > TAWC_SHEBANG_MAX_DEPTH) return TAWC_ELOOP;
+		uint8_t magic[2];
+		long n = tawc_pread64(*fdp, magic, 2, 0);
+		if (n < 0) return n;
+		if (n < 2 || !(magic[0] == '#' && magic[1] == '!'))
+			return classify_elf(s, *fdp);
 
-	const char *interp;
-	const char *sarg;
-	long pe = tawcroot_shebang_read(fd, s->shebang[depth], &interp, &sarg);
-	if (pe < 0) return pe;
-	size_t add = tawc_strlen(interp) + 1 + (sarg ? tawc_strlen(sarg) + 1 : 0);
-	/* Level 0 swaps argv[0] for the path; deeper levels swap the
-	 * previous interpreter for itself. */
-	if (depth == 0) {
-		a->left += a->argv0_bytes;
-		if (a->left < a->path_bytes) return TAWC_E2BIG;
-		a->left -= a->path_bytes;
+		const char *interp, *sarg;
+		long pe = shebang_read(*fdp, s->shebang[depth], &interp, &sarg);
+		if (pe < 0) return pe;
+		s->sb[depth].interp = interp;
+		s->sb[depth].arg    = sarg;
+		s->n_sb = depth + 1;
+		size_t add = tawc_strlen(interp) + 1 +
+		             (sarg ? tawc_strlen(sarg) + 1 : 0);
+		/* Level 0 swaps argv[0] for the path; deeper levels swap the
+		 * previous interpreter for itself. */
+		if (depth == 0) {
+			left += argv0_bytes;
+			if (left < path_bytes) return TAWC_E2BIG;
+			left -= path_bytes;
+		}
+		if (left < add) return TAWC_E2BIG;
+		left -= add;
+
+		/* The kernel opens "" as the cwd: a directory, so EACCES. */
+		if (!*interp) return TAWC_EACCES;
+		long ifd = exec_open(interp);
+		if (ifd < 0) return ifd;
+		tawc_close(*fdp);
+		*fdp = (int)ifd;
+		long ck = probe_check_executable(*fdp);
+		if (ck < 0) return ck;
 	}
-	if (a->left < add) return TAWC_E2BIG;
-	a->left  -= add;
-	a->extra += add;
-
-	/* The kernel opens "" as the cwd: a directory, so EACCES. */
-	if (!*interp) return TAWC_EACCES;
-	long ifd = exec_open(interp);
-	if (ifd < 0) return ifd;
-	long ck = probe_check_executable((int)ifd);
-	if (ck == 0) ck = classify_loadable(s, (int)ifd, depth + 1, a);
-	tawc_close((int)ifd);
-	return ck;
 }
 
 /* The growing state memfd + its MAP_SHARED mapping. */
@@ -306,6 +316,45 @@ static long collect_strings(struct exec_scratch *s, struct collect *c,
 	return 0;
 }
 
+static uint8_t *put_str(uint8_t *at, const char *str)
+{
+	size_t n = tawc_strlen(str) + 1;
+	memcpy(at, str, n);
+	return at + n;
+}
+
+/* Replace the collected argv[0] (`argv0_bytes` at `argv_off`) with
+ * binfmt_script's prefix [i_n-1, a_n-1, ..., i_0, a_0, path]. Sets
+ * the argv byte and count deltas. */
+static long splice_shebang_argv(struct exec_scratch *s, struct collect *c,
+                                size_t argv_off, size_t argv0_bytes,
+                                const char *path, long *bytes_delta,
+                                uint32_t *argc_delta)
+{
+	size_t pre = tawc_strlen(path) + 1;
+	uint32_t k = 0;
+	for (int d = 0; d < s->n_sb; d++) {
+		pre += tawc_strlen(s->sb[d].interp) + 1;
+		k++;
+		if (s->sb[d].arg) { pre += tawc_strlen(s->sb[d].arg) + 1; k++; }
+	}
+	if (pre > argv0_bytes) {
+		long g = collect_grow(c, c->len + pre - argv0_bytes);
+		if (g < 0) return g;
+	}
+	uint8_t *at = c->base + argv_off;
+	memmove(at + pre, at + argv0_bytes, c->len - argv_off - argv0_bytes);
+	c->len = c->len + pre - argv0_bytes;
+	for (int d = s->n_sb - 1; d >= 0; d--) {
+		at = put_str(at, s->sb[d].interp);
+		if (s->sb[d].arg) at = put_str(at, s->sb[d].arg);
+	}
+	put_str(at, path);
+	*bytes_delta = (long)pre - (long)argv0_bytes;
+	*argc_delta  = k;
+	return 0;
+}
+
 /* Validate the target and serialize the exec request, mirroring
  * execve(2)'s checks and errno order: open + probe the file, then
  * argv/envp against the kernel's limits (fs/exec.c: each string at
@@ -369,32 +418,27 @@ static long prepare(struct exec_scratch *s, const char *path,
 	if (r == 0) r = tawcroot_exec_state_begin(c.base, c.cap, &c.len, path);
 	size_t argv_off = c.len;
 	if (r == 0) r = collect_strings(s, &c, argv, argc, &left);
+	/* argc 0 runs as argv {""}, as since Linux 5.18. */
+	if (r == 0 && argc == 0) { c.base[c.len++] = 0; argc = 1; }
 	size_t argv_bytes = c.len - argv_off;
 	if (r == 0) r = collect_strings(s, &c, envp, envc, &left);
 	size_t envp_bytes = c.len - argv_off - argv_bytes;
 
 	/* (4) Binary format, after the size checks like the kernel's
-	 * search_binary_handler. */
-	struct shebang_acct sa = {
-		.argv0_bytes = 1,
-		.path_bytes  = path_bytes,
-		.left        = left,
-	};
+	 * search_binary_handler; then the argv the loader installs. */
+	int fd = (int)probe;
 	if (r == 0) {
-		if (argc)
-			sa.argv0_bytes = tawc_strlen((const char *)c.base +
-			                             argv_off) + 1;
-		r = classify_loadable(s, (int)probe, 0, &sa);
+		size_t argv0_bytes = tawc_strlen((const char *)c.base +
+		                                 argv_off) + 1;
+		r = classify_loadable(s, &fd, left, argv0_bytes, path_bytes);
+		long bd = 0;
+		uint32_t ad = 0;
+		if (r == 0 && s->n_sb > 0)
+			r = splice_shebang_argv(s, &c, argv_off, argv0_bytes,
+			                        path, &bd, &ad);
+		argv_bytes = (size_t)((long)argv_bytes + bd);
+		argc += ad;
 	}
-	tawc_close((int)probe);
-
-	/* cmdline_bytes: the NUL-joined argv the loader will install, which
-	 * commit() sizes the re-exec's arg region to (proctitle.h):
-	 *   shebang:     interp/arg prepends + path + argv[1..]
-	 *   non-shebang: argv[0] + argv[1..]  ("" when argc == 0) */
-	size_t cmdline = (argc ? argv_bytes : 1);
-	if (sa.extra > 0)
-		cmdline = cmdline - sa.argv0_bytes + path_bytes + sa.extra;
 
 	/* (5) Per-process state --exec-child re-establishes: identity,
 	 * signal mask and, in rootfs mode, the view (rootfs, binds, shm,
@@ -402,6 +446,7 @@ static long prepare(struct exec_scratch *s, const char *path,
 	tawc_identity ident_snap;
 	tawcroot_identity_get(&ident_snap);
 	tawcroot_exec_state_extras extras = {
+		.exec_fd  = fd,
 		.identity = &ident_snap,
 		.sigmask  = sigmask,
 	};
@@ -443,7 +488,7 @@ static long prepare(struct exec_scratch *s, const char *path,
 	if (r == 0) {
 		tawcroot_exec_state_set_args(c.base, argv_off, (uint32_t)argc,
 		                             argv_bytes, (uint32_t)envc,
-		                             envp_bytes, (uint32_t)cmdline);
+		                             envp_bytes);
 		r = collect_grow(&c, c.len +
 		                 tawcroot_exec_state_extras_bytes(&extras));
 	}
@@ -454,8 +499,10 @@ static long prepare(struct exec_scratch *s, const char *path,
 	if (r < 0) {
 		if (c.base) (void)tawc_munmap(c.base, c.cap);
 		tawc_close(c.fd);
+		tawc_close(fd);
 		return r;
 	}
+	prep->exec_fd = fd;
 	prep->mfd     = c.fd;
 	prep->map     = c.base;
 	prep->map_cap = c.cap;
@@ -467,6 +514,7 @@ static void prep_release(struct exec_prep *prep)
 {
 	(void)tawc_munmap(prep->map, prep->map_cap);
 	tawc_close(prep->mfd);
+	tawc_close(prep->exec_fd);
 }
 
 /* execveat self as `--exec-child <mfd>`. Returns only on failure, with
@@ -497,8 +545,8 @@ static long commit(struct exec_prep *prep)
 	/* argv for the re-exec: [t0, "--exec-child", fd, t1, t2, ...].
 	 *
 	 * The title pieces tN size the new process's kernel arg region
-	 * (argv[0] .. argv[argc-1], contiguous) to exactly cmdline_bytes,
-	 * so the loader can overwrite it in place with the guest's real
+	 * (argv[0] .. argv[argc-1], contiguous) to exactly the guest
+	 * argv's bytes, so the loader can overwrite it in place with the
 	 * NUL-joined argv (proctitle.h). One kernel string is capped at
 	 * MAX_ARG_STRLEN, so a long cmdline spans several pieces. The
 	 * protocol args stay in slots 1-2 for classify_entry. Content is
@@ -506,8 +554,8 @@ static long commit(struct exec_prep *prep)
 	 * space-joined, then space padding. Cmdlines shorter than the
 	 * protocol args keep a few trailing NULs. */
 	size_t overhead = sizeof "--exec-child" + (size_t)fdlen + 1;
-	size_t title = h->cmdline_bytes > overhead + 1
-		? h->cmdline_bytes - overhead : 1;
+	size_t title = h->argv_bytes > overhead + 1
+		? h->argv_bytes - overhead : 1;
 	size_t smax = max_arg_strlen();
 	size_t npieces = (title + smax - 1) / smax;
 	size_t argv_len = (npieces + 3) * sizeof(char *);
@@ -549,8 +597,12 @@ static long commit(struct exec_prep *prep)
 	tawcroot_exec_state_split(strings + h->envp_off, h->envc,
 	                          (const char **)new_envp);
 
-	long er = tawc_execveat((int)exe_fd, "", new_argv, new_envp,
-	                        AT_EMPTY_PATH);
+	/* The child loads from the probed fd: no re-open by path, so no
+	 * window for the file to change. */
+	long er = tawc_fcntl(prep->exec_fd, F_SETFD, 0);
+	if (er == 0)
+		er = tawc_execveat((int)exe_fd, "", new_argv, new_envp,
+		                   AT_EMPTY_PATH);
 	(void)tawc_munmap(scratch, scratch_len);
 	tawc_close((int)exe_fd);
 	prep_release(prep);

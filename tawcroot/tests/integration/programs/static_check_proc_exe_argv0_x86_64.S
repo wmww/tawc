@@ -4,23 +4,13 @@
  * Used by tests/integration/test_prod_fork.c to validate that
  * /proc/self/exe resolves to the *current* exec target, not the
  * original guest binary, after a fork+execve. The Firefox libxul.so
- * regression (notes/tawcroot/phasing.md "Phase 5c"; exec_handler.c:91-101
- * comment) was: fork-and-exec'd descendants saw the *parent's*
+ * regression (notes/tawcroot/phasing.md "Phase 5c") was: fork-and-exec'd descendants saw the *parent's*
  * stashed `tawcroot_guest_exe_path` ("/bin/bash") through
  * /proc/self/exe instead of their own exec target ("/usr/bin/firefox"),
  * so the firefox stub couldn't $ORIGIN-relative dlopen libxul.
  *
- * The fix in exec_handler.c sets `extras.guest_exe = NULL` when
- * exporting state for --exec-child, so loader_exec_child falls back
- * to `st.path` (the actual exec target). This test runs from a
- * fork-child of static_fork_exec_argv1 — the call site must be a
- * fork-child execve, not a top-level execve, because:
- *   - top-level: prod_rootfs_init seeds guest_exe from argv[cmd_start]
- *     (the only exec we ever asked for); /proc/self/exe is correct.
- *   - fork-child execve: handler dispatches to exec_handler_perform,
- *     which writes a NEW exec_state with guest_exe=NULL; the
- *     re-init in loader_exec_child then sets guest_exe from st.path.
- *     If that NULL handoff regresses, this test fails.
+ * --exec-child stashes its own exec path (st.path) as the guest exe.
+ * Run from a fork-child execve of static_fork_exec_argv1.
  *
  * argv: [self_path] (after the fork+exec parent strips its own argv0,
  * the new process's argv[0] IS the path the fork-child execve'd to,

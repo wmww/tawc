@@ -88,18 +88,11 @@ void tawcroot_supervisor_init(const struct tawcroot_supervisor_args *args)
 		tawc_exit_group(92);
 	}
 
-	/* (4) Bind table. Strings must outlive this call — the table
-	 * keeps pointers, not copies. Both callers satisfy this: prod
-	 * copies cli args into a stack buffer that lives for the rest
-	 * of tawcroot_main; child reads from the mmap'd exec_state which
-	 * stays mapped through to tawcroot_loader_exec. */
+	/* (4) Bind table. */
 	for (size_t i = 0; i < args->n_binds; i++) {
-		if (!args->bind_src[i] || !args->bind_dst[i]) continue;
 		long br = tawcroot_path_add_bind(args->bind_src[i],
 		                                 args->bind_dst[i],
-		                                 args->bind_ro
-		                                         ? args->bind_ro[i]
-		                                         : 0);
+		                                 args->bind_ro[i]);
 		if (br < 0) {
 			tawc_io_str("tawcroot: bind add failed for ");
 			tawc_io_str(args->bind_src[i]);

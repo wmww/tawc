@@ -19,7 +19,7 @@ extern "C" {
  * tawcroot_dispatch_init. */
 void tawcroot_exec_register(void);
 
-/* The same exec for callers outside the SIGSYS path (testhost
+/* The same exec outside the SIGSYS path (the top-level CMD, testhost
  * --exec-via-handler), with argv/envp in our own memory. Returns only
  * on failure, with -errno. */
 long tawcroot_exec_handler_perform(const char *path,

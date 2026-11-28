@@ -251,13 +251,11 @@ path must not pay proot's per-syscall stat walk.
 - **Handlers that never return to the wrapper** must restore first.
   `handle_exit` forwards `exit(2)`, so the wrapper skips the slot
   claim for it entirely; execve/execveat call
-  `tawcroot_rescue_restore()` before `tawcroot_exec_handler_commit()`,
-  which `execveat`s away. `--exec-child` then re-opens the guest
-  binary (and its PT_INTERP / shebang interpreters) **by path** in a
-  fresh process, outside any dispatch wrapper, so `loader_exec.c` uses
-  `tawcroot_rescue_open_in_view()` — without it a `--x--x--x` binary
-  (a 4111 sudo) that `handle_execve` just rescued would fail again on
-  the far side of the re-exec.
+  `tawcroot_rescue_restore()` before the commit `execveat`. The guest
+  binary itself crosses the re-exec as the probe's open fd, but
+  `--exec-child` re-opens its PT_INTERP **by path** in a fresh
+  process, outside any dispatch wrapper, so `loader_exec.c` uses
+  `tawcroot_rescue_open_in_view()` for it.
 - **Re-running a handler that hit EACCES partway is safe.** The
   link-store mutations are the only multi-syscall ones; every error
   path in `linkstore.c` clears the intent slot and unlocks before
