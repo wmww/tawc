@@ -31,7 +31,8 @@ time limit:
 - `accept`/`accept4` on a blocking socket
 - blocking `connect`/`sendmsg`/`sendto`
 - `fcntl(F_SETLKW / F_OFD_SETLKW)`
-- tty-drain `ioctl`s (`TCSETSW*`, `TCSETSF*`, `TCSBRK*`, `TCDRAIN`)
+- the termios2 tty-drain `ioctl`s (`TCSETSW2`, `TCSETSF2`; the others
+  are untrapped)
 - the x86_64 `poll`/`select`/`epoll_wait` redirects
 
 `pthread_cancel` of a thread blocked in one of these doesn't work either,

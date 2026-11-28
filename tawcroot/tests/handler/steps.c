@@ -154,11 +154,8 @@ void steps_register_from_testhost_prefixed(csview module,
 		if (ok_at >= 0 || fail_at >= 0 || skip_at >= 0) {
 			FLUSH_PENDING();
 
-			/* [skip] from the testhost (e.g. faccessat2 / close_range
-			 * on kernel <5.8/5.9) means "this case is N/A on this
-			 * platform." cleat doesn't expose a per-test skip API, so
-			 * we register it as a passing test -- the suffix in the
-			 * label keeps the reason visible in the test name. */
+			/* cleat has no skip state: a [skip] registers as a
+			 * pass named "SKIP <label> (reason)". */
 			bool passed = (ok_at >= 0 || skip_at >= 0);
 			long marker;
 			size_t skip;
@@ -175,6 +172,7 @@ void steps_register_from_testhost_prefixed(csview module,
 			prefix = csview_trim_whitespace(prefix);
 
 			cstr name = cstr_init();
+			if (skip_at >= 0) cstr_append_sv(&name, c_sv("SKIP "));
 			if (prefix.size) {
 				cstr_append_sv(&name, prefix);
 				cstr_append_sv(&name, c_sv(" "));

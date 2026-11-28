@@ -10,16 +10,16 @@
  * handler call chain must fit in what remains.
  *
  * Enforcement: every production object is compiled with
- * -Wframe-larger-than=1024 -Werror (Makefile TAWC_CFLAGS and build.sh
- * COMMON_CFLAGS). Rules for handler-reachable code:
+ * -Wframe-larger-than=1024 -Werror (Makefile TAWC_CFLAGS). Rules for
+ * handler-reachable code:
  *
  *   - Buffers sized by PATH_MAX or by a guest-controlled length come
  *     from path_scratch.h, never the frame.
  *   - Fixed buffers < 256 bytes are fine on the stack.
  *   - Recursive functions (shebang classification) keep per-level
  *     frames minimal — the cap multiplies by the recursion depth.
- *   - Larger staging areas serialized by a lock go in static storage
- *     (see exec_handler.c's exec_lock-guarded buffers).
+ *   - Larger per-call staging goes in a CAS-claimed slot, not plain
+ *     statics (see exec_handler.c's struct exec_scratch).
  *
  * Code that provably never runs on a guest stack — supervisor init and
  * the --exec-child bootstrap before the loader jump, which run on

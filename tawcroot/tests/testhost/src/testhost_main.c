@@ -1,17 +1,8 @@
-/* tawcroot-testhost entry -- replaces main.c's `tawcroot_main` when the
- * binary is built with `-DTAWCROOT_TESTHOST`. Drives the foundation and rootfs
- * smoke flows that exercise the SIGSYS handler and BPF filter from inside
- * the same process whose filter is being tested.
- *
- * Lives outside `tawcroot/src/` deliberately: the production binary
- * (`libtawcroot.so` shipped in the APK, plus the host `tawcroot`) must
- * not contain any test-only argv branches or smoke scaffolding. The
- * cleat-driven test runner (`build/tawcroot-host/tests`) execs this
- * binary as a subprocess for handler-layer tests.
- *
- * See notes/tawcroot/testing.md "Testing strategy" -- this is the in-binary half;
- * the cleat half lives under `tests/{unit,handler,integration}/`.
- */
+/* tawcroot-testhost entry (replaces main.c's tawcroot_main under
+ * -DTAWCROOT_TESTHOST): no args runs the foundation smoke,
+ * `--exec-child` its re-exec half, `-r ROOTFS ...` the rootfs smoke.
+ * Lives outside src/ so production carries no test argv. The cleat
+ * runner's handler layer forks it (notes/tawcroot/testing.md). */
 
 #include <stddef.h>
 #include <stdint.h>
@@ -102,7 +93,7 @@ static int parent_main(int argc, char **argv)
 		const char *prefix = "--state-fd=";
 		size_t plen = tawc_strlen(prefix);
 		for (size_t i = 0; i < plen; i++) fd_arg[i] = prefix[i];
-		tawc_int_to_str(fd_arg + plen, sizeof(fd_arg) - plen,
+		tawc_long_to_str(fd_arg + plen, sizeof(fd_arg) - plen,
 				(int)mfd);
 	}
 	char arg0[] = "tawcroot";
@@ -110,7 +101,7 @@ static int parent_main(int argc, char **argv)
 	char *new_argv[] = { arg0, arg1, fd_arg, 0 };
 
 	long exe_fd = open_self_exe();
-	fails += tawc_io_step("openat(/proc/self/exe)", exe_fd >= 0);
+	fails += tawc_io_step("open self for re-exec", exe_fd >= 0);
 	if (exe_fd < 0) return 1;
 
 	char *envp_empty[] = { 0 };
@@ -124,20 +115,11 @@ static int parent_main(int argc, char **argv)
 
 int tawcroot_testhost_main(int argc, char **argv)
 {
-	int is_child = 0;
-	const char *rootfs = 0;
 	for (int i = 1; i < argc; i++) {
-		if (tawc_streq(argv[i], "--exec-child")) {
-			is_child = 1;
-		} else if (tawc_streq(argv[i], "-r") && i + 1 < argc) {
-			rootfs = argv[++i];
-		}
-		/* `-b src:dst` is parsed inside tawcroot_rootfs_smoke_main so it
-		 * has access to argv unmodified -- keep the dispatch loop
-		 * here narrow. */
+		if (tawc_streq(argv[i], "--exec-child"))
+			return tawcroot_child_main(argc, argv);
+		if (tawc_streq(argv[i], "-r"))
+			return tawcroot_rootfs_smoke_main(argc, argv);
 	}
-
-	if (is_child)            return tawcroot_child_main(argc, argv);
-	if (rootfs)              return tawcroot_rootfs_smoke_main_argv(argc, argv, rootfs);
 	return parent_main(argc, argv);
 }

@@ -108,30 +108,16 @@ _start:
 	lea     8(%rsp), %rsi        /* argv                                  */
 	and     $-16, %rsp           /* align                                 */
 	call    tawcroot_main
-	/* tawcroot_main is supposed to call sys_exit_group itself; if it
-	 * ever returns, fall through to a hard exit so we don't run off
-	 * the end of the world. */
+	/* tawcroot_main never returns; exit_group(0) if it does. */
 	mov     $231, %rax           /* SYS_exit_group                        */
 	xor     %rdi, %rdi
 	syscall
 	hlt
 	.size _start, .-_start
 
-	/* rt_sigaction(SA_RESTORER) trampoline.
-	 *
-	 * The x86_64 kernel rejects rt_sigaction without SA_RESTORER —
-	 * see kernel commit "x86: introduce restorer for SigAction" and
-	 * the SDM. The trampoline runs after the C handler returns; its
-	 * job is to invoke rt_sigreturn(2) which pops the saved
-	 * ucontext+siginfo off the signal frame.
-	 *
-	 * We can call SYSCALL directly here because seccomp inherits and
-	 * rt_sigreturn is on the standard allow path of ANY sane filter
-	 * (you can't deliver signals if the process can't return from
-	 * them). The seccomp filter we install lets it through by
-	 * default (only our explicit TRAP set matches; everything else
-	 * is ALLOW).
-	 */
+	/* rt_sigaction(SA_RESTORER) trampoline, which x86_64 requires:
+	 * the handler returns here and rt_sigreturn pops the frame.
+	 * rt_sigreturn is never trapped, so it needn't use the stub. */
 	.global tawcroot_sigreturn_trampoline
 	.hidden tawcroot_sigreturn_trampoline
 	.type   tawcroot_sigreturn_trampoline, @function

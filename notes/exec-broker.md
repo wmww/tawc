@@ -67,7 +67,7 @@ ARGV-exec production `libtawcroot.so` from the APK's
 `nativeLibraryDir`: the child forks from the app process, so it
 inherits uid, `untrusted_app`, and the real zygote seccomp filter —
 bit-for-bit the production launch condition (see
-notes/tawcroot/testing.md "Prod-env device layer").
+notes/tawcroot/testing.md "prodenv").
 
 ```
 TAWCEXEC 1
@@ -584,7 +584,8 @@ workflows are:
 - **`scripts/emulator.sh` setup**: `setenforce 0`, Magisk policy.
   One-time emulator bootstrap, irrelevant once the AVD exists.
 
-`tawcroot/test.sh --device` runs as adb shell. The FIFO/mknod handler
+`tawcroot/test.sh --device` runs as the shell uid (via `su shell` when
+adbd is root). The FIFO/mknod handler
 checks are host-only because Android SELinux denies mknod on
 `shell_data_file`; the rest of the device cleat suite stays rootless.
 

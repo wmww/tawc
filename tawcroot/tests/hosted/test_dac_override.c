@@ -184,6 +184,40 @@ dac_test(dac_unlinkat_file_in_unwritable_dir)
 	th_teardown(&v);
 }
 
+/* A directory the owner cannot search fails the translator's own
+ * symlink walk, before any route is recorded; the walked prefix must
+ * still reach the rescue. */
+dac_test(dac_paths_through_unsearchable_dir)
+{
+	th_view v;
+	th_setup(&v, "dac-search");
+
+	test_true(rh_mkdir_p(hp(&v, "/run/d/e"), 0755));
+	test_true(rh_write_text(hp(&v, "/run/d/f"), "inside\n"));
+	test_true(rh_write_text(hp(&v, "/run/d/e/g"), "deeper\n"));
+	test_int_eq(chmod(hp(&v, "/run/d"), 0600), 0);
+
+	long fd = th_sys(TAWC_SYS_openat, AT_FDCWD, "/run/d/f", O_RDONLY,
+			 0, 0, 0);
+	test_true(fd >= 0);
+	char buf[16] = {0};
+	test_int_eq(read((int)fd, buf, sizeof buf - 1), 7);
+	test_str_eq(buf, "inside\n");
+	test_int_eq(close((int)fd), 0);
+
+	struct stat st;
+	test_int_eq(th_sys(TAWC_SYS_fstatat, AT_FDCWD, "/run/d/f", &st,
+			   0, 0, 0), 0);
+	test_int_eq(th_sys(TAWC_SYS_fstatat, AT_FDCWD, "/run/d/e/g", &st,
+			   AT_SYMLINK_NOFOLLOW, 0, 0), 0);
+	test_int_eq(th_sys(TAWC_SYS_mkdirat, AT_FDCWD, "/run/d/e/made",
+			   0755, 0, 0, 0), 0);
+	test_int_eq((long)host_mode(test_ctx, &v, "/run/d"), 0600);
+
+	test_int_eq(chmod(hp(&v, "/run/d"), 0755), 0);
+	th_teardown(&v);
+}
+
 /* --- symlink safety --------------------------------------------------- */
 
 /* fchmodat has no AT_SYMLINK_NOFOLLOW: chmod-ing a symlink leaf would
@@ -350,6 +384,7 @@ register_dynamic_tests
 	REG(dac_faccessat_x_ok_on_non_executable_stays_eacces);
 	REG(dac_open_wronly_on_unwritable_file);
 	REG(dac_unlinkat_file_in_unwritable_dir);
+	REG(dac_paths_through_unsearchable_dir);
 	REG(dac_unlinkat_symlink_leaves_target_mode);
 	REG(dac_unlink_emulated_hardlink_in_unwritable_dir);
 	REG(dac_dropped_identity_gets_real_eacces);

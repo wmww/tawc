@@ -33,14 +33,13 @@ import java.io.IOException
  *     when the last fd closes, so there's no flash-write cost or
  *     storage-growth concern. (Mozilla's parent → content IPC uses
  *     SCM_RIGHTS to pass the fd; no cross-process open-by-name needed.)
- *   - No `--link2symlink` flag. Hardlink-EACCES → symlink fallback is
- *     built into the linkat handler (`syscalls_fs.c::link_with_symlink_fallback`).
+ *   - No `--link2symlink` flag. Hardlinks are emulated by the linkat
+ *     handler (`tawcroot/src/syscalls_link.c`, notes/tawcroot/link-emulation.md).
  *   - No `MOZ_DISABLE_*_SANDBOX` env vars. Firefox's sandbox setup
- *     conflicts with proot's ptrace tracer; tawcroot instead denies
- *     guest seccomp filter installs with `EPERM`, which current
- *     Firefox accepts without UI warnings.
+ *     conflicts with proot's ptrace tracer; tawcroot instead
+ *     fake-accepts guest seccomp filter installs without applying them.
  *
- * See `notes/tawcroot/README.md` for the full design + phasing.
+ * See `notes/tawcroot/README.md` for the design.
  */
 class TawcrootMethod(context: Context) : InstallationMethod {
     /** Retained for the spawn-time [assetBinds] guard — the extract

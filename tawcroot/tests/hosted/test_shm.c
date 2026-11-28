@@ -18,6 +18,7 @@
 #include "linkstore_fixture.h"
 
 #include "errno_neg.h"
+#include "fdtab.h"
 #include "path.h"
 #include "shm.h"
 #include "sysnr.h"
@@ -338,5 +339,24 @@ test(hosted_proc_fd_ro_reopen_migrates_under_readonly_root)
 	tawcroot_test_raw_hook = NULL;
 	test_int_eq(chmod(v.root, 0755), 0);
 	store_teardown();
+	th_teardown(&v);
+}
+
+/* No reserved-fd slot for the segment's internal fd: shm_open fails
+ * instead of handing out a segment the guest could close under us. */
+test(hosted_shm_open_fails_when_reserved_table_full)
+{
+	th_view v;
+	th_setup(&v, "shm-full");
+	int fake[TAWCROOT_MAX_RESERVED_FDS];
+	int n = 0;
+	while (n < TAWCROOT_MAX_RESERVED_FDS &&
+	       tawcroot_fd_record_reserved(900000 + n) == 0)
+		fake[n] = 900000 + n, n++;
+	test_true(n > 0);
+	long fd = tawcroot_shm_open("full-seg", O_RDWR | O_CREAT, 0600);
+	for (int i = 0; i < n; i++) tawcroot_fd_forget_reserved(fake[i]);
+	test_int_eq(fd, TAWC_ENOSPC);
+	test_int_eq(internal_fd("full-seg"), -1);
 	th_teardown(&v);
 }

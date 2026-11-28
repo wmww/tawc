@@ -69,7 +69,7 @@ data class ExternalBind(
         /**
          * Per-install cap, enforced by every accepting surface.
          * tawcroot's bind table holds `TAWCROOT_MAX_BINDS` (32) entries
-         * and the built-in system/share set uses up to 10; past the
+         * and the built-in system/share set uses up to 13; past the
          * table limit tawcroot exits before the fail-closed Kotlin
          * checks can produce a readable error, so cap well below it.
          */

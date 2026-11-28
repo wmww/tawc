@@ -1,391 +1,374 @@
-/* Unit tests for the cBPF program builder
- * (tawcroot/src/filter_build.c).
- *
- * Approach: build the filter for a controlled trap set and stub
- * address, walk it with a tiny in-test BPF interpreter, and assert
- * the action for a battery of `(nr, ip, args[0], arch)` inputs.
- *
- * The cBPF dialect we generate is a strict subset:
- *
- *   BPF_LD | BPF_W | BPF_ABS  (k = byte offset into seccomp_data)
- *   BPF_JMP | BPF_JEQ | BPF_K (jt / jf are pc-relative skip counts)
- *   BPF_RET | BPF_K           (return action verbatim)
- *
- * The interpreter only knows these. Anything else returns a sentinel
- * value `BPF_ERR_UNKNOWN_OP` so a builder regression that emits a
- * different opcode lights up loudly.
- *
- * What this catches that end-to-end smoke doesn't:
- *   - off-by-one in the per-trap JEQ skip count (would mis-route the
- *     next trap entry to ALLOW or skip it entirely)
- *   - wrong arch check (KILL_PROCESS for the right arch)
- *   - IP allowlist truncation (missing high half → wrong-arch stub
- *     address sneaking through ALLOW)
- *   - close fast-path errors: wrong jf skip, wrong range-compare
- *     boundary, mis-ordered RET ALLOW vs RET TRAP slots
- *   - reload-of-nr after the close block (subsequent trap_nrs would
- *     compare against args[0] instead of nr)
- */
+/* Unit tests for the cBPF builder (filter_build.c): run the generated
+ * program through a small interpreter and compare it with a direct
+ * statement of the policy, over the real registration list. */
 
 #include <cleat/test.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 
 #include <linux/audit.h>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
 
+#include "dispatch.h"
 #include "filter_build.h"
+#include "ioctl_cmds.h"
 #include "sysnr.h"
 
-/* Mirror the kernel's seccomp_data layout. We don't include
- * <linux/seccomp.h>'s `seccomp_data` directly so the test file is
- * self-documenting about which offsets matter. */
-struct test_seccomp_data {
-	int32_t  nr;
-	uint32_t arch;
-	uint64_t instruction_pointer;
-	uint64_t args[6];
-};
+#define BPF_BAD 0xfffffffeu
+#define ENOSYS_RET (SECCOMP_RET_ERRNO | 38)
 
-#define BPF_ERR_UNKNOWN_OP   0xfffffffeu
-#define BPF_ERR_RAN_OFF_END  0xffffffffu
-
-/* Tiny cBPF interpreter. Returns the program's RET k value, or one of
- * the sentinels above on error. */
-static uint32_t run_filter(const struct sock_filter *prog, size_t len,
-			   const struct test_seccomp_data *d)
+/* Interpreter for the subset the builder emits. *steps counts executed
+ * instructions; *loads_other is set when anything but nr/arch is
+ * loaded on the path (the kernel's action cache then gives up). */
+static uint32_t run(const struct sock_filter *prog, size_t len,
+		    const struct seccomp_data *d, int *steps, int *loads_other)
 {
 	uint32_t A = 0;
 	size_t pc = 0;
-	const uint8_t *bytes = (const uint8_t *)d;
+	int st = 0, other = 0;
 	while (pc < len) {
-		const struct sock_filter ins = prog[pc];
-		switch (ins.code) {
-		case BPF_LD | BPF_W | BPF_ABS: {
-			/* Bounds-check the load — k must address a 32-bit
-			 * slice within seccomp_data (64 bytes). */
-			if (ins.k + 4 > sizeof *d) return BPF_ERR_UNKNOWN_OP;
-			uint32_t v;
-			memcpy(&v, bytes + ins.k, 4);
-			A = v;
-			pc++;
+		const struct sock_filter in = prog[pc++];
+		st++;
+		switch (in.code) {
+		case BPF_LD | BPF_W | BPF_ABS:
+			if (in.k + 4 > sizeof *d || in.k % 4) return BPF_BAD;
+			memcpy(&A, (const char *)d + in.k, 4);
+			if (in.k != offsetof(struct seccomp_data, nr) &&
+			    in.k != offsetof(struct seccomp_data, arch))
+				other = 1;
 			break;
-		}
-		case BPF_JMP | BPF_JEQ | BPF_K: {
-			pc += 1 + (size_t)(A == ins.k ? ins.jt : ins.jf);
+		case BPF_JMP | BPF_JA:
+			pc += in.k;
 			break;
-		}
-		case BPF_JMP | BPF_JGE | BPF_K: {
-			pc += 1 + (size_t)(A >= ins.k ? ins.jt : ins.jf);
+		case BPF_JMP | BPF_JEQ | BPF_K:
+			pc += A == in.k ? in.jt : in.jf;
 			break;
-		}
+		case BPF_JMP | BPF_JGE | BPF_K:
+			pc += A >= in.k ? in.jt : in.jf;
+			break;
 		case BPF_RET | BPF_K:
-			return ins.k;
+			if (steps) *steps = st;
+			if (loads_other) *loads_other = other;
+			return in.k;
 		default:
-			return BPF_ERR_UNKNOWN_OP;
+			return BPF_BAD;
 		}
 	}
-	return BPF_ERR_RAN_OFF_END;
+	return BPF_BAD;
 }
 
-/* Convenience: build a filter and run it against one input. */
-static uint32_t build_and_run(const int *trap_nrs, size_t n_traps,
-			      uint64_t stub_addr,
-			      int reserved_fd_floor,
-			      uint32_t audit_arch,
-			      const struct test_seccomp_data *d)
+/* The policy, stated directly. */
+static uint32_t reference(const struct tawcroot_trap *t, size_t n,
+			  uint64_t stub, uint32_t arch,
+			  const struct seccomp_data *d)
 {
-	struct sock_filter prog[4096];
-	long n = tawcroot_build_filter(prog, sizeof prog / sizeof prog[0],
-				       trap_nrs, n_traps,
-				       stub_addr,
-				       reserved_fd_floor,
-				       audit_arch);
-	if (n < 0) return BPF_ERR_UNKNOWN_OP;
-	return run_filter(prog, (size_t)n, d);
+	if (d->arch != arch) return SECCOMP_RET_KILL_PROCESS;
+	if (arch == AUDIT_ARCH_X86_64 && (uint32_t)d->nr >= 0x40000000u)
+		return ENOSYS_RET;
+	for (size_t i = 0; i < n; i++) {
+		if (t[i].nr != d->nr) continue;
+		int hit = t[i].n_preds == 0;
+		for (int j = 0; j < t[i].n_preds; j++) {
+			const tawcroot_trap_pred *p = &t[i].preds[j];
+			uint32_t v = (uint32_t)d->args[p->arg];
+			if (p->op == TAWC_TRAP_ARG_GE ? v >= p->k : v == p->k)
+				hit = 1;
+		}
+		if (!hit) return SECCOMP_RET_ALLOW;
+		return d->instruction_pointer == stub ? SECCOMP_RET_ALLOW
+						      : SECCOMP_RET_TRAP;
+	}
+	return SECCOMP_RET_ALLOW;
 }
 
-/* Use the build-target arch's audit constant for inputs that should
- * pass the arch gate. */
-#if defined(__x86_64__)
-#  define TEST_AUDIT_ARCH AUDIT_ARCH_X86_64
-#  define WRONG_AUDIT_ARCH AUDIT_ARCH_AARCH64
-#elif defined(__aarch64__)
-#  define TEST_AUDIT_ARCH AUDIT_ARCH_AARCH64
-#  define WRONG_AUDIT_ARCH AUDIT_ARCH_X86_64
-#else
-#  error "unsupported test arch"
-#endif
+#define STUB 0x40006789abcdef00ULL
 
-#define STUB_ADDR  0x40006789abcdef00ULL
-#define OUT_OF_STUB 0x4000000000001000ULL
+static struct sock_filter g_prog[BPF_MAXINSNS];
 
-/* ---------------- prologue: arch + IP allowlist ---------------- */
-
-test(filter_wrong_arch_returns_kill_process)
+static long build(const struct tawcroot_trap *t, size_t n, uint32_t arch)
 {
-	int traps[] = { 1 };
-	struct test_seccomp_data d = {
-		.nr = 99, .arch = WRONG_AUDIT_ARCH,
-		.instruction_pointer = OUT_OF_STUB,
+	return tawcroot_build_filter(g_prog, BPF_MAXINSNS, t, n, STUB, arch);
+}
+
+/* The production trap set, as filter.c assembles it. */
+static size_t real_traps(struct tawcroot_trap *out, size_t cap)
+{
+	tawcroot_dispatch_init();
+	int nrs[TAWCROOT_DISPATCH_MAX];
+	size_t n = tawcroot_dispatch_trap_list(nrs, TAWCROOT_DISPATCH_MAX);
+	for (size_t i = 0; i < n && i < cap; i++)
+		tawcroot_dispatch_trap(nrs[i], &out[i]);
+	return n;
+}
+
+static const uint64_t IPS[] = {
+	STUB, STUB + 2, STUB - 4, (STUB & 0xffffffffu) | (1ULL << 40),
+	STUB & 0xffffffff00000000ULL,
+};
+static const uint64_t ARGS[] = { 0, 7, 17, 999, 1000, 1001, 0xffffffffu,
+				 0x100000000ULL | 1000 };
+
+/* Every registered nr and its neighbours, each IP, each argument shape,
+ * both arches' prologues: program == reference. */
+test(filter_matches_policy_for_registered_set)
+{
+	static struct tawcroot_trap t[TAWCROOT_DISPATCH_MAX];
+	size_t n = real_traps(t, TAWCROOT_DISPATCH_MAX);
+	test_true(n > 50);
+
+	const uint32_t arches[] = { AUDIT_ARCH_X86_64, AUDIT_ARCH_AARCH64 };
+	long mismatches = 0, checked = 0;
+	for (size_t a = 0; a < 2; a++) {
+		long len = build(t, n, arches[a]);
+		test_true(len > 0);
+		for (size_t i = 0; i < n; i++) {
+			for (int dn = -1; dn <= 1; dn++) {
+				struct seccomp_data d = {
+					.nr = t[i].nr + dn, .arch = arches[a],
+				};
+				for (size_t ip = 0; ip < sizeof IPS / 8; ip++)
+				for (size_t g = 0; g < sizeof ARGS / 8; g++)
+				for (int k = 0; k < 6; k++) {
+					d.instruction_pointer = IPS[ip];
+					memset(d.args, 0, sizeof d.args);
+					d.args[k] = ARGS[g];
+					uint32_t want = reference(t, n, STUB,
+								  arches[a], &d);
+					uint32_t got = run(g_prog, (size_t)len,
+							   &d, 0, 0);
+					mismatches += want != got;
+					checked++;
+				}
+			}
+		}
+	}
+	test_int_eq(mismatches, 0);
+	test_true(checked > 10000);
+}
+
+/* What the kernel's action cache needs: every untrapped nr reaches
+ * ALLOW having loaded only arch and nr; a trapped one never does.
+ * Also bounds the walk for kernels without the cache. */
+test(filter_untrapped_numbers_are_constant_allow)
+{
+	static struct tawcroot_trap t[TAWCROOT_DISPATCH_MAX];
+	size_t n = real_traps(t, TAWCROOT_DISPATCH_MAX);
+	long len = build(t, n, AUDIT_ARCH_X86_64);
+	test_true(len > 0);
+
+	int max_untrapped = 0, max_trapped = 0;
+	for (int nr = 0; nr < TAWCROOT_DISPATCH_MAX; nr++) {
+		struct seccomp_data d = { .nr = nr, .arch = AUDIT_ARCH_X86_64,
+					  .instruction_pointer = STUB + 2 };
+		int steps = 0, other = 0;
+		uint32_t r = run(g_prog, (size_t)len, &d, &steps, &other);
+		int trapped = tawcroot_dispatch_get(nr) != NULL;
+		if (!trapped) {
+			test_int_eq(r, SECCOMP_RET_ALLOW);
+			test_int_eq(other, 0);
+			if (steps > max_untrapped) max_untrapped = steps;
+		} else {
+			test_int_eq(other, 1);
+			if (steps > max_trapped) max_trapped = steps;
+		}
+	}
+	printf("    %zu traps, %ld insns; worst path untrapped %d, trapped %d\n",
+	       n, len, max_untrapped, max_trapped);
+	test_true(max_untrapped <= 24);
+	test_true(max_trapped <= 64);
+}
+
+/* Spot-check the registered predicates themselves. */
+test(filter_registered_predicates)
+{
+	static struct tawcroot_trap t[TAWCROOT_DISPATCH_MAX];
+	size_t n = real_traps(t, TAWCROOT_DISPATCH_MAX);
+	long len = build(t, n, AUDIT_ARCH_X86_64);
+	struct seccomp_data d = { .arch = AUDIT_ARCH_X86_64,
+				  .instruction_pointer = STUB + 2 };
+	d.nr = TAWC_SYS_close;
+	d.args[0] = 999;
+	test_int_eq(run(g_prog, (size_t)len, &d, 0, 0), SECCOMP_RET_ALLOW);
+	d.args[0] = 1000;
+	test_int_eq(run(g_prog, (size_t)len, &d, 0, 0), SECCOMP_RET_TRAP);
+	d.nr = TAWC_SYS_getsockopt;
+	d.args[1] = 1;   /* SOL_SOCKET */
+	d.args[2] = 4;   /* SO_ERROR */
+	test_int_eq(run(g_prog, (size_t)len, &d, 0, 0), SECCOMP_RET_ALLOW);
+	d.args[2] = 17;  /* SO_PEERCRED */
+	test_int_eq(run(g_prog, (size_t)len, &d, 0, 0), SECCOMP_RET_TRAP);
+}
+
+test(filter_x32_numbers_are_enosys)
+{
+	struct tawcroot_trap t[] = { { .nr = TAWC_SYS_openat } };
+	struct seccomp_data d = {
+		.nr = 0x40000000 | TAWC_SYS_openat, .arch = AUDIT_ARCH_X86_64,
+		.instruction_pointer = STUB + 2,
 	};
-	test_int_eq(build_and_run(traps, 1, STUB_ADDR, 0, TEST_AUDIT_ARCH, &d),
+	long len = build(t, 1, AUDIT_ARCH_X86_64);
+	test_int_eq(run(g_prog, (size_t)len, &d, 0, 0), ENOSYS_RET);
+	d.nr = -1;
+	test_int_eq(run(g_prog, (size_t)len, &d, 0, 0), ENOSYS_RET);
+	/* arm64 has no such ABI: nothing to catch. */
+	len = build(t, 1, AUDIT_ARCH_AARCH64);
+	d.arch = AUDIT_ARCH_AARCH64;
+	d.nr = 0x40000000 | TAWC_SYS_openat;
+	test_int_eq(run(g_prog, (size_t)len, &d, 0, 0), SECCOMP_RET_ALLOW);
+}
+
+test(filter_predicates)
+{
+	struct tawcroot_trap t[] = {
+		{ .nr = 3, .n_preds = 1,
+		  .preds = { { TAWC_TRAP_ARG_GE, 0, 1000 } } },
+		{ .nr = 55, .n_preds = 2,
+		  .preds = { { TAWC_TRAP_ARG_EQ, 2, 17 },
+			     { TAWC_TRAP_ARG_EQ, 1, 4 } } },
+	};
+	long len = build(t, 2, AUDIT_ARCH_X86_64);
+	struct seccomp_data d = { .nr = 3, .arch = AUDIT_ARCH_X86_64,
+				  .instruction_pointer = STUB + 2 };
+	const struct { int nr; int arg; uint64_t v; uint32_t want; } T[] = {
+		{ 3, 0, 999, SECCOMP_RET_ALLOW },
+		{ 3, 0, 1000, SECCOMP_RET_TRAP },
+		{ 3, 0, 0xffffffffu, SECCOMP_RET_TRAP },
+		/* Only the low word counts, as for the kernel's int fd. */
+		{ 3, 0, 0x100000000ULL | 5, SECCOMP_RET_ALLOW },
+		{ 55, 2, 17, SECCOMP_RET_TRAP },
+		{ 55, 1, 4, SECCOMP_RET_TRAP },
+		{ 55, 2, 4, SECCOMP_RET_ALLOW },
+		{ 55, 0, 17, SECCOMP_RET_ALLOW },
+	};
+	for (size_t i = 0; i < sizeof T / sizeof T[0]; i++) {
+		d.nr = T[i].nr;
+		memset(d.args, 0, sizeof d.args);
+		d.args[T[i].arg] = T[i].v;
+		test_int_eq(run(g_prog, (size_t)len, &d, 0, 0), T[i].want);
+	}
+	/* From the stub every trap is allowed. */
+	d.instruction_pointer = STUB;
+	test_int_eq(run(g_prog, (size_t)len, &d, 0, 0), SECCOMP_RET_ALLOW);
+}
+
+test(filter_wrong_arch_is_kill)
+{
+	struct tawcroot_trap t[] = { { .nr = 1 } };
+	long len = build(t, 1, AUDIT_ARCH_X86_64);
+	struct seccomp_data d = { .nr = 99, .arch = AUDIT_ARCH_I386 };
+	test_int_eq(run(g_prog, (size_t)len, &d, 0, 0),
 		    SECCOMP_RET_KILL_PROCESS);
 }
 
-test(filter_stub_ip_allows_any_trapped_nr)
+/* Far more traps than any jt/jf could span: BPF_JA carries the long
+ * jumps, and every listed nr still traps. */
+test(filter_large_trap_set)
 {
-	/* Even a syscall in the trap set is ALLOWed when issued from
-	 * the stub. This is the IP-allowlist contract that the SIGSYS
-	 * handler depends on to issue host syscalls without re-entering
-	 * itself. */
-	int traps[] = { 99 };
-	struct test_seccomp_data d = {
-		.nr = 99, .arch = TEST_AUDIT_ARCH,
-		.instruction_pointer = STUB_ADDR,
-	};
-	test_int_eq(build_and_run(traps, 1, STUB_ADDR, 0, TEST_AUDIT_ARCH, &d),
-		    SECCOMP_RET_ALLOW);
+	static struct tawcroot_trap t[1000];
+	for (int i = 0; i < 1000; i++)
+		t[i] = (struct tawcroot_trap){ .nr = 3 * i };
+	long len = build(t, 1000, AUDIT_ARCH_AARCH64);
+	test_true(len > 0 && len < BPF_MAXINSNS);
+	for (int nr = 0; nr < 3000; nr++) {
+		struct seccomp_data d = { .nr = nr, .arch = AUDIT_ARCH_AARCH64,
+					  .instruction_pointer = STUB + 4 };
+		uint32_t want = nr % 3 ? SECCOMP_RET_ALLOW : SECCOMP_RET_TRAP;
+		test_int_eq(run(g_prog, (size_t)len, &d, 0, 0), want);
+	}
 }
 
-test(filter_allowlist_compares_full_64bit)
+test(filter_builder_rejects_bad_input)
 {
-	/* IP differs in the HIGH 32 bits only — must NOT match the stub
-	 * allowlist. A regression that only compared the low half would
-	 * accept any address with the same low-32 bits as the stub. */
-	int traps[] = { 99 };
-	struct test_seccomp_data d = {
-		.nr = 99, .arch = TEST_AUDIT_ARCH,
-		.instruction_pointer = (STUB_ADDR & 0xffffffffULL) | 0x1234567800000000ULL,
+	struct tawcroot_trap unsorted[] = { { .nr = 5 }, { .nr = 5 } };
+	test_int_eq(build(unsorted, 2, AUDIT_ARCH_X86_64), -22);
+	struct tawcroot_trap bad_arg[] = {
+		{ .nr = 1, .n_preds = 1, .preds = { { TAWC_TRAP_ARG_EQ, 6, 0 } } },
 	};
-	test_int_eq(build_and_run(traps, 1, STUB_ADDR, 0, TEST_AUDIT_ARCH, &d),
-		    SECCOMP_RET_TRAP);
+	test_int_eq(build(bad_arg, 1, AUDIT_ARCH_X86_64), -22);
+	struct tawcroot_trap one[] = { { .nr = 1 } };
+	struct sock_filter tiny[4];
+	test_int_eq(tawcroot_build_filter(tiny, 4, one, 1, STUB,
+					  AUDIT_ARCH_X86_64), -7);
+	static struct tawcroot_trap many[3000];
+	for (int i = 0; i < 3000; i++) many[i] = (struct tawcroot_trap){ .nr = i };
+	test_int_eq(build(many, 3000, AUDIT_ARCH_X86_64), -7);
 }
 
-/* ---------------- trap-list dispatch ---------------- */
-
-test(filter_traps_listed_nr)
+/* ioctl traps exactly for the handler's commands (low word only, like
+ * the kernel's unsigned int cmd), and narrowing it changed nothing
+ * for any other syscall: same verdicts as with ioctl unconditional. */
+test(filter_ioctl_traps_only_handled_cmds)
 {
-	int traps[] = { 100, 200, 300 };
-	struct test_seccomp_data d = {
-		.nr = 200, .arch = TEST_AUDIT_ARCH,
-		.instruction_pointer = OUT_OF_STUB,
-	};
-	test_int_eq(build_and_run(traps, 3, STUB_ADDR, 0, TEST_AUDIT_ARCH, &d),
-		    SECCOMP_RET_TRAP);
-}
+	static struct tawcroot_trap t[TAWCROOT_DISPATCH_MAX];
+	static struct tawcroot_trap old[TAWCROOT_DISPATCH_MAX];
+	static struct sock_filter old_prog[BPF_MAXINSNS];
+	size_t n = real_traps(t, TAWCROOT_DISPATCH_MAX);
+	memcpy(old, t, sizeof t);
+	for (size_t i = 0; i < n; i++)
+		if (old[i].nr == TAWC_SYS_ioctl) old[i].n_preds = 0;
+	static const uint32_t cmds[] = { TAWC_IOCTL_TRAPPED_CMDS };
+	size_t nc = sizeof cmds / sizeof cmds[0];
 
-test(filter_allows_unlisted_nr)
-{
-	int traps[] = { 100, 200, 300 };
-	struct test_seccomp_data d = {
-		.nr = 250, .arch = TEST_AUDIT_ARCH,
-		.instruction_pointer = OUT_OF_STUB,
-	};
-	test_int_eq(build_and_run(traps, 3, STUB_ADDR, 0, TEST_AUDIT_ARCH, &d),
-		    SECCOMP_RET_ALLOW);
-}
+	const uint32_t arches[] = { AUDIT_ARCH_X86_64, AUDIT_ARCH_AARCH64 };
+	for (size_t a = 0; a < 2; a++) {
+		long len = build(t, n, arches[a]);
+		long olen = tawcroot_build_filter(old_prog, BPF_MAXINSNS, old,
+						  n, STUB, arches[a]);
+		test_true(len > 0 && olen > 0);
+		struct seccomp_data d = { .arch = arches[a],
+					  .instruction_pointer = STUB + 2 };
 
-test(filter_traps_first_and_last_nr)
-{
-	/* Catches off-by-one at either end of the iteration. */
-	int traps[] = { 100, 200, 300 };
-	struct test_seccomp_data d = {
-		.nr = 100, .arch = TEST_AUDIT_ARCH,
-		.instruction_pointer = OUT_OF_STUB,
-	};
-	test_int_eq(build_and_run(traps, 3, STUB_ADDR, 0, TEST_AUDIT_ARCH, &d),
-		    SECCOMP_RET_TRAP);
-	d.nr = 300;
-	test_int_eq(build_and_run(traps, 3, STUB_ADDR, 0, TEST_AUDIT_ARCH, &d),
-		    SECCOMP_RET_TRAP);
-}
+		/* The cmd table, with junk in the high word. */
+		d.nr = TAWC_SYS_ioctl;
+		long hits = 0;
+		for (uint64_t hi = 0; hi < 2; hi++)
+		for (uint32_t c = 0x5400; c < 0x8a00; c++) {
+			d.args[1] = hi << 32 | c;
+			int listed = 0;
+			for (size_t k = 0; k < nc; k++) listed |= cmds[k] == c;
+			uint32_t r = run(g_prog, (size_t)len, &d, 0, 0);
+			uint32_t want = listed ? SECCOMP_RET_TRAP
+					       : SECCOMP_RET_ALLOW;
+			test_int_eq(r, want);
+			hits += listed;
+		}
+		for (size_t k = 0; k < nc; k++) {
+			d.args[1] = cmds[k];
+			test_int_eq(run(g_prog, (size_t)len, &d, 0, 0),
+				    SECCOMP_RET_TRAP);
+			int next_listed = 0;
+			for (size_t j = 0; j < nc; j++)
+				next_listed |= cmds[j] == cmds[k] + 1;
+			if (next_listed) continue;
+			d.args[1] = (uint64_t)cmds[k] + 1;
+			test_int_eq(run(g_prog, (size_t)len, &d, 0, 0),
+				    SECCOMP_RET_ALLOW);
+		}
+		/* Every listed cmd below 0x8a00 was seen, high word 0 and 1. */
+		test_int_eq(hits, 2 * 7);
+		d.instruction_pointer = STUB;
+		d.args[1] = cmds[0];
+		test_int_eq(run(g_prog, (size_t)len, &d, 0, 0),
+			    SECCOMP_RET_ALLOW);
 
-test(filter_no_traps_default_allows)
-{
-	struct test_seccomp_data d = {
-		.nr = 0, .arch = TEST_AUDIT_ARCH,
-		.instruction_pointer = OUT_OF_STUB,
-	};
-	test_int_eq(build_and_run(NULL, 0, STUB_ADDR, 0, TEST_AUDIT_ARCH, &d),
-		    SECCOMP_RET_ALLOW);
-}
-
-/* ---------------- close fast path ---------------- */
-
-test(filter_close_with_unreserved_fd_allows)
-{
-	/* The pacman/gpgme closefrom dance: close(fd) for fd not in our
-	 * reserved range must ALLOW inline (no SIGSYS round-trip). */
-	int traps[] = { TAWC_SYS_close };
-	struct test_seccomp_data d = {
-		.nr = TAWC_SYS_close, .arch = TEST_AUDIT_ARCH,
-		.instruction_pointer = OUT_OF_STUB,
-		.args = { 7, 0, 0, 0, 0, 0 },   /* fd 7 — kernel-allocated */
-	};
-	test_int_eq(build_and_run(traps, 1, STUB_ADDR, 1000,
-				  TEST_AUDIT_ARCH, &d),
-		    SECCOMP_RET_ALLOW);
-}
-
-test(filter_close_with_reserved_fd_traps)
-{
-	int traps[] = { TAWC_SYS_close };
-	struct test_seccomp_data d = {
-		.nr = TAWC_SYS_close, .arch = TEST_AUDIT_ARCH,
-		.instruction_pointer = OUT_OF_STUB,
-		.args = { 1001, 0, 0, 0, 0, 0 },  /* above the floor */
-	};
-	test_int_eq(build_and_run(traps, 1, STUB_ADDR, 1000,
-				  TEST_AUDIT_ARCH, &d),
-		    SECCOMP_RET_TRAP);
-
-	/* Exactly at the floor (JGE is inclusive) and far above — both
-	 * trap. The far-above case is the key win over the old per-fd
-	 * list: a runtime-reserved fd (shm/chroot) the filter never saw
-	 * at install time is still covered by the range. */
-	d.args[0] = 1000;
-	test_int_eq(build_and_run(traps, 1, STUB_ADDR, 1000,
-				  TEST_AUDIT_ARCH, &d),
-		    SECCOMP_RET_TRAP);
-	d.args[0] = 1000000;
-	test_int_eq(build_and_run(traps, 1, STUB_ADDR, 1000,
-				  TEST_AUDIT_ARCH, &d),
-		    SECCOMP_RET_TRAP);
-
-	/* Just below the floor — ALLOW inline (the closefrom fast path). */
-	d.args[0] = 999;
-	test_int_eq(build_and_run(traps, 1, STUB_ADDR, 1000,
-				  TEST_AUDIT_ARCH, &d),
-		    SECCOMP_RET_ALLOW);
-}
-
-test(filter_close_block_does_not_eat_following_traps)
-{
-	/* The not-close jf skip must land AFTER the close block's tail
-	 * `LD nr` (so A holds nr again), making the following trap_nr's
-	 * JEQ compare against nr, not args[0]. If the skip landed inside
-	 * the block (post-`LD args[0]`), the close fd value would leak
-	 * into the next comparison and (mis)match a trap_nr
-	 * coincidentally equal to a reserved fd. Drive that exact
-	 * collision: reserved fd 200 + a follow-up trap_nr 200 — the
-	 * close-block ALLOW for fd 7 must not cause nr 200 to fall
-	 * through to ALLOW. */
-	int traps[] = { TAWC_SYS_close, 200 };
-	struct test_seccomp_data d = {
-		.nr = 200, .arch = TEST_AUDIT_ARCH,
-		.instruction_pointer = OUT_OF_STUB,
-		.args = { 7, 0, 0, 0, 0, 0 },
-	};
-	test_int_eq(build_and_run(traps, 2, STUB_ADDR, 1000,
-				  TEST_AUDIT_ARCH, &d),
-		    SECCOMP_RET_TRAP);
-}
-
-test(filter_close_with_zero_floor_falls_through_to_default)
-{
-	/* floor 0 disables the fast path: close is treated like any normal
-	 * trapped NR (TRAPs unconditionally). Production only passes 0 when
-	 * nothing is reserved yet, which never happens after rootfs_fd is
-	 * reserved pre-install. */
-	int traps[] = { TAWC_SYS_close };
-	struct test_seccomp_data d = {
-		.nr = TAWC_SYS_close, .arch = TEST_AUDIT_ARCH,
-		.instruction_pointer = OUT_OF_STUB,
-		.args = { 7, 0, 0, 0, 0, 0 },
-	};
-	test_int_eq(build_and_run(traps, 1, STUB_ADDR, 0,
-				  TEST_AUDIT_ARCH, &d),
-		    SECCOMP_RET_TRAP);
-}
-
-/* ---------------- mixed: realistic-ish trap set ---------------- */
-
-test(filter_mixed_set_each_nr_routes_correctly)
-{
-	int traps[] = {
-		TAWC_SYS_openat,
-		TAWC_SYS_close,
-		TAWC_SYS_fstatat,
-		TAWC_SYS_readlinkat,
-	};
-
-	struct test_seccomp_data d = {
-		.arch = TEST_AUDIT_ARCH,
-		.instruction_pointer = OUT_OF_STUB,
-	};
-
-	d.nr = TAWC_SYS_openat;
-	test_int_eq(build_and_run(traps, 4, STUB_ADDR, 1000,
-				  TEST_AUDIT_ARCH, &d),
-		    SECCOMP_RET_TRAP);
-
-	d.nr = TAWC_SYS_close;
-	d.args[0] = 7;
-	test_int_eq(build_and_run(traps, 4, STUB_ADDR, 1000,
-				  TEST_AUDIT_ARCH, &d),
-		    SECCOMP_RET_ALLOW);
-	d.args[0] = 1000;
-	test_int_eq(build_and_run(traps, 4, STUB_ADDR, 1000,
-				  TEST_AUDIT_ARCH, &d),
-		    SECCOMP_RET_TRAP);
-
-	d.nr = TAWC_SYS_fstatat;
-	d.args[0] = 0;
-	test_int_eq(build_and_run(traps, 4, STUB_ADDR, 1000,
-				  TEST_AUDIT_ARCH, &d),
-		    SECCOMP_RET_TRAP);
-
-	d.nr = TAWC_SYS_readlinkat;
-	test_int_eq(build_and_run(traps, 4, STUB_ADDR, 1000,
-				  TEST_AUDIT_ARCH, &d),
-		    SECCOMP_RET_TRAP);
-
-	/* Untrapped NR that's adjacent to a trapped one — catches a
-	 * different-by-one bug. */
-	d.nr = TAWC_SYS_openat + 1;
-	test_int_eq(build_and_run(traps, 4, STUB_ADDR, 1000,
-				  TEST_AUDIT_ARCH, &d),
-		    SECCOMP_RET_ALLOW);
-}
-
-/* ---------------- builder-side validation ---------------- */
-
-test(filter_too_many_traps_is_e2big)
-{
-	/* The builder caps n_traps at 1900 (each trap_nr is two
-	 * instructions, plus prologue and tail; 4096 BPF_MAXINSNS). */
-	struct sock_filter prog[4];   /* deliberately tiny */
-	long rv = tawcroot_build_filter(prog, 4, NULL, 9999,
-					STUB_ADDR, 0, TEST_AUDIT_ARCH);
-	test_int_eq(rv, -7);  /* E2BIG */
-}
-
-test(filter_capacity_overflow_is_e2big)
-{
-	/* prog_cap of 1 is not enough for the 11-instruction prologue. */
-	int traps[] = { 100 };
-	struct sock_filter prog[1];
-	long rv = tawcroot_build_filter(prog, 1, traps, 1,
-					STUB_ADDR, 0, TEST_AUDIT_ARCH);
-	test_int_eq(rv, -7);
-}
-
-test(filter_close_range_block_is_fixed_size)
-{
-	/* The range-compare close block is a fixed 6 instructions
-	 * regardless of how many fds are reserved, so the old per-fd u8
-	 * jump-offset overflow can't happen. Confirm a huge floor value
-	 * still builds (no list to encode) and traps a matching close. */
-	int traps[] = { TAWC_SYS_close };
-	struct test_seccomp_data d = {
-		.nr = TAWC_SYS_close, .arch = TEST_AUDIT_ARCH,
-		.instruction_pointer = OUT_OF_STUB,
-		.args = { 2000000000, 0, 0, 0, 0, 0 },
-	};
-	test_int_eq(build_and_run(traps, 1, STUB_ADDR, 1000,
-				  TEST_AUDIT_ARCH, &d),
-		    SECCOMP_RET_TRAP);
+		long diff = 0;
+		for (int nr = -2; nr < TAWCROOT_DISPATCH_MAX; nr++) {
+			if (nr == TAWC_SYS_ioctl) continue;
+			for (size_t ip = 0; ip < sizeof IPS / 8; ip++)
+			for (size_t g = 0; g < sizeof ARGS / 8; g++)
+			for (int k = 0; k < 6; k++) {
+				struct seccomp_data e = {
+					.nr = nr, .arch = arches[a],
+					.instruction_pointer = IPS[ip],
+				};
+				e.args[k] = ARGS[g];
+				diff += run(g_prog, (size_t)len, &e, 0, 0) !=
+					run(old_prog, (size_t)olen, &e, 0, 0);
+			}
+		}
+		test_int_eq(diff, 0);
+	}
 }

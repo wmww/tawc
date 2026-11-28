@@ -8,10 +8,9 @@
  * pauses its whole session) and Chromium's address tracker.
  *
  * When a one-time probe shows the kernel denies the bind, socket() for
- * NETLINK_ROUTE returns a stub instead: an AF_UNIX datagram socket
- * bound to an abstract name carrying TAWC_RTNL_TAG, so later syscalls
- * recognize it without fd bookkeeping (like the uevent stub in
- * syscalls_socket.c). bind/connect on the stub succeed; getsockname
+ * NETLINK_ROUTE returns a stub instead (tawcroot_stub_open, shared with
+ * the uevent stub in syscalls_socket.c). bind/connect on the stub
+ * succeed; getsockname
  * reports a sockaddr_nl. Sends on it fail natively (ENOTCONN / EINVAL),
  * and only then does syscalls_socket.c hand the datagram here:
  *
@@ -23,11 +22,22 @@
  *     IFLA_ADDRESS: Android hides MAC addresses from apps.
  *
  * Replies are queued before the send returns, so the guest's untrapped
- * recv/recvmsg/poll/epoll read them natively. They come from a writer
- * bound to a 10-byte abstract name that reads back as a sockaddr_nl
- * with nl_pid == 0 and nl_groups == 0 and the right length: glibc and
- * iproute2 drop replies whose source nl_pid isn't the kernel's, libmnl
- * checks msg_namelen. Only nl_family reads AF_UNIX.
+ * recv/recvmsg/poll/epoll read them natively, in datagrams of at most
+ * OUT_DGRAM. They come from a writer bound to a 10-byte abstract name
+ * that reads back as a sockaddr_nl with nl_pid == 0 and nl_groups == 0
+ * and the right length: glibc and iproute2 drop replies whose source
+ * nl_pid isn't the kernel's, libmnl checks msg_namelen. Only nl_family
+ * reads AF_UNIX.
+ *
+ * The stub is connect()ed to the writer: the kernel exempts a sender
+ * from the receiver's datagram queue limit (net.unix.max_dgram_qlen,
+ * 10 before Linux 6.5) when the receiver is connected to it, so a
+ * reply is bounded only by the writer's send buffer. Reconnecting a
+ * dgram socket drops its queue, so the writer lives for the process
+ * image (one per process, shared by its stubs and inherited by fork),
+ * and is SHUT_RD so a guest's native send() on the stub still fails
+ * (EPIPE). Only an exec, or a guest closing the writer's fd, makes a
+ * stub reconnect and lose unread replies.
  *
  * Not emulated: multicast groups (a stub never reports link/address
  * changes, like a network that never changes), SOL_NETLINK setsockopts
@@ -80,16 +90,15 @@
 #define TAWC_ENODEV   (-19)
 #define TAWC_EMSGSIZE (-90)
 
-#define TAWC_RTNL_TAG "tawcroot-rtnl."
-
 /* Scratch: guest request, kernel reply, outgoing datagram. Mapped per
- * call — the handler stack is a few KiB and this path is rare. */
+ * call — the handler stack is a few KiB and this path is rare. A kernel
+ * message past OUT_CAP is posted alone, straight from the reply. */
 #define REQ_CAP   (32 * 1024)
 #define RECV_CAP  (64 * 1024)
 #define OUT_CAP   (32 * 1024)
 #define SCRATCH_SIZE (REQ_CAP + RECV_CAP + OUT_CAP)
 
-/* Datagram size for synthesized replies. The kernel's own dump skbs
+/* Datagram size for replies to the guest. The kernel's own dump skbs
  * are ~NLMSG_GOODSIZE (a page minus overhead); staying under that keeps
  * 4 KiB reader buffers (glibc's) from seeing MSG_TRUNC. */
 #define OUT_DGRAM 3584
@@ -120,7 +129,7 @@ struct ifreq_m {
 };
 
 struct ctx {
-	int            w;       /* writer socket */
+	int            w;       /* the process's writer socket */
 	struct un_addr dst;     /* the stub's address */
 	long           dst_len;
 	uint32_t       port;
@@ -132,14 +141,19 @@ struct ctx {
 	long           err;     /* first queueing failure */
 };
 
-int tawcroot_rtnl_is_stub_name(const void *addr, long len)
+int tawcroot_stub_name_is(const char *tag, const void *addr, long len)
 {
 	const struct un_addr *un = addr;
-	size_t tag = sizeof(TAWC_RTNL_TAG) - 1;
-	if (un->fam != AF_UNIX_FAM) return 0;
-	if (len < (long)(sizeof(uint16_t) + 1 + tag)) return 0;
-	if (un->path[0] != '\0') return 0;
-	return memcmp(un->path + 1, TAWC_RTNL_TAG, tag) == 0;
+	if (un->fam != AF_UNIX_FAM || un->path[0] != '\0') return 0;
+	const char *tags[2] = { tag ? tag : TAWC_STUB_RTNL,
+				tag ? 0 : TAWC_STUB_UEVENT };
+	for (int i = 0; i < 2 && tags[i]; i++) {
+		size_t n = strlen(tags[i]);
+		if (len >= (long)(sizeof(uint16_t) + 1 + n) &&
+		    memcmp(un->path + 1, tags[i], n) == 0)
+			return 1;
+	}
+	return 0;
 }
 
 static long sock_name(int fd, struct un_addr *un)
@@ -151,11 +165,47 @@ static long sock_name(int fd, struct un_addr *un)
 	return rv < 0 ? rv : (long)len;
 }
 
-int tawcroot_rtnl_is_stub(int fd)
+int tawcroot_stub_fd_is(const char *tag, int fd)
 {
 	struct un_addr un;
 	long len = sock_name(fd, &un);
-	return len > 0 && tawcroot_rtnl_is_stub_name(&un, len);
+	return len > 0 && tawcroot_stub_name_is(tag, &un, len);
+}
+
+long tawcroot_stub_open(const char *tag, long type)
+{
+	long s = TAWC_RAW(TAWC_SYS_socket, AF_UNIX_FAM,
+			  (type & ~0xfL) | SOCK_DGRAM_T, 0, 0, 0, 0);
+	if (s < 0) return s;
+
+	/* Unique per socket: the counter is per process (a fork inherits
+	 * it, the pid keeps children apart); a collision retries. */
+	static unsigned long seq;
+	unsigned long parts[2] = { (unsigned long)tawc_getpid(), 0 };
+	long e = TAWC_EADDRINUSE;
+	for (int attempt = 0; attempt < 64 && e == TAWC_EADDRINUSE;
+	     attempt++) {
+		struct un_addr un;
+		memset(&un, 0, sizeof un);
+		un.fam = AF_UNIX_FAM;
+		size_t pos = 1;
+		for (size_t i = 0; tag[i]; i++) un.path[pos++] = tag[i];
+		parts[1] = __atomic_fetch_add(&seq, 1, __ATOMIC_RELAXED);
+		for (int p = 0; p < 2; p++) {
+			if (p) un.path[pos++] = '.';
+			int n = tawc_long_to_str(un.path + pos,
+						 sizeof un.path - pos,
+						 (long)parts[p]);
+			pos += (size_t)n;
+		}
+		e = TAWC_RAW(TAWC_SYS_bind, s, (long)&un,
+			     (long)(sizeof(uint16_t) + pos), 0, 0, 0);
+	}
+	if (e < 0) {
+		tawc_close((int)s);
+		return e;
+	}
+	return s;
 }
 
 unsigned int tawcroot_rtnl_port_id(void)
@@ -163,31 +213,32 @@ unsigned int tawcroot_rtnl_port_id(void)
 	return (unsigned int)tawc_getpid();
 }
 
-/* "\0tawcroot-rtnl.<pid>.<seq>"; returns the addrlen. */
-static long stub_addr(struct un_addr *un, unsigned long pid,
-		      unsigned long seq)
+/* Writer for reply datagrams. Its abstract name is "\0<x>" plus eight
+ * NULs: read back as a sockaddr_nl, nl_pid and nl_groups are 0 (the
+ * kernel) and the length is 12. <x> keeps the writers of concurrent
+ * process images apart, so only 255 can exist per network namespace.
+ * g_writer is fd | x << 32, or -1. */
+#define WRITER_NAME_LEN (sizeof(uint16_t) + 10)
+static long g_writer = -1;
+
+static void writer_name(struct un_addr *un, unsigned x)
 {
 	memset(un, 0, sizeof *un);
 	un->fam = AF_UNIX_FAM;
-	size_t pos = 1;
-	const char *tag = TAWC_RTNL_TAG;
-	for (size_t i = 0; tag[i]; i++) un->path[pos++] = tag[i];
-	unsigned long parts[2] = { pid, seq };
-	for (int p = 0; p < 2; p++) {
-		char tmp[21];
-		int n = 0;
-		unsigned long v = parts[p];
-		do { tmp[n++] = (char)('0' + v % 10); v /= 10; } while (v);
-		while (n) un->path[pos++] = tmp[--n];
-		if (p == 0) un->path[pos++] = '.';
-	}
-	return (long)(sizeof(uint16_t) + pos);
+	un->path[1] = (char)x;
 }
 
-/* Writer for reply datagrams. Its abstract name is "\0<x>" plus eight
- * NULs: read back as a sockaddr_nl, nl_pid and nl_groups are 0 (the
- * kernel) and the length is 12. <x> only disambiguates concurrent
- * writers; each lives for one send. */
+/* `g` still names our writer: the guest may have closed the fd, reused
+ * its number, or this is a new image (an exec resets g_writer). */
+static int writer_ok(long g)
+{
+	if (g < 0) return 0;
+	struct un_addr un, want;
+	writer_name(&want, (unsigned)(g >> 32));
+	return sock_name((int)(uint32_t)g, &un) == (long)WRITER_NAME_LEN &&
+	       memcmp(&un, &want, WRITER_NAME_LEN) == 0;
+}
+
 static long open_writer(void)
 {
 	long w = TAWC_RAW(TAWC_SYS_socket, AF_UNIX_FAM,
@@ -196,19 +247,34 @@ static long open_writer(void)
 	int32_t sndbuf = 4 * 1024 * 1024;  /* clamped to wmem_max */
 	TAWC_RAW(TAWC_SYS_setsockopt, w, SOL_SOCKET_L, SO_SNDBUF_O,
 		 (long)&sndbuf, sizeof sndbuf, 0);
+	TAWC_RAW(TAWC_SYS_shutdown, w, 0 /* SHUT_RD */, 0, 0, 0, 0);
 	unsigned long base = (unsigned long)tawc_getpid();
 	for (unsigned long i = 0; i < 255; i++) {
+		unsigned x = (unsigned)((base + i) % 255 + 1);
 		struct un_addr un;
-		memset(&un, 0, sizeof un);
-		un.fam = AF_UNIX_FAM;
-		un.path[1] = (char)((base + i) % 255 + 1);
+		writer_name(&un, x);
 		long e = TAWC_RAW(TAWC_SYS_bind, w, (long)&un,
-				  (long)(sizeof(uint16_t) + 10), 0, 0, 0);
-		if (e == 0) return w;
+				  (long)WRITER_NAME_LEN, 0, 0, 0);
+		if (e == 0) return w | (long)x << 32;
 		if (e != TAWC_EADDRINUSE) break;
 	}
 	tawc_close((int)w);
 	return TAWC_ENOBUFS;
+}
+
+/* This image's writer, opened on first use. */
+static long get_writer(void)
+{
+	long g = __atomic_load_n(&g_writer, __ATOMIC_ACQUIRE);
+	if (writer_ok(g)) return g;
+	long n = open_writer();
+	if (n < 0) return n;
+	if (__atomic_compare_exchange_n(&g_writer, &g, n, 0, __ATOMIC_ACQ_REL,
+					__ATOMIC_ACQUIRE))
+		return n;
+	/* Another thread got there first. */
+	tawc_close((int)(uint32_t)n);
+	return writer_ok(g) ? g : TAWC_ENOBUFS;
 }
 
 static void post(struct ctx *c, const void *buf, size_t len)
@@ -517,13 +583,13 @@ static long relay(struct ctx *c, const struct nlmsghdr *req)
 	}
 	if (e < 0) return e;
 
-	flush(c);
+	/* The kernel's later dump datagrams grow to our recv size, far
+	 * past the page a reader like glibc's getifaddrs takes whole, so
+	 * replies are repacked at message boundaries (reserve()). */
 	for (;;) {
 		long n = priv_recv(c);
-		if (n < 0) return n;
-		if (n == 0) return 0;
+		if (n <= 0) return n;
 		int done = 0;
-		size_t keep = 0;
 		int left = (int)n;
 		for (struct nlmsghdr *h = (struct nlmsghdr *)c->rbuf;
 		     MSG_OK(h, left); h = NLMSG_NEXT(h, left)) {
@@ -535,12 +601,15 @@ static long relay(struct ctx *c, const struct nlmsghdr *req)
 			    *(const int32_t *)NLMSG_DATA(h) == 0)
 				continue;
 			h->nlmsg_pid = c->port;
-			size_t len = NLMSG_ALIGN(h->nlmsg_len);
-			if ((size_t)left < len) len = (size_t)left;
-			memmove(c->rbuf + keep, h, len);
-			keep += len;
+			if (NLMSG_ALIGN(h->nlmsg_len) > OUT_CAP) {
+				flush(c);
+				post(c, h, h->nlmsg_len);
+				continue;
+			}
+			struct nlmsghdr *o = reserve(c, h->nlmsg_len);
+			if (!o) return TAWC_ENOBUFS;
+			memcpy(o, h, h->nlmsg_len);
 		}
-		post(c, c->rbuf, keep);
 		if (done) return 0;
 	}
 }
@@ -551,7 +620,6 @@ long tawcroot_rtnl_send(int fd, const struct tawc_rtnl_iov *iov,
 	struct ctx c;
 	memset(&c, 0, sizeof c);
 	c.priv = -1;
-	c.w = -1;
 	c.dst_len = sock_name(fd, &c.dst);
 	if (c.dst_len < 0) return c.dst_len;
 	c.port = tawcroot_rtnl_port_id();
@@ -578,9 +646,17 @@ long tawcroot_rtnl_send(int fd, const struct tawc_rtnl_iov *iov,
 	}
 
 	if (ret == 0) {
-		long w = open_writer();
-		if (w < 0) ret = w;
-		else c.w = (int)w;
+		long g = get_writer();
+		if (g < 0) {
+			ret = g;
+		} else {
+			c.w = (int)(uint32_t)g;
+			/* A no-op when already connected to it. */
+			struct un_addr wn;
+			writer_name(&wn, (unsigned)(g >> 32));
+			ret = TAWC_RAW(TAWC_SYS_connect, fd, (long)&wn,
+				       (long)WRITER_NAME_LEN, 0, 0, 0);
+		}
 	}
 
 	if (ret == 0) {
@@ -598,7 +674,6 @@ long tawcroot_rtnl_send(int fd, const struct tawc_rtnl_iov *iov,
 	}
 
 	if (c.priv >= 0) tawc_close(c.priv);
-	if (c.w >= 0) tawc_close(c.w);
 	TAWC_RAW(TAWC_SYS_munmap, map, SCRATCH_SIZE, 0, 0, 0, 0);
 	return ret < 0 ? ret : (long)len;
 }
@@ -610,6 +685,8 @@ static int rtnl_mode;
 void tawcroot_rtnl_reset(void)
 {
 	__atomic_store_n(&rtnl_mode, 0, __ATOMIC_RELAXED);
+	long g = __atomic_exchange_n(&g_writer, -1, __ATOMIC_ACQ_REL);
+	if (writer_ok(g)) tawc_close((int)(uint32_t)g);
 }
 
 int tawcroot_rtnl_denied(void)
@@ -627,30 +704,4 @@ int tawcroot_rtnl_denied(void)
 	mode = (e == TAWC_EACCES || e == TAWC_EPERM) ? 1 : 2;
 	__atomic_store_n(&rtnl_mode, mode, __ATOMIC_RELAXED);
 	return mode == 1;
-}
-
-long tawcroot_rtnl_open_stub(long type)
-{
-	long base = type & 0xf;
-	if (base != SOCK_RAW_T && base != SOCK_DGRAM_T) return TAWC_EINVAL;
-	long s = TAWC_RAW(TAWC_SYS_socket, AF_UNIX_FAM,
-			  (type & ~0xfL) | SOCK_DGRAM_T, 0, 0, 0, 0);
-	if (s < 0) return s;
-
-	static unsigned long seq;
-	long pid = tawc_getpid();
-	long e = TAWC_EADDRINUSE;
-	for (int attempt = 0; attempt < 64 && e == TAWC_EADDRINUSE;
-	     attempt++) {
-		struct un_addr un;
-		long len = stub_addr(&un, (unsigned long)pid,
-				     __atomic_fetch_add(&seq, 1,
-							__ATOMIC_RELAXED));
-		e = TAWC_RAW(TAWC_SYS_bind, s, (long)&un, len, 0, 0, 0);
-	}
-	if (e < 0) {
-		tawc_close((int)s);
-		return e;
-	}
-	return s;
 }

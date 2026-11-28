@@ -18,7 +18,7 @@ FILES=256
 ROUNDS=3
 CC_BIN="${CC:-}"
 BENCH_BIN=""
-TAWCROOT_BIN="${TAWCROOT_BIN:-$REPO_DIR/build/tawcroot-host/tawcroot}"
+TAWCROOT_BIN="${TAWCROOT_BIN:-}"
 PROOT_BIN="${PROOT_BIN:-}"
 RUNSC_BIN="${RUNSC_BIN:-}"
 CHROOT_USE_SUDO=0
@@ -31,7 +31,7 @@ usage: tawcroot/perf/run-perf.sh --rootfs PATH [options]
 
 Options:
   --modes LIST          Comma list: native,tawcroot,proot,chroot,gvisor
-  --tawcroot PATH       tawcroot binary (default: build/tawcroot-host/tawcroot)
+  --tawcroot PATH       tawcroot binary (default: build a host one without UBSan)
   --proot PATH          proot binary (default: PATH lookup)
   --runsc PATH          runsc binary (default: PATH lookup)
   --bench-bin PATH      prebuilt tawcroot-perf binary for this architecture
@@ -279,6 +279,12 @@ validate_backend() {
     local backend="$1"
     case "$backend" in
         tawcroot)
+            if [[ -z "$TAWCROOT_BIN" ]]; then
+                # The test build is UBSan-instrumented; benchmark a clean one.
+                make -s --no-print-directory -C "$REPO_DIR/tawcroot" ABI=host UBSAN= \
+                    OUT="$WORK_ROOT/host" tawcroot || return 1
+                TAWCROOT_BIN="$WORK_ROOT/host/tawcroot"
+            fi
             TAWCROOT_BIN="$(abs_path "$TAWCROOT_BIN")"
             if [[ ! -x "$TAWCROOT_BIN" ]]; then
                 echo "SKIP: tawcroot binary not executable: $TAWCROOT_BIN" >&2

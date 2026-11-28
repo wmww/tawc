@@ -1,10 +1,6 @@
-/* Hardlink-emulation store. See include/linkstore.h for the contract
- * and notes/tawcroot/link-emulation.md for the design; comments
- * here cover only implementation-local reasoning.
- *
- * Lives in PROD_C (and PROD_C_FOR_TESTS): raw syscalls only, fixed
- * buffers, no allocation — async-signal-safe like every handler
- * dependency. */
+/* Hardlink-emulation store: contract in include/linkstore.h, design in
+ * notes/tawcroot/link-emulation.md. Handler context: raw syscalls,
+ * fixed buffers, no allocation. */
 
 #include <stddef.h>
 #include <stdint.h>
@@ -38,14 +34,13 @@ static int g_lock_fd  = -1;   /* lock file, O_CLOEXEC, opened lazily */
 
 #define STORE_VERSION_SUPPORTED 1
 
-/* Forward decl — store_lock's LATENT upgrade needs it. */
-static long store_open(int create);
+static long store_open(void);
 
 /* ------------------------------------------------------------------ */
 /* Small helpers                                                       */
 
-/* Kernel struct flock, LP64 layout (identical on aarch64 and x86_64).
- * Defined locally so hosted builds don't collide with glibc's. */
+/* Kernel struct flock, LP64 (same on aarch64 and x86_64); local so
+ * hosted builds don't collide with glibc's. */
 struct tawc_flock {
 	short l_type;
 	short l_whence;
@@ -53,16 +48,6 @@ struct tawc_flock {
 	long  l_len;
 	int   l_pid;
 };
-
-#ifndef F_RDLCK
-# define F_RDLCK 0
-# define F_WRLCK 1
-# define F_UNLCK 2
-#endif
-#ifndef F_SETLK
-# define F_SETLK  6
-# define F_SETLKW 7
-#endif
 
 static long xunlinkat(int dirfd, const char *name)
 {
@@ -89,8 +74,7 @@ static int xexists(int dirfd, const char *name)
 			AT_SYMLINK_NOFOLLOW, 0, 0) == 0;
 }
 
-/* io.h's tawc_long_to_str is signed; inode numbers need the full u64
- * range, hence a local unsigned variant. */
+/* Inode numbers need the full u64 range; io.h's helpers are signed. */
 static void u64_to_dec(unsigned long v, char *out /* >= 21 bytes */)
 {
 	char tmp[21];
@@ -120,20 +104,23 @@ static long tok_target(char *out, size_t cap, const char *tok)
 	return e;
 }
 
+/* Token charset/length: an inode decimal, optional "-<k>" suffix. */
+static int tok_valid(const char *tok)
+{
+	size_t n = 0;
+	for (; tok[n]; n++)
+		if (!((tok[n] >= '0' && tok[n] <= '9') || tok[n] == '-'))
+			return 0;
+	return n > 0 && n < TAWCROOT_LINK_TOKEN_MAX;
+}
+
 int tawcroot_link_target_is_token(const char *target, const char **tok_out)
 {
-	if (!target) return 0;
-	if (memcmp(target, TAWCROOT_LINK_TOKEN_PREFIX,
-		   TAWCROOT_LINK_TOKEN_PREFIX_LEN) != 0)
+	if (!target || memcmp(target, TAWCROOT_LINK_TOKEN_PREFIX,
+			      TAWCROOT_LINK_TOKEN_PREFIX_LEN) != 0)
 		return 0;
 	const char *tok = target + TAWCROOT_LINK_TOKEN_PREFIX_LEN;
-	size_t n = 0;
-	while (tok[n]) {
-		char c = tok[n];
-		if (!((c >= '0' && c <= '9') || c == '-')) return 0;
-		n++;
-	}
-	if (n == 0 || n >= TAWCROOT_LINK_TOKEN_MAX) return 0;
+	if (!tok_valid(tok)) return 0;
 	if (tok_out) *tok_out = tok;
 	return 1;
 }
@@ -141,9 +128,7 @@ int tawcroot_link_target_is_token(const char *target, const char **tok_out)
 long tawcroot_link_leaf_token(int dirfd, const char *suffix,
 			      char *tok, size_t tok_cap)
 {
-	/* Token targets fit in 46 bytes; a longer target cannot be one.
-	 * A 64-byte probe that comes back full is therefore "not a
-	 * token" without a second read. */
+	/* Token targets fit in 46 bytes: a full 64-byte read is not one. */
 	char t[64];
 	long n = TAWC_RAW(TAWC_SYS_readlinkat, dirfd, (long)suffix,
 			  (long)t, (long)sizeof t, 0, 0);
@@ -167,24 +152,31 @@ long tawcroot_link_leaf_token(int dirfd, const char *suffix,
  * can die mid-update with nothing to repair it). */
 #define CNT_BYTES 11
 
-static unsigned long cnt_read(const char *tok)
+/* 0 with *out = the count, or CNT_UNKNOWN when the sidecar is absent or
+ * garbled; -errno (and CNT_UNKNOWN) when it could not be read at all
+ * (EMFILE, ENOMEM, EIO...). Callers that only ever decrement may treat
+ * both as unknown (overcount); ADD must not. */
+static long cnt_read(const char *tok, unsigned long *out)
 {
+	*out = CNT_UNKNOWN;
 	char name[TAWCROOT_LINK_TOKEN_MAX + 8];
-	if (tok_name(name, sizeof name, tok, ".cnt")) return CNT_UNKNOWN;
+	if (tok_name(name, sizeof name, tok, ".cnt")) return 0;
 	long fd = tawc_openat(tawcroot_store_link_fd, name,
 			      O_RDONLY | O_CLOEXEC, 0);
-	if (fd < 0) return CNT_UNKNOWN;
+	if (fd == TAWC_ENOENT) return 0;
+	if (fd < 0) return fd;
 	char buf[CNT_BYTES + 1];
 	long n = tawc_read((int)fd, buf, CNT_BYTES);
 	tawc_close((int)fd);
-	if (n != CNT_BYTES || buf[CNT_BYTES - 1] != '\n') return CNT_UNKNOWN;
+	if (n < 0) return n;
+	if (n != CNT_BYTES || buf[CNT_BYTES - 1] != '\n') return 0;
 	unsigned long v = 0;
 	for (int i = 0; i < CNT_BYTES - 1; i++) {
-		if (buf[i] < '0' || buf[i] > '9') return CNT_UNKNOWN;
+		if (buf[i] < '0' || buf[i] > '9') return 0;
 		v = v * 10 + (unsigned long)(buf[i] - '0');
 	}
-	if (v == 0) return CNT_UNKNOWN;  /* count 0 with a live sidecar is torn state */
-	return v;
+	if (v) *out = v;  /* count 0 with a live sidecar is torn state */
+	return 0;
 }
 
 static long cnt_write(const char *tok, unsigned long v)
@@ -215,36 +207,42 @@ static void cnt_unlink(const char *tok)
 		(void)xunlinkat(tawcroot_store_link_fd, name);
 }
 
+/* One reference to `tok` is gone; `n` is the count before. At zero the
+ * sidecar goes BEFORE the object: a crash in between leaves a
+ * sidecar-less object (reports 2, never deleted), never a stale sidecar
+ * a future NEW of a recycled inode could inherit. */
+static void cnt_drop(const char *tok, unsigned long n)
+{
+	if (n == CNT_UNKNOWN) return;
+	if (n > 1) {
+		(void)cnt_write(tok, n - 1);
+		return;
+	}
+	cnt_unlink(tok);
+	(void)xunlinkat(tawcroot_store_link_fd, tok);
+}
+
 unsigned long tawcroot_link_count_for_stat(const char *tok)
 {
 	if (tawcroot_store_link_fd < 0) return 2;
-	unsigned long v = cnt_read(tok);
-	return (v == CNT_UNKNOWN || v < 1) ? 2 : v;
+	unsigned long v;
+	(void)cnt_read(tok, &v);
+	return v == CNT_UNKNOWN ? 2 : v;
 }
 
-/* Shared matcher for "<store><sub><name>" host paths; `sub` is
- * "/link/" or "/tmp/". The remainder is validated with the token
- * charset/length rules (both name families are inode decimals with an
- * optional collision suffix), which also rejects readlink's
- * " (deleted)" suffix and any deeper path components. */
+/* "<store><sub><name>" with `sub` "/link/" or "/tmp/". Both name
+ * families follow the token rules, which also reject readlink's
+ * " (deleted)" suffix and deeper components. */
 static int host_path_in_store(const char *path, const char *sub,
 			      char *name, size_t name_cap)
 {
-	if (!path || tawcroot_store_host_path_len == 0) return 0;
 	size_t n = tawcroot_store_host_path_len;
 	size_t sn = strlen(sub);
-	if (strlen(path) <= n + sn) return 0;
-	if (memcmp(path, tawcroot_store_host_path, n) != 0) return 0;
-	if (memcmp(path + n, sub, sn) != 0) return 0;
-	const char *rem = path + n + sn;
-	char tgt[64];
-	size_t pos = 0;
-	if (tawc_str_append(tgt, sizeof tgt, &pos, TAWCROOT_LINK_TOKEN_PREFIX) ||
-	    tawc_str_append(tgt, sizeof tgt, &pos, rem))
+	if (!path || n == 0 || strlen(path) <= n + sn ||
+	    memcmp(path, tawcroot_store_host_path, n) != 0 ||
+	    memcmp(path + n, sub, sn) != 0 || !tok_valid(path + n + sn))
 		return 0;
-	const char *p;
-	if (!tawcroot_link_target_is_token(tgt, &p)) return 0;
-	return tawc_str_copy(name, name_cap, p) < 0 ? 0 : 1;
+	return tawc_str_copy(name, name_cap, path + n + sn) >= 0;
 }
 
 int tawcroot_link_host_path_token(const char *path, char *tok,
@@ -277,13 +275,9 @@ static long version_read(void)
 	return v > 0 ? v : TAWC_EINVAL;
 }
 
-/* version > supported → flip to DEGRADED (token detection stays on,
- * mutations refuse). One helper for the open-time and lock-time checks
- * so the two can never diverge across a version bump. Deliberately
- * silent: both callers can run in SIGSYS-handler context, where io.h's
- * fd-2 logging is forbidden (it would splice into the guest program's
- * stderr); configure() logs the one session-start occurrence from
- * supervisor context. */
+/* version > supported → DEGRADED (detection on, mutations refuse).
+ * Silent: callers may run in a handler, where logging to fd 2 would
+ * splice into the guest's stderr. */
 static int version_gate(long ver)
 {
 	if (ver <= STORE_VERSION_SUPPORTED) return 0;
@@ -336,11 +330,9 @@ static long intent_write(uint32_t op, const char *tok, unsigned long cnt,
 	long fd = tawc_openat(g_store_fd, "intent.new",
 			      O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
 	if (fd < 0) return fd;
-	/* Every write must land in full (tawc_write is a one-shot raw
-	 * syscall, no retry loop): a short-written intent.new renamed into
-	 * the slot would read as garbled == OP_NONE at recovery — the
-	 * mutation would run believing it is journaled while its crash
-	 * window is unprotected. Short → abort the mutation instead. */
+	/* Every write must land in full: a short intent renamed into the
+	 * slot reads as garbled (OP_NONE), leaving the mutation's crash
+	 * window unjournaled. Short → abort the mutation. */
 	int ok = tawc_write((int)fd, &h, sizeof h) == (long)sizeof h &&
 		 tawc_write((int)fd, tok, h.tok_len) == (long)h.tok_len &&
 		 (!h.p1_len ||
@@ -383,14 +375,9 @@ static int intent_read(char *tok, size_t tok_cap, unsigned long *cnt,
 			p1[h.p1_len]   = 0;
 			p2[h.p2_len]   = 0;
 			*cnt = (unsigned long)h.cnt;
-			/* Validate the token so recovery can't be steered
-			 * into weird link/ names by a corrupt slot. */
-			char tgt[64];
-			if (!tok_target(tgt, sizeof tgt, tok)) {
-				const char *dummy;
-				if (tawcroot_link_target_is_token(tgt, &dummy))
-					op = (int)h.op;
-			}
+			/* A corrupt slot must not steer recovery into
+			 * arbitrary link/ names. */
+			if (tok_valid(tok)) op = (int)h.op;
 		}
 	}
 	tawc_close((int)fd);
@@ -400,24 +387,16 @@ static int intent_read(char *tok, size_t tok_cap, unsigned long *cnt,
 /* ------------------------------------------------------------------ */
 /* Recovery                                                            */
 
-/* True iff the entry at (dirfd, name) is a symlink whose target is
- * exactly `tawcroot:link:<tok>`. The single guard every recovery and
- * live-abort path uses before touching a guest-tree or work/ entry —
- * recorded paths can be re-occupied by anything between crash and
- * repair, and parked entries can be a racing rename's victim. One
- * copy so those paths can never disagree about what belongs to a
- * cluster. */
+/* Is (dirfd, name) exactly this cluster's token symlink? The guard
+ * every recovery and abort path applies before touching a guest-tree
+ * or work/ entry: recorded paths can be re-occupied after a crash, and
+ * parked entries can be a racing rename's victim. */
 static int entry_matches_token(int dirfd, const char *name, const char *tok)
 {
-	if (!name || !name[0]) return 0;
-	char t[64];
-	long n = TAWC_RAW(TAWC_SYS_readlinkat, dirfd, (long)name,
-			  (long)t, (long)sizeof t, 0, 0);
-	if (n <= 0 || (size_t)n >= sizeof t) return 0;
-	t[n] = 0;
-	const char *got;
-	if (!tawcroot_link_target_is_token(t, &got)) return 0;
-	return tawc_streq(got, tok);
+	char got[TAWCROOT_LINK_TOKEN_MAX];
+	return name[0] &&
+	       tawcroot_link_leaf_token(dirfd, name, got, sizeof got) == 1 &&
+	       tawc_streq(got, tok);
 }
 
 /* Repair a pending intent. Runs under the store lock; recheck-then-act
@@ -468,16 +447,7 @@ static void recover_locked(void)
 			if (entry_matches_token(g_work_fd, wname, tok)) {
 				/* Roll forward: the name is gone from the
 				 * guest tree; finish the decrement. */
-				if (n != CNT_UNKNOWN) {
-					if (n <= 1) {
-						(void)xunlinkat(
-							tawcroot_store_link_fd,
-							tok);
-						cnt_unlink(tok);
-					} else {
-						(void)cnt_write(tok, n - 1);
-					}
-				}
+				cnt_drop(tok, n);
 			} else if (n != CNT_UNKNOWN) {
 				/* Parked entry isn't a reference to this
 				 * cluster (racing rename swapped the name
@@ -541,15 +511,12 @@ static void recover_locked(void)
 /* ------------------------------------------------------------------ */
 /* Lock                                                                */
 
-/* In-process mutex: fcntl record locks are owned per-process, so
- * threads of one process would pass through each other's file lock.
- * Plain futex — SIGKILL takes the whole process, so thread-vs-thread
- * exclusion needs no crash robustness. Known bounded failures (same
- * stance as the identity seqlock): a fork while a sibling thread holds
- * this mutex leaves the CHILD's copy locked forever (first link op in
- * the child would wedge — no known workload forks mid-dpkg-burst and
- * then hardlinks), and a guest signal handler interrupting a link op
- * on the same thread that then links again self-deadlocks. */
+/* In-process mutex: fcntl record locks are per-process, so threads
+ * would pass through each other's. Plain futex — SIGKILL takes the
+ * whole process. Known bounded failures: a fork while a sibling thread
+ * holds it wedges the child's first link op, and a guest signal handler
+ * that links while interrupting a link op on the same thread
+ * self-deadlocks. Readers only ever take it bounded (mu_lock_bounded). */
 static int g_mu;
 
 static void mu_lock(void)
@@ -564,6 +531,28 @@ static void mu_lock(void)
 		(void)TAWC_RAW(TAWC_SYS_futex, (long)&g_mu,
 			       128 /*PRIVATE*/ | 0 /*WAIT*/, 2, 0, 0, 0);
 	}
+}
+
+/* mu_lock for the lock-free readers' upgrade (getdents, token hits):
+ * they must never wedge on a holder that can't release — a fork
+ * child's inherited lock, or this thread's own op interrupted by a
+ * guest signal handler. Gives up after ~20 ms; the caller treats the
+ * store as absent for this call and the next one retries. */
+static int mu_lock_bounded(void)
+{
+	int expected = 0;
+	if (__atomic_compare_exchange_n(&g_mu, &expected, 1, 0,
+					__ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+		return 1;
+	for (int i = 0; i < 20; i++) {
+		if (__atomic_exchange_n(&g_mu, 2, __ATOMIC_ACQUIRE) == 0)
+			return 1;
+		struct { long sec, nsec; } ts = { 0, 1000000 };
+		(void)TAWC_RAW(TAWC_SYS_futex, (long)&g_mu,
+			       128 /*PRIVATE*/ | 0 /*WAIT*/, 2, (long)&ts,
+			       0, 0);
+	}
+	return 0;
 }
 
 static void mu_unlock(void)
@@ -584,24 +573,26 @@ static long file_lock(int fd, short type, int wait)
 	return rv;
 }
 
-/* Acquire the store mutation lock: in-process mutex, then the fcntl
- * record lock (on a lazily opened, reserved, O_CLOEXEC fd — exec
- * closes it, which releases this process's record locks: the escape
- * degrades to "crashed holder", which the intent slot recovers).
- * Re-checks the version (a guest can outlive the session that started
- * it; a newer APK may migrate the store underneath) and repairs any
- * leftover intent. Returns 0 or -errno with everything released. */
+/* Under mu: open a LATENT store that another process (or a killed
+ * child) has created since configure — or create it. The subdir
+ * mkdirs are EEXIST-tolerant, which heals a half-created store. */
+static void latent_open_locked(int create)
+{
+	if (g_state == TAWCROOT_STORE_LATENT &&
+	    (create || xexists(AT_FDCWD, tawcroot_store_host_path)) &&
+	    store_open() < 0)
+		g_state = TAWCROOT_STORE_OFF;
+}
+
+/* Mutex, then the fcntl lock (lazily opened, reserved, O_CLOEXEC: an
+ * exec releases it, which recovery treats as a crashed holder). Then
+ * re-check the version (a newer APK may have migrated the store under
+ * a long-lived guest) and repair any leftover intent. 0, or -errno
+ * with everything released. */
 static long store_lock(void)
 {
 	mu_lock();
-	/* Another process (a concurrent session, or a killed child of
-	 * this very session) may have created the store since our
-	 * configure ran. Upgrade in place — EEXIST-tolerant creation
-	 * also heals a store whose creator died between mkdirs. */
-	if (g_state == TAWCROOT_STORE_LATENT &&
-	    xexists(AT_FDCWD, tawcroot_store_host_path)) {
-		if (store_open(1) < 0) g_state = TAWCROOT_STORE_OFF;
-	}
+	latent_open_locked(0);
 	if (g_state != TAWCROOT_STORE_READY) {
 		mu_unlock();
 		return TAWC_EPERM;
@@ -641,91 +632,52 @@ static void store_unlock(void)
 /* ------------------------------------------------------------------ */
 /* Store open / create                                                 */
 
-static long open_subdir(int parent, const char *name, int create)
+static long open_subdir(int parent, const char *name)
 {
-	if (create) {
-		long mk = TAWC_RAW(TAWC_SYS_mkdirat, parent, (long)name,
-				   0700, 0, 0, 0);
-		if (mk < 0 && mk != TAWC_EEXIST) return mk;
-	}
-	return tawc_openat(parent, name,
-			   O_PATH | O_DIRECTORY | O_CLOEXEC, 0);
+	long mk = TAWC_RAW(TAWC_SYS_mkdirat, parent, (long)name, 0700,
+			   0, 0, 0);
+	if (mk < 0 && mk != TAWC_EEXIST) return mk;
+	return tawc_openat(parent, name, O_PATH | O_DIRECTORY | O_CLOEXEC, 0);
 }
 
-/* Open (optionally creating) the store at tawcroot_store_host_path and
- * reserve the fds. mkdir steps are EEXIST-tolerant so a killed creator
- * is healed by the next opener. Returns 0 / -errno with no fds leaked
- * on failure. */
-static long store_open(int create)
+/* Open the store at tawcroot_store_host_path, creating what is missing
+ * (EEXIST-tolerant, so the next opener heals a killed creator; tmp/
+ * postdates v1 stores and is healed the same way), and reserve the
+ * fds. 0 / -errno; on failure every unreserved fd is closed (reserved
+ * ones stay, idle). */
+static long store_open(void)
 {
-	long sfd = open_subdir(AT_FDCWD, tawcroot_store_host_path, create);
-	if (sfd < 0) return sfd;
-	long lfd = open_subdir((int)sfd, "link", create);
-	if (lfd < 0) { tawc_close((int)sfd); return lfd; }
-	long wfd = open_subdir((int)sfd, "work", create);
-	if (wfd < 0) {
-		tawc_close((int)sfd);
-		tawc_close((int)lfd);
-		return wfd;
+	static const char *const sub[] = { 0, "link", "work", "tmp" };
+	long fd[4], rv = 0;
+	int n = 0, nres = 0;
+	for (; n < 4; n++) {
+		rv = n ? open_subdir((int)fd[0], sub[n])
+		       : open_subdir(AT_FDCWD, tawcroot_store_host_path);
+		if (rv < 0) break;
+		fd[n] = rv;
 	}
-	/* tmp/ arrived after link//work/ shipped, so a v1 store created
-	 * by earlier code may lack it — create=1 healing covers that (no
-	 * version bump: old code never touches tmp/, and its entries are
-	 * uncounted scratch no other invariant depends on). */
-	long tfd = open_subdir((int)sfd, "tmp", create);
-	if (tfd < 0) {
-		tawc_close((int)sfd);
-		tawc_close((int)lfd);
-		tawc_close((int)wfd);
-		return tfd;
+	for (; rv >= 0 && nres < 4; nres++) {
+		rv = tawcroot_fd_reserve((int)fd[nres]);
+		if (rv < 0) break;
+		fd[nres] = rv;
 	}
-
-	long r1 = tawcroot_fd_reserve((int)sfd);
-	long r2 = r1 < 0 ? r1 : tawcroot_fd_reserve((int)lfd);
-	long r3 = r2 < 0 ? r2 : tawcroot_fd_reserve((int)wfd);
-	long r4 = r3 < 0 ? r3 : tawcroot_fd_reserve((int)tfd);
-	if (r4 < 0) {
-		/* Reserve failures close nothing themselves; drop every fd
-		 * a failed-or-skipped reserve left ours (an early failure
-		 * propagates through r2..r4, so plain `< 0` covers both the
-		 * failing slot and every skipped one after it — the old
-		 * `&& prev >= 0` guards leaked all later fds into guest-
-		 * reachable low numbers). Already-reserved fds stay
-		 * open and reserved — harmless, idle. */
-		if (r1 < 0) tawc_close((int)sfd);
-		if (r2 < 0) tawc_close((int)lfd);
-		if (r3 < 0) tawc_close((int)wfd);
-		if (r4 < 0) tawc_close((int)tfd);
-		return r4;
+	if (rv < 0) {
+		for (int i = nres; i < n; i++) tawc_close((int)fd[i]);
+		return rv;
 	}
-	g_store_fd = (int)r1;
-	tawcroot_store_link_fd = (int)r2;
-	g_work_fd = (int)r3;
-	g_tmp_fd = (int)r4;
+	g_store_fd = (int)fd[0];
+	tawcroot_store_link_fd = (int)fd[1];
+	g_work_fd = (int)fd[2];
+	g_tmp_fd = (int)fd[3];
 
-	/* Canonicalise the store path from the opened fd (same trick as
-	 * supervisor step 2 for the rootfs): the -r argument may spell it
-	 * through symlinks — /data/user/0 → /data/data on Android — and
-	 * every host-path comparison against /proc fd links (linkat
-	 * source backstops, fd-nlink fixup, tmpfile publish) needs the
-	 * kernel's canonical spelling or it silently misses. */
-	long cl = tawcroot_proc_fd_to_host_path(
-		g_store_fd, tawcroot_store_host_path,
-		sizeof tawcroot_store_host_path);
-	if (cl > 0) tawcroot_store_host_path_len = (size_t)cl;
-
-	/* Cache the store's device: the fd-nlink fixup's early-out for
-	 * fds on other filesystems (/system binds, memfds) — objects can
-	 * only live on the store's own fs. */
+	/* Objects live on this fs only: the fd-nlink fixup's early-out. */
 	struct stat sst;
 	if (TAWC_RAW(TAWC_SYS_fstat, g_store_fd, (long)&sst, 0, 0, 0, 0) == 0)
 		tawcroot_store_dev = (unsigned long)sst.st_dev;
 
 	long ver = version_read();
 	if (ver == TAWC_ENOENT || ver == TAWC_EINVAL) {
-		/* Fresh (or killed-mid-creation) store: stamp v1. The check
-		 * must ship from the first release — "absence means v1"
-		 * fails because v1 binaries would never look. */
+		/* Fresh or half-created store: stamp v1. */
 		long vw = version_write_initial();
 		if (vw < 0) ver = vw; else ver = STORE_VERSION_SUPPORTED;
 	}
@@ -738,22 +690,15 @@ static long store_open(int create)
 	return 0;
 }
 
-/* LATENT → READY on the first mutation that needs the store. */
+/* LATENT → READY (creating the store) on the first mutation. */
 static long store_ensure(void)
 {
-	if (g_state == TAWCROOT_STORE_READY) return 0;
-	if (g_state != TAWCROOT_STORE_LATENT) return TAWC_EPERM;
-	mu_lock();
-	long rv = 0;
 	if (g_state == TAWCROOT_STORE_LATENT) {
-		rv = store_open(1);
-		if (rv < 0) g_state = TAWCROOT_STORE_OFF;
-		else if (g_state != TAWCROOT_STORE_READY) rv = TAWC_EPERM;
-	} else if (g_state != TAWCROOT_STORE_READY) {
-		rv = TAWC_EPERM;
+		mu_lock();
+		latent_open_locked(1);
+		mu_unlock();
 	}
-	mu_unlock();
-	return rv;
+	return g_state == TAWCROOT_STORE_READY ? 0 : TAWC_EPERM;
 }
 
 long tawcroot_linkstore_tmp_dirfd(void)
@@ -770,15 +715,56 @@ int tawcroot_linkstore_state(void)
 
 int tawcroot_linkstore_latent_upgrade(void)
 {
-	if (g_state == TAWCROOT_STORE_READY) return tawcroot_store_link_fd;
-	if (g_state != TAWCROOT_STORE_LATENT) return -1;
-	mu_lock();
-	if (g_state == TAWCROOT_STORE_LATENT &&
-	    xexists(AT_FDCWD, tawcroot_store_host_path)) {
-		if (store_open(1) < 0) g_state = TAWCROOT_STORE_OFF;
-	}
+	if (tawcroot_store_link_fd >= 0) return tawcroot_store_link_fd;
+	/* Lock-free probe first: listings with symlinks call this. */
+	if (g_state != TAWCROOT_STORE_LATENT ||
+	    !xexists(AT_FDCWD, tawcroot_store_host_path) ||
+	    !mu_lock_bounded())
+		return -1;
+	latent_open_locked(0);
 	mu_unlock();
-	return g_state == TAWCROOT_STORE_READY ? tawcroot_store_link_fd : -1;
+	return tawcroot_store_link_fd;
+}
+
+/* Canonicalise the configured path once, before any handler reads it
+ * lock-free: -r may spell it through symlinks (/data/user/0 →
+ * /data/data) and every compare against a /proc fd link (linkat
+ * backstops, fd-nlink fixup, tmpfile publish) needs the kernel's
+ * spelling. A not-yet-created store canonicalises its deepest existing
+ * ancestor; the missing tail holds no symlinks. */
+static void canonicalise_store_path(void)
+{
+	char *path = tawcroot_store_host_path;
+	size_t len = tawcroot_store_host_path_len;
+	size_t cut = len;
+	long fd;
+	for (;;) {
+		char saved = path[cut];
+		path[cut] = 0;
+		fd = tawc_openat(AT_FDCWD, path, O_PATH | O_CLOEXEC, 0);
+		path[cut] = saved;
+		if (fd >= 0) break;
+		while (cut > 0 && path[cut - 1] != '/') cut--;
+		while (cut > 1 && path[cut - 1] == '/') cut--;
+		if (cut <= 1) return;
+	}
+	TAWCROOT_PATH_SCRATCH_AUTO(scratch);
+	char *buf = scratch->buf[0];
+	long n = tawcroot_proc_fd_to_host_path((int)fd, buf,
+					       TAWCROOT_PATH_SCRATCH_SIZE);
+	tawc_close((int)fd);
+	if (n <= 0) return;
+	/* The tail, slash runs collapsed as the kernel would spell it. */
+	size_t pos = (size_t)n;
+	for (size_t i = cut; i < len; i++) {
+		if (path[i] == '/' && (buf[pos - 1] == '/' || i + 1 == len))
+			continue;
+		if (pos + 1 >= TAWCROOT_PATH_SCRATCH_SIZE) return;
+		buf[pos++] = path[i];
+	}
+	buf[pos] = 0;
+	if (tawc_str_copy(path, sizeof tawcroot_store_host_path, buf) > 0)
+		tawcroot_store_host_path_len = pos;
 }
 
 void tawcroot_linkstore_configure(const char *store_host_path)
@@ -799,26 +785,22 @@ void tawcroot_linkstore_configure(const char *store_host_path)
 			       store_host_path);
 	if (n <= 0) return;
 	tawcroot_store_host_path_len = (size_t)n;
+	canonicalise_store_path();
 
 	if (!xexists(AT_FDCWD, tawcroot_store_host_path)) {
 		g_state = TAWCROOT_STORE_LATENT;
 		return;
 	}
-	/* create=1 even though the root exists: the EEXIST-tolerant
-	 * subdir mkdirs heal a store whose creator was killed between
-	 * steps. */
-	if (store_open(1) < 0) {
+	if (store_open() < 0) {
 		g_state = TAWCROOT_STORE_OFF;
 		return;
 	}
-	/* The one place the version gate may log: configure runs from
-	 * supervisor init, never a SIGSYS handler (io.h contract). */
+	/* The one place the version gate may log: never in a handler. */
 	if (g_state == TAWCROOT_STORE_DEGRADED) {
 		tawc_io_str("tawcroot: linkstore version is newer than "
 			    "supported; mutations disabled\n");
 	}
-	/* O(1) session-start crash check: only lock (and repair) when a
-	 * previous holder actually died mid-operation. */
+	/* Lock and repair only when a previous holder died mid-op. */
 	if (g_state == TAWCROOT_STORE_READY &&
 	    xexists(g_store_fd, "intent"))
 		(void)tawcroot_linkstore_recover_now();
@@ -827,166 +809,109 @@ void tawcroot_linkstore_configure(const char *store_host_path)
 long tawcroot_linkstore_recover_now(void)
 {
 	long rv = store_lock();  /* recovery runs inside */
-	if (rv < 0) return rv;
-	store_unlock();
-	return 0;
-}
-
-/* ------------------------------------------------------------------ */
-/* Host-path composition for intent records                            */
-
-/* Compose the host-real path of (dirfd, suffix) into `out`. Best
- * effort: an empty result just makes the (rare) matching recovery
- * branch a no-op — leak-safe by construction. */
-static void compose_host_path(int dirfd, const char *suffix,
-			      char *out, size_t cap)
-{
-	out[0] = 0;
-	long n = tawcroot_proc_fd_to_host_path(dirfd, out, cap);
-	if (n <= 0) { out[0] = 0; return; }
-	size_t pos = (size_t)n;
-	if (suffix && suffix[0]) {
-		if (tawc_str_append(out, cap, &pos, "/") ||
-		    tawc_str_append(out, cap, &pos, suffix))
-			out[0] = 0;
-	}
+	if (rv == 0) store_unlock();
+	return rv;
 }
 
 /* ------------------------------------------------------------------ */
 /* Mutations                                                           */
 
+/* Host-real path of (dirfd, suffix), "" when it can't be composed —
+ * that only turns the matching recovery branch into a no-op (leak). */
+static void compose_host_path(int dirfd, const char *suffix,
+			      char *out, size_t cap)
+{
+	long n = tawcroot_proc_fd_to_host_path(dirfd, out, cap);
+	size_t pos = (size_t)n;
+	if (n <= 0 ||
+	    (suffix[0] && (tawc_str_append(out, cap, &pos, "/") ||
+			   tawc_str_append(out, cap, &pos, suffix))))
+		out[0] = 0;
+}
+
+/* Journal `op` with the host paths of (fd1, s1) and, for NEW, (fd2, s2). */
+static long intent_begin(uint32_t op, const char *tok, unsigned long cnt,
+			 int fd1, const char *s1, int fd2, const char *s2)
+{
+	TAWCROOT_PATH_SCRATCH_AUTO(scratch);
+	char *p1 = scratch->buf[0];
+	char *p2 = scratch->buf[1];
+	compose_host_path(fd1, s1, p1, TAWCROOT_PATH_SCRATCH_SIZE);
+	p2[0] = 0;
+	if (s2) compose_host_path(fd2, s2, p2, TAWCROOT_PATH_SCRATCH_SIZE);
+	return intent_write(op, tok, cnt, p1, p2);
+}
+
 long tawcroot_link_add(const char *tok, int dfd, const char *dsuf)
 {
-	long rv = store_lock();
-	if (rv < 0) return TAWC_EPERM;
-
-	/* Linking a dangling emulated name (object lost to a partial
-	 * host-side copy, or a crashed-NEW window): "not linked yet". */
-	if (!xexists(tawcroot_store_link_fd, tok)) {
-		store_unlock();
-		return TAWC_ENOENT;
-	}
-
+	if (store_lock() < 0) return TAWC_EPERM;
 	char wname[TAWCROOT_LINK_TOKEN_MAX + 8];
 	char target[64];
+	unsigned long n;
+	long rv = TAWC_ENOENT;
+	/* A dangling emulated name (object lost): "not linked yet". */
+	if (!xexists(tawcroot_store_link_fd, tok)) goto unlock;
+	rv = TAWC_ENAMETOOLONG;
 	if (tok_name(wname, sizeof wname, tok, ".add") ||
-	    tok_target(target, sizeof target, tok)) {
-		store_unlock();
-		return TAWC_ENAMETOOLONG;
-	}
+	    tok_target(target, sizeof target, tok))
+		goto unlock;
+	/* An unreadable (not just absent) sidecar fails the link: the
+	 * increment would be skipped and the name published uncounted. */
+	rv = cnt_read(tok, &n);
+	if (rv < 0) goto unlock;
+	rv = intent_begin(OP_ADD, tok, n, dfd, dsuf, -1, 0);
+	if (rv < 0) goto unlock;
 
-	unsigned long n = cnt_read(tok);
-
-	{
-		TAWCROOT_PATH_SCRATCH_AUTO(scratch);
-		char *p1 = scratch->buf[0];
-		compose_host_path(dfd, dsuf, p1, TAWCROOT_PATH_SCRATCH_SIZE);
-		rv = intent_write(OP_ADD, tok, n, p1, "");
-	}
-	if (rv < 0) { store_unlock(); return rv; }
-
-	/* Tokens are recycled inodes: drop any previous era's strand for
-	 * this token+role so the recovery discriminator ("staged
-	 * present?") can never read another era's residue as its own. */
+	/* Tokens are recycled inodes: drop a previous era's strand so
+	 * recovery's "staged present?" never reads it as its own. */
 	(void)xunlinkat(g_work_fd, wname);
-
 	rv = xsymlink(target, g_work_fd, wname);
-	if (rv < 0) {
-		intent_clear();
-		store_unlock();
-		return rv;
-	}
+	if (rv < 0) goto clear;
 
-	/* Monotone: increment BEFORE the name appears — and the increment
-	 * must actually LAND before the name may appear. Publishing after
-	 * a failed write (EMFILE/ENOSPC can fail cleanly with the old
-	 * count intact) would leave count < live referrers, the one
-	 * direction that deletes objects under live names; every other
-	 * error path in this module rolls to overcount. Fail the link
-	 * instead. (CNT_UNKNOWN counts are exempt: unmaintainable sidecars
-	 * report 2 and their clusters are never deleted.) */
+	/* The increment must land before the name appears; an unknown
+	 * count stays unknown (reports 2, never deleted). */
 	rv = cnt_write(tok, n == CNT_UNKNOWN ? CNT_UNKNOWN : n + 1);
-	if (rv < 0) {
-		(void)xunlinkat(g_work_fd, wname);
-		intent_clear();
-		store_unlock();
-		return rv;
+	if (rv == 0) {
+		/* EEXIST is link(2)'s; ENOENT = dst parent vanished. */
+		rv = xrename(g_work_fd, wname, dfd, dsuf, RENAME_NOREPLACE);
+		if (rv < 0) (void)cnt_write(tok, n);
 	}
-
-	rv = xrename(g_work_fd, wname, dfd, dsuf, RENAME_NOREPLACE);
-	if (rv < 0) {
-		/* EEXIST is link(2)'s own contract; ENOENT = dst parent
-		 * vanished. Roll back under the lock. */
-		(void)cnt_write(tok, n);
-		(void)xunlinkat(g_work_fd, wname);
-		intent_clear();
-		store_unlock();
-		return rv;
-	}
-
+	if (rv < 0) (void)xunlinkat(g_work_fd, wname);
+clear:
 	intent_clear();
+unlock:
 	store_unlock();
-	return 0;
+	return rv;
 }
 
 long tawcroot_link_del(const char *tok, int dfd, const char *dsuf)
 {
-	long rv = store_lock();
-	if (rv < 0) {
-		/* Degraded/locked-out store: the guest's unlink must still
-		 * work — plain unlink of the name symlink; the object
-		 * leaks (overcount direction, safe). */
+	/* No usable store: plain unlink, the object leaks (safe). */
+	if (store_lock() < 0)
 		return TAWC_RAW(TAWC_SYS_unlinkat, dfd, (long)dsuf,
 				0, 0, 0, 0);
-	}
-
 	char wname[TAWCROOT_LINK_TOKEN_MAX + 8];
-	if (tok_name(wname, sizeof wname, tok, ".del")) {
-		store_unlock();
-		return TAWC_ENAMETOOLONG;
-	}
-
-	unsigned long n = cnt_read(tok);
-
-	{
-		TAWCROOT_PATH_SCRATCH_AUTO(scratch);
-		char *p1 = scratch->buf[0];
-		compose_host_path(dfd, dsuf, p1, TAWCROOT_PATH_SCRATCH_SIZE);
-		rv = intent_write(OP_DEL, tok, n, p1, "");
-	}
-	if (rv < 0) { store_unlock(); return rv; }
+	unsigned long n;
+	long rv = TAWC_ENAMETOOLONG;
+	if (tok_name(wname, sizeof wname, tok, ".del")) goto unlock;
+	(void)cnt_read(tok, &n);  /* unreadable → unknown: overcount */
+	rv = intent_begin(OP_DEL, tok, n, dfd, dsuf, -1, 0);
+	if (rv < 0) goto unlock;
 
 	(void)xunlinkat(g_work_fd, wname);  /* prior-era residue */
-
-	/* Park: atomic disappearance of the guest name. */
+	/* Park: atomic disappearance of the guest name. ENOENT = lost
+	 * the race to another unlink. */
 	rv = xrename(dfd, dsuf, g_work_fd, wname, 0);
-	if (rv < 0) {
-		intent_clear();
-		store_unlock();
-		return rv;  /* ENOENT = lost the race to another unlink */
-	}
+	if (rv < 0) goto clear;
 
-	/* The park moved whatever was at the name AT RENAME TIME. Verify
-	 * it really was this cluster's token symlink; a racing lock-free
-	 * rename may have swapped the entry between the handler's probe
-	 * and the lock. A mismatched FILE still fulfils the guest's unlink
-	 * (equivalent to the unlink serializing after the swap) but must
-	 * not decrement a count it never contributed to — that's the one
-	 * route to data loss. A mismatched DIRECTORY must not vanish into
-	 * work/ — the kernel's unlink would EISDIR and leave it intact, so
-	 * put it back and report EISDIR (if a create raced the one-syscall
-	 * vacancy, the put-back fails and the directory stays parked in
-	 * work/ — a content-safe strand, same class as NEW's parked
-	 * entries; still EISDIR). */
+	/* The park moved whatever was at the name at rename time, which a
+	 * lock-free rename may have swapped since the handler's probe. A
+	 * swapped-in file still satisfies the unlink but contributed no
+	 * count; a swapped-in directory goes back (EISDIR, like the
+	 * kernel — if a create took the name meanwhile it stays parked,
+	 * content-safe). */
 	if (entry_matches_token(g_work_fd, wname, tok)) {
-		if (n != CNT_UNKNOWN) {
-			if (n <= 1) {
-				(void)xunlinkat(tawcroot_store_link_fd, tok);
-				cnt_unlink(tok);
-			} else {
-				(void)cnt_write(tok, n - 1);
-			}
-		}
+		cnt_drop(tok, n);
 	} else {
 		struct stat pst;
 		if (TAWC_RAW(TAWC_SYS_fstatat, g_work_fd, (long)wname,
@@ -994,169 +919,112 @@ long tawcroot_link_del(const char *tok, int dfd, const char *dsuf)
 		    S_ISDIR(pst.st_mode)) {
 			(void)xrename(g_work_fd, wname, dfd, dsuf,
 				      RENAME_NOREPLACE);
-			intent_clear();
-			store_unlock();
-			return TAWC_EISDIR;
+			rv = TAWC_EISDIR;
+			goto clear;
 		}
 	}
 	(void)xunlinkat(g_work_fd, wname);
-
+clear:
 	intent_clear();
+unlock:
 	store_unlock();
-	return 0;
+	return rv;
 }
 
 long tawcroot_link_new(int sfd, const char *ssuf, int dfd, const char *dsuf)
 {
-	long rv = store_ensure();
-	if (rv < 0) return TAWC_EPERM;
-	rv = store_lock();
-	if (rv < 0) return TAWC_EPERM;
+	if (store_ensure() < 0 || store_lock() < 0) return TAWC_EPERM;
 
-	/* Token = source inode (the rename preserves it). NOREPLACE plus
-	 * this existence retry covers host-level distro copies that
-	 * renumber inodes: a fresh token can collide with a stale baked
-	 * object, and plain rename would silently destroy it. */
-	struct stat st;
-	rv = TAWC_RAW(TAWC_SYS_fstatat, sfd, (long)ssuf, (long)&st,
-		      AT_SYMLINK_NOFOLLOW, 0, 0);
-	if (rv < 0) { store_unlock(); return rv; }
-
+	/* Token = source inode (the rename preserves it), suffixed when a
+	 * host-level copy left a stale object at that number. */
 	char base[24];
 	char tok[TAWCROOT_LINK_TOKEN_MAX];
-	u64_to_dec((unsigned long)st.st_ino, base);
-	(void)tawc_str_copy(tok, sizeof tok, base);
-	for (unsigned k = 1; xexists(tawcroot_store_link_fd, tok); k++) {
-		if (k > 999) { store_unlock(); return TAWC_EIO; }
-		char suff[8];
-		suff[0] = '-';
-		u64_to_dec(k, suff + 1);
-		size_t pos = 0;
-		if (tawc_str_append(tok, sizeof tok, &pos, base) ||
-		    tawc_str_append(tok, sizeof tok, &pos, suff)) {
-			store_unlock();
-			return TAWC_EIO;
-		}
-	}
-
 	char sname[TAWCROOT_LINK_TOKEN_MAX + 8];
 	char dname[TAWCROOT_LINK_TOKEN_MAX + 8];
 	char target[64];
+	struct stat st;
+	long rv = TAWC_RAW(TAWC_SYS_fstatat, sfd, (long)ssuf, (long)&st,
+			   AT_SYMLINK_NOFOLLOW, 0, 0);
+	if (rv < 0) goto unlock;
+	u64_to_dec((unsigned long)st.st_ino, base);
+	(void)tawc_str_copy(tok, sizeof tok, base);
+	rv = TAWC_EIO;
+	for (long k = 1; xexists(tawcroot_store_link_fd, tok); k++) {
+		size_t pos = 0;
+		if (k > 999 ||
+		    tawc_str_append(tok, sizeof tok, &pos, base) ||
+		    tawc_str_append(tok, sizeof tok, &pos, "-") ||
+		    tawc_str_append_dec(tok, sizeof tok, &pos, k))
+			goto unlock;
+	}
+	rv = TAWC_ENAMETOOLONG;
 	if (tok_name(sname, sizeof sname, tok, ".src") ||
 	    tok_name(dname, sizeof dname, tok, ".dst") ||
-	    tok_target(target, sizeof target, tok)) {
-		store_unlock();
-		return TAWC_ENAMETOOLONG;
-	}
-
-	{
-		TAWCROOT_PATH_SCRATCH_AUTO(scratch);
-		char *p1 = scratch->buf[0];
-		char *p2 = scratch->buf[1];
-		compose_host_path(sfd, ssuf, p1, TAWCROOT_PATH_SCRATCH_SIZE);
-		compose_host_path(dfd, dsuf, p2, TAWCROOT_PATH_SCRATCH_SIZE);
-		rv = intent_write(OP_NEW, tok, CNT_UNKNOWN, p1, p2);
-	}
-	if (rv < 0) { store_unlock(); return rv; }
+	    tok_target(target, sizeof target, tok))
+		goto unlock;
+	rv = intent_begin(OP_NEW, tok, CNT_UNKNOWN, sfd, ssuf, dfd, dsuf);
+	if (rv < 0) goto unlock;
 
 	/* Stage BOTH names before the object rename: recovery's roll-
-	 * forward treats "staged absent" as proof the publish happened,
-	 * which for the trailing src entry is only sound if the object's
-	 * presence implies the entry was staged. */
+	 * forward reads "staged absent" as "published", which is only
+	 * sound for src if the object's presence implies src was staged. */
 	(void)xunlinkat(g_work_fd, dname);
 	(void)xunlinkat(g_work_fd, sname);
 	rv = xsymlink(target, g_work_fd, dname);
 	if (rv == 0) rv = xsymlink(target, g_work_fd, sname);
-	if (rv < 0) {
-		(void)xunlinkat(g_work_fd, dname);
-		(void)xunlinkat(g_work_fd, sname);
-		intent_clear();
-		store_unlock();
-		return rv;
-	}
-
 	/* Publish dst (atomic appearance; link()'s EEXIST for free). */
-	rv = xrename(g_work_fd, dname, dfd, dsuf, RENAME_NOREPLACE);
+	if (rv == 0)
+		rv = xrename(g_work_fd, dname, dfd, dsuf, RENAME_NOREPLACE);
 	if (rv < 0) {
 		(void)xunlinkat(g_work_fd, dname);
 		(void)xunlinkat(g_work_fd, sname);
-		intent_clear();
-		store_unlock();
-		return rv;
+		goto clear;
 	}
 
-	/* First link creates/overwrites the sidecar, never trusts a
-	 * stale one (host-copied distros bake stale .cnt files against
-	 * renumbered inodes). */
-	(void)cnt_write(tok, 2);
-
-	/* The point of no return. */
-	rv = xrename(sfd, ssuf, tawcroot_store_link_fd, tok,
-		     RENAME_NOREPLACE);
+	/* Overwrite any stale sidecar (host copies bake them against
+	 * renumbered inodes); a stale 1 left behind would delete the
+	 * object on the first unlink. Then the point of no return. */
+	rv = cnt_write(tok, 2);
+	if (rv == 0)
+		rv = xrename(sfd, ssuf, tawcroot_store_link_fd, tok,
+			     RENAME_NOREPLACE);
 	if (rv < 0) {
-		/* Live-path abort under the lock: delete staged src,
-		 * verified-match-delete the published dst, drop the
-		 * sidecar. dst was briefly visible, then gone — an
-		 * unserializable race, accepted. EXDEV = cross-fs bind
-		 * source; caller falls back to the v1 emulation. */
+		/* Abort under the lock; dst was briefly visible. EXDEV =
+		 * cross-fs bind source, the caller falls back to v1. */
 		(void)xunlinkat(g_work_fd, sname);
 		if (entry_matches_token(dfd, dsuf, tok))
 			(void)xunlinkat(dfd, dsuf);
 		cnt_unlink(tok);
-		intent_clear();
-		store_unlock();
-		return rv;
+		goto clear;
 	}
 
-	/* Publish src into the one-syscall vacancy. EEXIST = a create
-	 * raced the vacancy; ENOENT = parent vanished. Either way the
-	 * staged entry stays parked (count stays high: safe leak). */
+	/* Publish src into the one-syscall vacancy. EEXIST (a create raced
+	 * it) or ENOENT (parent gone) leave it parked: a safe leak. */
 	(void)xrename(g_work_fd, sname, sfd, ssuf, RENAME_NOREPLACE);
-
+clear:
 	intent_clear();
+unlock:
 	store_unlock();
-	return 0;
+	return rv;
 }
 
 long tawcroot_link_clobber(int ofd, const char *osuf,
 			   int nfd, const char *nsuf,
 			   unsigned int rflags)
 {
-	long rv = store_lock();
-	if (rv < 0) {
-		/* Degraded/locked-out store: the guest's rename must still
-		 * work — plain rename, count goes stale high (leak). */
-		return xrename(ofd, osuf, nfd, nsuf, rflags);
-	}
-
-	/* Re-verify under the lock; the handler's probe was lock-free. */
+	/* No usable store: plain rename, the count goes stale high. */
+	if (store_lock() < 0) return xrename(ofd, osuf, nfd, nsuf, rflags);
+	/* Re-probe under the lock; the handler's probe was lock-free. */
 	char cur[TAWCROOT_LINK_TOKEN_MAX];
-	long hit = tawcroot_link_leaf_token(nfd, nsuf, cur, sizeof cur);
-	if (hit != 1) {
-		store_unlock();
-		return xrename(ofd, osuf, nfd, nsuf, rflags);
-	}
-
-	unsigned long n = cnt_read(cur);
-	rv = xrename(ofd, osuf, nfd, nsuf, rflags);
-	if (rv < 0) {
-		store_unlock();
-		return rv;
-	}
-	/* Decrement AFTER the name is gone (monotone). No intent — see
-	 * linkstore.h; crash windows here are +1 overcount or a count-0
-	 * orphan object, both leak-safe, and CLOBBER can't be store-keyed
-	 * without breaking rename's atomic-replace guarantee. */
-	if (n != CNT_UNKNOWN) {
-		if (n <= 1) {
-			(void)xunlinkat(tawcroot_store_link_fd, cur);
-			cnt_unlink(cur);
-		} else {
-			(void)cnt_write(cur, n - 1);
-		}
-	}
+	unsigned long n = CNT_UNKNOWN;
+	int hit = tawcroot_link_leaf_token(nfd, nsuf, cur, sizeof cur) == 1;
+	if (hit) (void)cnt_read(cur, &n);
+	long rv = xrename(ofd, osuf, nfd, nsuf, rflags);
+	/* Decrement after the name is gone. No intent: every crash window
+	 * is a +1 overcount or a sidecar-less orphan, both leak-safe. */
+	if (rv == 0 && hit) cnt_drop(cur, n);
 	store_unlock();
-	return 0;
+	return rv;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1180,27 +1048,19 @@ long tawcroot_link_tmpfile_open(int dfd, const char *dsuf, int flags,
 	if (store_ensure() < 0 || g_tmp_fd < 0) return TAWC_EAGAIN;
 
 	/* Create under a letter-prefixed unique name (never confusable
-	 * with the digit-shaped published names), then rename to the
-	 * file's inode decimal. No store lock: both names are keyed to
-	 * state only this thread holds — the unique name by pid+counter,
-	 * the ino name because a LIVE occupant of that name would need a
-	 * live file with our fresh file's inode, which the fs just handed
-	 * out. A stale occupant (host-level store copy renumbered inodes)
-	 * is uncounted scratch; the plain rename clobbering it is the
-	 * cleanup. */
+	 * with published names), then rename to the inode decimal. No
+	 * lock: the unique name is ours by pid+counter, and a live file
+	 * holding our fresh inode number cannot exist — a stale occupant
+	 * (renumbering host copy) is uncounted scratch the rename clears. */
 	static int g_tmp_seq;
 	long pid = TAWC_RAW(TAWC_SYS_getpid, 0, 0, 0, 0, 0, 0);
 	int  seq = __atomic_add_fetch(&g_tmp_seq, 1, __ATOMIC_RELAXED);
 	char uname[48];
-	char dec[24];
 	size_t pos = 0;
-	u64_to_dec((unsigned long)pid, dec);
 	if (tawc_str_append(uname, sizeof uname, &pos, "n") ||
-	    tawc_str_append(uname, sizeof uname, &pos, dec))
-		return TAWC_EAGAIN;
-	u64_to_dec((unsigned long)seq, dec);
-	if (tawc_str_append(uname, sizeof uname, &pos, "-") ||
-	    tawc_str_append(uname, sizeof uname, &pos, dec))
+	    tawc_str_append_dec(uname, sizeof uname, &pos, pid) ||
+	    tawc_str_append(uname, sizeof uname, &pos, "-") ||
+	    tawc_str_append_dec(uname, sizeof uname, &pos, seq))
 		return TAWC_EAGAIN;
 
 	long fd = tawc_openat(g_tmp_fd, uname,

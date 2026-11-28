@@ -50,6 +50,10 @@ long tawc_guest_read(struct tawc_guest_reader *r, void *dst, size_t n,
 		     const void *guest_src);
 long tawc_guest_read_string(struct tawc_guest_reader *r, char *dst,
 			    size_t cap, const char *guest_src);
+/* The cached bytes at `guest_src` (filled on a miss): a pointer into
+ * r->page with *avail bytes up to the page end, or NULL on a fault. */
+const unsigned char *tawc_guest_peek(struct tawc_guest_reader *r,
+				     const void *guest_src, size_t *avail);
 
 /* Init: probe process_vm_readv against our own task id; sets a static flag
  * tawc_usercopy_works. Call once at startup before installing the

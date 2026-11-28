@@ -12,15 +12,8 @@
 
 int tawc_usercopy_works = 0;
 
-/* The process_vm_{read,write}v helpers need the *current* task id to
- * address our own VM. We can't cache it: after `fork(2)` the
- * child inherits parent globals but lives in a different process,
- * with a fresh tid that doesn't match the parent's. Same with
- * thread creation. Recompute on every call — gettid is a cheap
- * vDSO-eligible syscall (~50ns through our raw stub) and the
- * SIGSYS handler is already on the slow path. (Discovered when
- * bash's fork+execve dance returned -EFAULT through our exec
- * handler — child's process_vm_readv was reading parent VM.) */
+/* The current task id, never cached: a fork child or new thread has a
+ * different one, and the parent's would read the parent's memory. */
 static long current_task_id(void)
 {
 	long t = TAWC_RAW(TAWC_SYS_gettid, 0, 0, 0, 0, 0, 0);
@@ -29,9 +22,6 @@ static long current_task_id(void)
 
 long tawc_usercopy_init(void)
 {
-	/* Probe: copy 1 byte from a known-good local address into a local
-	 * buffer through process_vm_readv. If the kernel honors it, mark
-	 * the helpers usable. */
 	char src = 'x';
 	char dst = 0;
 	struct iovec liov = { .iov_base = &dst, .iov_len = 1 };
@@ -45,14 +35,8 @@ long tawc_usercopy_init(void)
 	return rv < 0 ? rv : TAWC_ENOSYS;
 }
 
-/* Read up to `len` bytes from a guest address. Returns bytes read or
- * -errno.
- *
- * If process_vm_readv was unreachable at init (probe failed) we return
- * -EFAULT loudly rather than fall back to a bare memcpy. The probe must
- * succeed on every target we ship to (Linux 3.2+ has the syscall; SELinux
- * lets a process readv itself); a probe failure is a deployment problem,
- * not a runtime fallback condition. (Review finding B7.) */
+/* Bytes read or -errno; EFAULT, never a bare memcpy, when the init
+ * probe failed. */
 static long readv_guest(void *dst, size_t len, const void *src)
 {
 	if (!tawc_usercopy_works) return TAWC_EFAULT;
@@ -157,6 +141,20 @@ long tawc_guest_read_string(struct tawc_guest_reader *r, char *dst,
 	return TAWC_ENAMETOOLONG;
 }
 
+const unsigned char *tawc_guest_peek(struct tawc_guest_reader *r,
+				     const void *guest_src, size_t *avail)
+{
+	if (!guest_src) return (const unsigned char *)0;
+	uintptr_t p = (uintptr_t)guest_src;
+	size_t av = reader_avail(r, p);
+	if (av == 0) {
+		if (reader_fill(r, guest_src) < 0) return (const unsigned char *)0;
+		av = reader_avail(r, p);
+	}
+	*avail = av;
+	return r->page + (p - r->base);
+}
+
 long tawc_copy_from_guest(void *dst, size_t n, const void *guest_src)
 {
 	if (!dst || !guest_src) return TAWC_EFAULT;
@@ -168,13 +166,6 @@ long tawc_copy_from_guest(void *dst, size_t n, const void *guest_src)
 
 long tawc_copy_to_guest(void *guest_dst, const void *src, size_t n)
 {
-	/* Even under the shared-VM model (guest manual-loaded into our own
-	 * address space), a bare deref is unsafe: the guest may pass a NULL
-	 * or unmapped output pointer and the kernel's contract is to return
-	 * -EFAULT, not deliver SIGSEGV synchronously into our SIGSYS handler.
-	 * Route through process_vm_writev against our own task id — the kernel
-	 * validates the destination and reports -EFAULT cleanly. (Reviewed
-	 * findings B1+B6.) */
 	if (!guest_dst || !src) return TAWC_EFAULT;
 	if (n == 0) return 0;
 	if (!tawc_usercopy_works) return TAWC_EFAULT;

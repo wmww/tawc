@@ -32,6 +32,7 @@
 
 #include "errno_neg.h"
 #include "fdtab.h"
+#include "identity.h"
 #include "path.h"
 #include "sysnr.h"
 
@@ -303,6 +304,15 @@ test(ro_fd_metadata_writes_erofs)
 	/* futimens spelling: utimensat(fd, NULL, ...). */
 	test_int_eq(th_sys(TAWC_SYS_utimensat, (int)fd, 0, 0, 0, 0, 0),
 		    TAWC_EROFS);
+	/* AT_EMPTY_PATH spellings, both fake-root and real chown. */
+	test_int_eq(th_sys(TAWC_SYS_utimensat, (int)fd, "", 0,
+			   AT_EMPTY_PATH, 0, 0), TAWC_EROFS);
+	test_int_eq(th_sys(TAWC_SYS_fchownat, (int)fd, "", 0, 0,
+			   AT_EMPTY_PATH, 0), TAWC_EROFS);
+	test_int_eq(th_sys(TAWC_SYS_setresuid, 1000, 1000, 1000, 0, 0, 0), 0);
+	test_int_eq(th_sys(TAWC_SYS_fchownat, (int)fd, "", 0, 0,
+			   AT_EMPTY_PATH, 0), TAWC_EROFS);
+	tawcroot_identity_reset();
 	test_int_eq(th_sys(TAWC_SYS_fsetxattr, (int)fd, "user.x", "v", 1,
 			   0, 0), TAWC_EROFS);
 	test_int_eq(th_sys(TAWC_SYS_fremovexattr, (int)fd, "user.x",
@@ -534,9 +544,8 @@ test(ro_opath_fd_metadata_ebadf)
 {
 	/* fchmod/f*xattr on an O_PATH fd: the kernel says EBADF no matter
 	 * what fs the fd names, so the stage-2 check steps aside and lets
-	 * the raw syscall produce it. fchown hits the fake-root swallow
-	 * (euid 0 fakes success without a kernel call — same as rootfs
-	 * O_PATH fds). utimensat(fd, NULL) is the one metadata write
+	 * the raw syscall produce it. Fake-root fchown answers the same
+	 * EBADF itself. utimensat(fd, NULL) is the one metadata write
 	 * that legitimately works on O_PATH fds → still EROFS. */
 	th_view v;
 	th_setup(&v, "ro-opath");
@@ -552,11 +561,48 @@ test(ro_opath_fd_metadata_ebadf)
 			   0, 0), TAWC_EBADF);
 	test_int_eq(th_sys(TAWC_SYS_fremovexattr, (int)fd, "user.x",
 			   0, 0, 0, 0), TAWC_EBADF);
-	test_int_eq(th_sys(TAWC_SYS_fchown, (int)fd, 0, 0, 0, 0, 0), 0);
+	test_int_eq(th_sys(TAWC_SYS_fchown, (int)fd, 0, 0, 0, 0, 0),
+		    TAWC_EBADF);
 	test_int_eq(th_sys(TAWC_SYS_utimensat, (int)fd, 0, 0, 0, 0, 0),
 		    TAWC_EROFS);
+	test_int_eq(th_sys(TAWC_SYS_utimensat, (int)fd, "", 0,
+			   AT_EMPTY_PATH, 0, 0), TAWC_EROFS);
+	/* fchownat AT_EMPTY_PATH accepts O_PATH fds (fchown doesn't). */
+	test_int_eq(th_sys(TAWC_SYS_fchownat, (int)fd, "", 0, 0,
+			   AT_EMPTY_PATH, 0), TAWC_EROFS);
 
 	close((int)fd);
+	th_teardown(&v);
+}
+
+/* AT_FDCWD + "" + AT_EMPTY_PATH acts on the cwd, as the kernel does,
+ * and a cwd inside an RO bind is RO-checked like any fd. */
+test(ro_cwd_empty_path_metadata)
+{
+	th_view v;
+	th_setup(&v, "ro-cwdempty");
+	th_add_bind_ro(&v, "/ro");
+	struct timespec ts[2] = { { 1000, 0 }, { 2000, 0 } };
+
+	test_int_eq(th_sys(TAWC_SYS_chdir, "/etc", 0, 0, 0, 0, 0), 0);
+	test_int_eq(th_sys(TAWC_SYS_utimensat, AT_FDCWD, "", ts,
+			   AT_EMPTY_PATH, 0, 0), 0);
+	char p[4300];
+	struct stat st;
+	snprintf(p, sizeof p, "%s/etc", v.root);
+	test_int_eq(stat(p, &st), 0);
+	test_int_eq((long)st.st_mtime, 2000);
+	test_int_eq(th_sys(TAWC_SYS_fchownat, AT_FDCWD, "", 0, 0,
+			   AT_EMPTY_PATH, 0), 0);
+
+	test_int_eq(th_sys(TAWC_SYS_chdir, "/ro", 0, 0, 0, 0, 0), 0);
+	test_int_eq(th_sys(TAWC_SYS_utimensat, AT_FDCWD, "", ts,
+			   AT_EMPTY_PATH, 0, 0), TAWC_EROFS);
+	test_int_eq(th_sys(TAWC_SYS_fchownat, AT_FDCWD, "", 0, 0,
+			   AT_EMPTY_PATH, 0), TAWC_EROFS);
+	/* No AT_EMPTY_PATH: still the empty-path ENOENT. */
+	test_int_eq(th_sys(TAWC_SYS_utimensat, AT_FDCWD, "", ts, 0, 0, 0),
+		    TAWC_ENOENT);
 	th_teardown(&v);
 }
 
@@ -591,6 +637,31 @@ test(ro_chroot_into_ro_bind_sets_root_ro)
 	test_int_eq(tawcroot_root_ro, 1);
 	test_int_eq(th_sys(TAWC_SYS_openat, AT_FDCWD, "/newfile",
 			   O_WRONLY | O_CREAT, 0644, 0, 0), TAWC_EROFS);
+
+	th_teardown(&v);
+}
+
+/* Binds are mount points: chroot into an RO bind keeps an RW bind
+ * nested under it, re-anchored and still writable. */
+test(ro_chroot_into_ro_bind_keeps_nested_rw_bind)
+{
+	th_view v;
+	th_setup(&v, "ro-chroot-nest");
+	th_add_bind_ro(&v, "/ro");
+	th_add_bind(&v, "/ro/rw");
+
+	test_int_eq(th_sys(TAWC_SYS_chroot, "/ro", 0, 0, 0, 0, 0), 0);
+	test_int_eq(tawcroot_root_ro, 1);
+	test_int_eq(th_sys(TAWC_SYS_openat, AT_FDCWD, "/newfile",
+			   O_WRONLY | O_CREAT, 0644, 0, 0), TAWC_EROFS);
+	long fd = th_sys(TAWC_SYS_openat, AT_FDCWD, "/rw/newfile",
+			 O_WRONLY | O_CREAT, 0644, 0, 0);
+	test_true(fd >= 0);
+	close((int)fd);
+	fd = th_sys(TAWC_SYS_openat, AT_FDCWD, "/rw/probe.txt",
+		    O_RDONLY, 0, 0, 0);
+	test_true(fd >= 0);
+	close((int)fd);
 
 	th_teardown(&v);
 }

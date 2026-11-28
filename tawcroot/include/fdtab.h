@@ -13,18 +13,15 @@
  * and trap the fd-shape syscalls (`close`, `close_range`, `dup`,
  * `dup2`, `dup3`, `fcntl`, `fchdir`, `getdents*`). The trapping
  * handlers make every recorded fd return `-EBADF` from the guest's
- * perspective, exactly as if the fd were never opened.
+ * perspective, as if the fd were never opened (`close` of one fakes
+ * success and leaves it open).
  *
  * The base is a *placement* floor (and a BPF fast-path floor), not a
  * range we own. The guest may legitimately hold fds above it: nothing
  * traps `setrlimit`, Android's soft `RLIMIT_NOFILE` is already 32768+,
  * and the kernel hands out fds past 1000 as soon as a guest opens that
  * many. Every handler decision here is therefore an exact membership
- * test against the table. Treating the whole half-space `[BASE, ∞)` as
- * ours — the shape this file used to describe — meant `dup2`/`F_DUPFD`
- * failed on the guest's own descriptors and `close_range` silently
- * skipped them (an fd leak across exec for exactly the programs careful
- * enough to closefrom).
+ * test against the table, never a range check.
  *
  * What keeps our fds and the guest's disjoint is the kernel: it never
  * hands out an fd number that is already open, so a reservation
@@ -64,17 +61,10 @@
 extern int    tawcroot_reserved_fds[TAWCROOT_MAX_RESERVED_FDS];
 extern size_t tawcroot_n_reserved_fds;
 
-/* True iff `fd` is one of the specific reserved slots.
- *
- * Performance: pacman/gpgme's fork-and-close-all-fds dance hammers
- * `close(fd)` for fd in [3, RLIMIT_NOFILE) — ~1M iterations on Android.
- * The BPF filter's close fast-path is a RANGE compare: it only TRAPs
- * close(fd >= TAWCROOT_RESERVED_FD_BASE), so the ~1M low-fd closes skip
- * the handler entirely. That range is a conservative superset of the
- * table (guest fds above the base trap too, and the handler forwards
- * their close to the kernel); the point of the range rather than a
- * per-fd JEQ list is that fds reserved AFTER filter install (shm_open,
- * post-chroot root fd) are covered, which the baked-in list wasn't. */
+/* True iff `fd` is one of the reserved slots. The BPF close trap is a
+ * range (fd >= base) so the close-all-fds loops of fork-heavy tools
+ * (~1M closes) skip the handler, and fds reserved after filter install
+ * are covered; this is the exact test behind it. */
 static inline int tawcroot_fd_is_reserved(int fd)
 {
 	if (fd < TAWCROOT_RESERVED_FD_BASE) return 0;
@@ -101,12 +91,9 @@ static inline int tawcroot_fd_is_reserved(int fd)
  * fds) go through the raw stub, which the filter allowlists. */
 long tawcroot_fd_reserve(int fd);
 
-/* Record `fd` — which must already be at or above the base — in the
- * reserved table. Returns 0, or -ENOSPC when every slot is live.
- * The single publication path into the table: callers that place their
- * own fd (shm, which needs a non-CLOEXEC dup) come through here rather
- * than open-coding the store, so there is one memory-ordering
- * discipline instead of two. */
+/* Record `fd` — already at or above the base — in the table: 0, or
+ * -ENOSPC when every slot is live. The one publication path (shm places
+ * its own non-CLOEXEC dup and records it here). */
 long tawcroot_fd_record_reserved(int fd);
 
 /* Drop `fd` from the table, freeing its slot for reuse. Call BEFORE
@@ -119,3 +106,6 @@ void tawcroot_fd_forget_reserved(int fd);
 /* Register the close/dup/fcntl handler set in the dispatch table.
  * Called from tawcroot_dispatch_init. */
 void tawcroot_fd_register(void);
+
+/* ioctl handler (syscalls_ioctl.c), installed by tawcroot_fd_register. */
+void tawcroot_ioctl_register(void);

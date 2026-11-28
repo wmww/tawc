@@ -35,6 +35,26 @@ static int count_fds(void)
 	return n;
 }
 
+/* The usercopy probe, once per process: guarded copies EFAULT until
+ * it has run, and tests that skip th_setup (bare th_sys on a dispatch
+ * table) need it too. */
+static void th_usercopy_probe(void)
+{
+	if (tawc_usercopy_works) return;
+	long up = tawc_usercopy_init();
+	if (up < 0) {
+		/* Without working process_vm_* every guarded copy EFAULTs and
+		 * all hosted tests fail confusingly. -EPERM on a self-targeted
+		 * process_vm_readv means a seccomp errno filter (container
+		 * sandbox without CAP_SYS_PTRACE); abort the run with one
+		 * clear message instead. */
+		fprintf(stderr, "hosted: usercopy probe rv=%ld — host blocks "
+			"process_vm_readv on self (sandbox seccomp?); "
+			"hosted tests cannot run here\n", up);
+		exit(70);
+	}
+}
+
 void th_view_setup_impl(TestCtx *test_ctx, th_view *v, const char *tag)
 {
 	memset(v, 0, sizeof *v);
@@ -81,18 +101,7 @@ void th_view_setup_impl(TestCtx *test_ctx, th_view *v, const char *tag)
 	test_true(rl > 0);
 	tawcroot_rootfs_host_path_len = (size_t)rl;
 
-	long up = tawc_usercopy_init();
-	if (up < 0) {
-		/* Without working process_vm_* every guarded copy EFAULTs and
-		 * all hosted tests fail confusingly. -EPERM on a self-targeted
-		 * process_vm_readv means a seccomp errno filter (container
-		 * sandbox without CAP_SYS_PTRACE); abort the run with one
-		 * clear message instead. */
-		fprintf(stderr, "hosted: usercopy probe rv=%ld — host blocks "
-			"process_vm_readv on self (sandbox seccomp?); "
-			"hosted tests cannot run here\n", up);
-		exit(70);
-	}
+	th_usercopy_probe();
 	tawcroot_path_memoize_well_known();
 	tawcroot_dispatch_init();
 }
@@ -166,6 +175,7 @@ long th_sys_impl(TestCtx *test_ctx, long nr, long a, long b, long c,
 		 long d, long e, long f)
 {
 	test_nonnull(tawcroot_dispatch_get((int)nr));
+	th_usercopy_probe();
 	tawcroot_syscall_args args = {
 		.nr = nr, .a = a, .b = b, .c = c, .d = d, .e = e, .f = f,
 	};
@@ -173,4 +183,18 @@ long th_sys_impl(TestCtx *test_ctx, long nr, long a, long b, long c,
 	 * the SIGSYS handler calls, and the DAC-override retry lives
 	 * there (rescue.h). */
 	return tawcroot_dispatch_call(&args, NULL);
+}
+
+int th_dirent_type(const void *buf, long n, const char *name, int legacy)
+{
+	const unsigned char *b = buf;
+	for (long in = 0; in + 19 <= n;) {
+		unsigned short reclen;
+		memcpy(&reclen, b + in + 16, 2);
+		if (reclen < 19 || in + reclen > n) break;
+		if (strcmp((const char *)b + in + (legacy ? 18 : 19), name) == 0)
+			return legacy ? b[in + reclen - 1] : b[in + 18];
+		in += reclen;
+	}
+	return -1;
 }

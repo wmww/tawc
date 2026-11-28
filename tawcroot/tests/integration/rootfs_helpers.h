@@ -1,19 +1,6 @@
-/* Shared filesystem scaffolding for integration tests that need to
- * build a fake rootfs, copy fixture binaries into it, and wait for a
- * marker file to appear after running tawcroot.
- *
- * Used by:
- *   - tests/integration/test_prod_rootfs.c
- *   - tests/integration/test_exec_child.c
- *   - tests/integration/test_prod_fork.c
- *
- * The rootfs syscall / androidfilter suites have their own rootfs builder
- * with a much richer symlink topology; we deliberately don't share
- * with them because their needs and assertions are different.
- *
- * No cleat test() blocks live in rootfs_helpers.c — it's pure helpers
- * compiled into the orchestrator alongside the test files.
- */
+/* Filesystem and process helpers shared by the cleat test files
+ * (integration, handler, hosted): fake rootfs trees, fixture copies,
+ * marker files, running tawcroot. No test() blocks. */
 
 #pragma once
 
@@ -21,15 +8,24 @@
 #include <stddef.h>
 #include <sys/types.h>
 
-/* `rm -rf <path>` via /bin/sh — predictable trees, no need for ftw. */
+/* `rm -rf <path>` in-process; also removes dirs left read-only. */
 void rh_rmrf(const char *path);
 
 bool rh_mkdir_p(const char *path, mode_t mode);
 
-/* Copy `src` to `dst`, chmod to mode. Truncates `dst` if it exists. */
+/* Copy `src` to `dst`, chmod to mode. Truncates `dst` if it exists;
+ * says which path failed on stderr. */
 bool rh_copy_file(const char *src, const char *dst, mode_t mode);
 
 bool rh_write_text(const char *path, const char *contents);
+
+/* mkdir -p <root>/{bin,etc,run} and copy each fixture in `bins`
+ * (NULL-terminated host paths) to <root>/bin/<basename>. */
+bool rh_build_rootfs(const char *root, const char *const *bins);
+
+/* Run `bin args...` (args NULL-terminated) and return its exit status
+ * (-1 if it could not run). */
+int rh_run(const char *bin, const char *const *args);
 
 /* Build a tmpdir-unique marker path: "<TMPDIR>/<tag>-<pid>-<time_ns>".
  * Caller passes `out` of size `cap` (PATH_MAX is plenty). The path

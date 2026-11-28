@@ -19,10 +19,13 @@
 #include <cleat/test.h>
 
 #include <errno.h>
+#include <fcntl.h>
 #include <linux/netlink.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -399,4 +402,95 @@ register_dynamic_tests
 	register_test(mod, c_sv("hosted_unix_connect_over_budget_transient_fd"),
 		      test_hosted_unix_connect_over_budget_transient_fd,
 		      nullptr, nullptr);
+}
+
+/* The kernel drops an accepted connection whose address it cannot
+ * copy out. So must we: the guest never learns the fd, and the peer
+ * would wait forever. Both the address and the length write-back. */
+test(hosted_accept_fault_closes_connection)
+{
+	th_view v;
+	th_setup(&v, "sock-accept");
+
+	int lfd = socket(AF_UNIX, SOCK_STREAM, 0);
+	test_true(lfd >= 0);
+	struct sockaddr_un sa = { .sun_family = AF_UNIX };
+	int n = snprintf(sa.sun_path + 1, sizeof sa.sun_path - 1,
+			 "tawc-accept-%d", (int)getpid());
+	socklen_t sl = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + n);
+	test_int_eq(bind(lfd, (struct sockaddr *)&sa, sl), 0);
+	test_int_eq(listen(lfd, 4), 0);
+
+	/* A good accept keeps the guest's CLOEXEC choice. */
+	for (int fl = 0; fl < 2; fl++) {
+		int c = socket(AF_UNIX, SOCK_STREAM, 0);
+		test_int_eq(connect(c, (struct sockaddr *)&sa, sl), 0);
+		struct sockaddr_un peer;
+		unsigned int len = sizeof peer;
+		long r = th_sys(TAWC_SYS_accept4, lfd, &peer, &len,
+				fl ? SOCK_CLOEXEC : 0, 0, 0);
+		test_true(r >= 0);
+		test_int_eq(!!(fcntl((int)r, F_GETFD) & FD_CLOEXEC), fl);
+		close((int)r);
+		close(c);
+	}
+
+	unsigned int *ro = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
+				MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	test_true(ro != MAP_FAILED);
+	ro[0] = sizeof(struct sockaddr_un);
+	test_int_eq(mprotect(ro, 4096, PROT_READ), 0);
+
+	for (int shape = 0; shape < 2; shape++) {
+		int c = socket(AF_UNIX, SOCK_STREAM, 0);
+		test_int_eq(connect(c, (struct sockaddr *)&sa, sl), 0);
+		struct sockaddr_un peer;
+		unsigned int len = sizeof peer;
+		long r = shape == 0
+			? th_sys(TAWC_SYS_accept4, lfd, ro, &len, 0, 0, 0)
+			: th_sys(TAWC_SYS_accept4, lfd, &peer, ro, 0, 0, 0);
+		test_int_eq(r, -EFAULT);
+		char b;
+		test_int_eq(recv(c, &b, 1, MSG_DONTWAIT), 0);
+		close(c);
+	}
+	munmap(ro, 4096);
+	close(lfd);
+	th_teardown(&v);
+}
+
+/* An AF_UNIX address longer than sockaddr_un is EINVAL, as natively;
+ * it used to be clamped and translated. */
+test(hosted_unix_addr_too_long_is_einval)
+{
+	th_view v;
+	th_setup(&v, "sock-toolong");
+	char buf[128] = { 0 };
+	struct sockaddr_un *sa = (struct sockaddr_un *)buf;
+	sa->sun_family = AF_UNIX;
+	strcpy(sa->sun_path, "/run/x.sock");
+	int fd = socket(AF_UNIX, SOCK_DGRAM, 0);
+	test_int_eq(th_sys(TAWC_SYS_connect, fd, buf, 112, 0, 0, 0), -EINVAL);
+	test_int_eq(th_sys(TAWC_SYS_sendto, fd, "x", 1, 0, buf, 128), -EINVAL);
+	test_int_eq(th_sys(TAWC_SYS_bind, fd, buf, 111, 0, 0, 0), -EINVAL);
+	close(fd);
+	th_teardown(&v);
+}
+
+/* The kernel takes addrlen as an int: junk in the register's high half
+ * is ignored, so the address is still translated (here: no such
+ * socket in the view, ENOENT). */
+test(hosted_unix_addrlen_high_bits_ignored)
+{
+	th_view v;
+	th_setup(&v, "sock-hibits");
+	struct sockaddr_un sa;
+	mk_sockaddr(&sa, "/no-such.sock");
+	long len = (long)(offsetof(struct sockaddr_un, sun_path) +
+			  sizeof "/no-such.sock") | (1L << 32);
+	int fd = socket(AF_UNIX, SOCK_DGRAM, 0);
+	test_int_eq(th_sys(TAWC_SYS_connect, fd, &sa, len, 0, 0, 0), -ENOENT);
+	test_int_eq(th_sys(TAWC_SYS_sendto, fd, "x", 1, 0, &sa, len), -ENOENT);
+	close(fd);
+	th_teardown(&v);
 }

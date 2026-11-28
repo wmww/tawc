@@ -80,12 +80,3 @@ int tawc_io_step(const char *label, int ok)
 	tawc_io_str("\n");
 	return ok ? 0 : 1;
 }
-
-void tawc_io_skip(const char *label, const char *reason)
-{
-	tawc_io_str("  [skip] ");
-	tawc_io_str(label);
-	tawc_io_str(" (");
-	tawc_io_str(reason);
-	tawc_io_str(")\n");
-}

@@ -48,16 +48,12 @@ we run in the `magisk` domain with full caps. (See `notes/android.md`
 for the SELinux setup.)
 
 Under **tawcroot**, the same `seccomp(SECCOMP_SET_MODE_FILTER)` /
-`prctl(PR_SET_SECCOMP)` calls Mozilla makes are intercepted and return
-`-EPERM` without installing the guest's filter. We can't honestly
-stack Mozilla's BPF on top of tawcroot's filter: a guest filter could
-kill tawcroot's raw-syscall stub, return errno before our translation
-trap, or route `SIGSYS` to a guest-owned handler. On the current
-physical test stack (OnePlus 9, Arch Linux ARM Firefox 150.0.3,
-2026-05-19), Firefox accepts that denial without a UI warning and
-stays alive. Older notes claimed `-EPERM` aborted during
-`unregister_tls_module`; that is not reproducible on the current
-stack. See `notes/tawcroot/sigsys-handler.md` "Signal-handler virtualisation" and
+`prctl(PR_SET_SECCOMP)` calls Mozilla makes are validated and
+fake-accepted: nothing is installed. We can't honestly stack Mozilla's
+BPF on top of tawcroot's filter: a guest filter could kill tawcroot's
+raw-syscall stub, return errno before our translation trap, or route
+`SIGSYS` to a guest-owned handler. See
+`notes/tawcroot/status.md` §"Accepted syscall-fidelity divergences" and
 `tawcroot/src/syscalls_control.c::handle_seccomp`.
 
 For tawcroot, `/dev/shm` is emulated in-handler via `memfd_create`
@@ -216,9 +212,8 @@ clean shutdown. Once `toolkit.startup.recent_crashes` passes
 fork+execs itself** with `MOZ_SAFE_MODE_RESTART=1` and the original
 process exits 0 — no window, no output. Diagnosed June 2026 when both
 firefox integration tests failed: the relaunch additionally wedged on
-a tawcroot exec_lock leak (see `tawcroot/include/exec_handler.h`,
-fixed via the prepare/commit split + the
-`prod_vfork_exec_then_fork_exec_no_lock_leak` regression test); with
+a tawcroot exec_lock leak (the lock is gone; regression test
+`prod_vfork_exec_then_fork_exec_no_lock_leak`); with
 that fixed, the relaunch would instead come up in safe mode, which
 forces software rendering and breaks the AHB assertions.
 

@@ -18,7 +18,7 @@
 //!
 //! Guest programs are the NDK cross-builds from
 //! `build/tawcroot-<abi>/programs/`, produced by
-//! `tawcroot/build-fixtures.sh` (run-integration-tests.sh builds them
+//! `tawcroot/build.sh --abi=<abi> --tests` (run-integration-tests.sh builds them
 //! via `ensure_tawcroot_device_tests`).
 
 use std::io;
@@ -212,7 +212,7 @@ fn stage_rootfs() -> io::Result<String> {
     if !programs.is_dir() {
         return Err(io::Error::other(format!(
             "missing {} — run scripts/run-integration-tests.sh without --no-build \
-             (or tawcroot/build-fixtures.sh {abi})",
+             (or tawcroot/build.sh --abi={abi} --tests)",
             programs.display()
         )));
     }
@@ -235,7 +235,7 @@ fn stage_rootfs() -> io::Result<String> {
         let bytes = std::fs::read(&host_path).map_err(|e| {
             io::Error::other(format!(
                 "read fixture {} failed ({e}) — stale build/tawcroot-{abi}? \
-                 re-run tawcroot/build-fixtures.sh {abi}",
+                 re-run tawcroot/build.sh --abi={abi} --tests",
                 host_path.display()
             ))
         })?;

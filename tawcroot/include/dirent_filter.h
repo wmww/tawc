@@ -1,18 +1,14 @@
-/* Pure-function helpers for the getdents64 reserved-fd filter.
- *
- * Lives in PROD_C_FOR_TESTS so the cleat unit-test orchestrator can
- * exercise the logic under hosted glibc without forking a guest.
- * No syscalls, no globals — caller hands in everything. */
+/* Pure helpers for the getdents64 filters (syscalls_fd.c): hiding
+ * tawcroot's reserved fds from /proc/<pid>/fd listings, d_type fixups
+ * for hardlink emulation, and the legacy getdents repack. */
 
 #pragma once
 
 #include <stddef.h>
 
-/* Returns 1 if the readlink target `link` (length `n`) names
- * /proc/self/fd or /proc/<digits>/fd, 0 otherwise. The trailing NUL
- * is not required (we use `n` exclusively). Used as the gate to
- * decide whether to compact getdents64 output: non-proc dirfds
- * short-circuit. */
+/* 1 iff the dirfd readlink `link[0..n)` (no NUL needed) is
+ * /proc/<pid>/fd or /proc/<pid>/task/<tid>/fd — the kernel always
+ * spells the pid numerically. The gate for compacting a listing. */
 int tawcroot_dirent_filter_is_proc_fd_link(const char *link, long n);
 
 /* Returns 1 if `name` (NUL-terminated) is a strict decimal integer
@@ -48,6 +44,11 @@ int tawcroot_dirent_filter_dname_to_fd(const char *name, int *out);
 long tawcroot_dirent_filter_compact(void *buf, long n,
 				    const int *reserved_fds,
 				    size_t n_reserved);
+
+/* 1 iff some record of a linux_dirent64 buffer is DT_LNK or DT_UNKNOWN
+ * (or malformed): the only records either filter touches, since procfs
+ * types fd entries DT_LNK. 0 lets a listing skip classification. */
+int tawcroot_dirent_filter_may_filter(const void *buf, long n);
 
 /* Rewrite d_type DT_LNK → DT_UNKNOWN in a linux_dirent64 buffer, in
  * place (hardlink emulation: emulated names are symlinks on disk, but

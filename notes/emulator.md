@@ -349,7 +349,8 @@ Two AVDs are supported:
   `run-integration-tests.sh` probes `su -c 'id -u'` and marks
   root-requiring tests ignored via `--cfg tawc_skip_root_on_target`.)
 
-A third, **optional** AVD exists for one specific job:
+A third, **optional** AVD (not kept around; create on demand) serves one
+specific job:
 
 - `tawc-api30` — stock API 30 (`system-images;android-30;google_apis;
   x86_64`, kernel 5.4). Not part of any standing test run; create it

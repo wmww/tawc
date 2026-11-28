@@ -2,6 +2,9 @@
 
 #include "rootfs_helpers.h"
 
+#include <cleat/subproc.h>
+#include <stc/cstr.h>
+
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -26,10 +29,21 @@ static int rmrf_one(const char *p, const struct stat *st, int type,
 	return 0;
 }
 
+static int rmrf_unlock(const char *p, const struct stat *st, int type,
+		       struct FTW *ftw)
+{
+	(void)ftw;
+	if ((type == FTW_D || type == FTW_DNR) && (st->st_mode & 0700) != 0700)
+		(void)chmod(p, (st->st_mode & 07777) | 0700);
+	return 0;
+}
+
 /* In-process: fork+exec of sh and rm costs ~30 ms a call on Android,
- * and the kill matrices call this hundreds of times. */
+ * and the kill matrices call this hundreds of times. The pre-order pass
+ * makes dirs writable first: a dead run can leave a 0555 rootfs behind. */
 void rh_rmrf(const char *path)
 {
+	(void)nftw(path, rmrf_unlock, 32, FTW_PHYS);
 	(void)nftw(path, rmrf_one, 32, FTW_DEPTH | FTW_PHYS);
 }
 
@@ -55,16 +69,6 @@ bool rh_copy_file(const char *src, const char *dst, mode_t mode)
 {
 	int s = open(src, O_RDONLY);
 	if (s < 0) {
-		/* Loud about WHICH path is missing. Without this, every
-		 * caller's failure surfaces as a generic
-		 * `test_true(build_rootfs())` panic and the operator has
-		 * to diff fixture lists by hand to find the missing one.
-		 * Common cause on device: build-fixtures bailed mid-list
-		 * (e.g. an aarch64 .S that doesn't assemble), so a fixture
-		 * was never built / pushed. (See test_prod_features.c's
-		 * shared build_rootfs — one missing fixture takes out
-		 * every test in the file regardless of whether the test
-		 * itself uses it.) */
 		fprintf(stderr,
 		        "rh_copy_file: open src=\"%s\" failed: %s\n",
 		        src, strerror(errno));
@@ -115,6 +119,34 @@ bool rh_write_text(const char *path, const char *contents)
 	return ok;
 }
 
+bool rh_build_rootfs(const char *root, const char *const *bins)
+{
+	char p[PATH_MAX];
+	static const char *const dirs[] = { "bin", "etc", "run" };
+	for (size_t i = 0; i < sizeof dirs / sizeof dirs[0]; i++) {
+		snprintf(p, sizeof p, "%s/%s", root, dirs[i]);
+		if (!rh_mkdir_p(p, 0755)) return false;
+	}
+	for (; *bins; bins++) {
+		const char *base = strrchr(*bins, '/');
+		snprintf(p, sizeof p, "%s/bin/%s", root, base ? base + 1 : *bins);
+		if (!rh_copy_file(*bins, p, 0755)) return false;
+	}
+	return true;
+}
+
+int rh_run(const char *bin, const char *const *args)
+{
+	VecStr cmd = c_init(vec_str, {bin});
+	for (; *args; args++) vec_str_push(&cmd, *args);
+	int rc = -1;
+	FailableResult res = run_subproc((SubprocArgs){
+		.vec_cmd = cmd, .exit_code = &rc
+	});
+	failable_result_drop(&res);
+	return rc;
+}
+
 bool rh_make_marker_path(char *out, size_t cap, const char *tag)
 {
 #ifndef TAWCROOT_TEST_TMPDIR
@@ -126,6 +158,14 @@ bool rh_make_marker_path(char *out, size_t cap, const char *tag)
 			 TAWCROOT_TEST_TMPDIR "/tawc-test-%s-%d-%ld%09ld",
 			 tag, (int)getpid(), (long)ts.tv_sec, ts.tv_nsec);
 	return n > 0 && (size_t)n < cap;
+}
+
+/* The host scratch base is per-checkout (see Makefile); nothing else
+ * creates it. Priority 101 runs before cleat's registration
+ * constructors, which build rootfs trees under it. */
+__attribute__((constructor(101))) static void rh_make_tmpdir(void)
+{
+	(void)rh_mkdir_p(TAWCROOT_TEST_TMPDIR, 0755);
 }
 
 bool rh_poll_for_path(const char *path, int ticks)

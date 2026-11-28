@@ -92,14 +92,10 @@ _start:
 	brk     #0
 	.size _start, .-_start
 
-	/* aarch64 sa_restorer is unused — the kernel installs its own VDSO
-	 * trampoline that calls rt_sigreturn (kernel commit "arm64: signal:
-	 * use VDSO sigreturn trampoline if available" + the early
-	 * compat-table fallback that always provides one). The handler
-	 * still passes a non-NULL `sa_restorer`, both because some
-	 * (older) kernels checked for non-zero before zeroing it and because
-	 * it keeps one common code path with x86_64. The trampoline body
-	 * is harmless even if never reached. */
+	/* rt_sigaction(SA_RESTORER) trampoline: arm64's setup_return
+	 * returns through sa_restorer when SA_RESTORER is set (the vDSO
+	 * one only otherwise), so this is what runs after the handler.
+	 * rt_sigreturn is never trapped. */
 	.global tawcroot_sigreturn_trampoline
 	.hidden tawcroot_sigreturn_trampoline
 	.type   tawcroot_sigreturn_trampoline, %function

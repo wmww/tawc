@@ -267,43 +267,9 @@ ensure_tawcroot_device_tests() {
         emulator-*) TAWCROOT_ABI=x86_64 ;;
         *)          TAWCROOT_ABI=aarch64 ;;
     esac
-    local out_dir="$ROOT_DIR/build/tawcroot-$TAWCROOT_ABI"
-    local stamp="$out_dir/.device-tests.stamp"
-    local required=(
-        "$out_dir/libtawcroot-testhost.so"
-        "$out_dir/libtawcroot.so"
-        "$out_dir/tests"
-        "$out_dir/programs"
-    )
-    local need=0
-    local f
-    for f in "${required[@]}"; do
-        [ -e "$f" ] || need=1
-    done
-    if [ "$need" = "0" ] && [ -f "$stamp" ]; then
-        if find "$ROOT_DIR/tawcroot/src" \
-                "$ROOT_DIR/tawcroot/include" \
-                "$ROOT_DIR/tawcroot/tests" \
-                "$ROOT_DIR/tawcroot/build.sh" \
-                "$ROOT_DIR/tawcroot/build-fixtures.sh" \
-                "$ROOT_DIR/deps/deps.list" \
-                "$ROOT_DIR/scripts/lib/deps.sh" \
-                -newer "$stamp" -print -quit | grep -q .; then
-            need=1
-        fi
-    else
-        need=1
-    fi
-
-    if [ "$need" = "0" ]; then
-        echo "=== tawcroot device tests already built ($TAWCROOT_ABI) ==="
-        return
-    fi
-
+    # Incremental: a no-op when nothing changed.
     echo "=== Building tawcroot device tests ($TAWCROOT_ABI) ==="
     "$ROOT_DIR/tawcroot/build.sh" "--abi=$TAWCROOT_ABI" --testhost --tests
-    "$ROOT_DIR/tawcroot/build-fixtures.sh" "$TAWCROOT_ABI"
-    touch "$stamp"
 }
 
 if [ "$DO_BUILD" -eq 1 ]; then

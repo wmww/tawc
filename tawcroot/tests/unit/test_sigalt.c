@@ -5,6 +5,7 @@
 #include <signal.h>
 #include <stdint.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "sigalt.h"
 
@@ -254,6 +255,32 @@ test(sigalt_ensure_gives_fallback_once)
 	test_true(c2.ss_sp == NULL);
 }
 
+/* A trap inside a guest SS_AUTODISARM handler sees no altstack; its
+ * fallback is lost when the guest handler returns. The next one reuses
+ * it instead of claiming a slot per signal, and exit frees it. */
+test(sigalt_ensure_in_autodisarm_handler_reuses_slot)
+{
+	reset();
+	int tid = gettid();
+	stack_t guest = mk(g_buf, SS_AUTODISARM, TAWC_SIGALT_MIN);
+	stack_t cur = DISABLED;
+	commit_ok(&cur, &guest, tid);
+	void *first = NULL;
+	for (int sig = 0; sig < 2 * TAWC_SIGALT_SLOTS; sig++) {
+		stack_t in_handler = DISABLED;   /* kernel disarmed it */
+		tawc_sigalt_ensure(&in_handler, fake_apply);
+		test_true(tawc_sigalt_is_slab(in_handler.ss_sp));
+		if (!first) first = in_handler.ss_sp;
+		test_true(in_handler.ss_sp == first);
+		/* The guest handler's sigreturn restores its altstack. */
+	}
+	/* Exit (on the guest's stack) frees it: a fresh thread gets it. */
+	thread_exit(&guest, tid);
+	stack_t other = DISABLED;
+	test_int_eq(tawc_sigalt_commit(&other, &DISABLED, tid + 1, fake_apply), 0);
+	test_true(other.ss_sp == first);
+}
+
 test(sigalt_thread_exit_hands_back_live_slot_only)
 {
 	reset();
@@ -317,4 +344,34 @@ test(sigalt_retired_slot_freed_by_owner_only)
 	/* The owner's next commit does, and may take it right back. */
 	commit_ok(&cur[0], &small, TID);
 	test_true(cur[0].ss_sp == slot0);
+}
+
+/* A slot another thread is still claiming is not yet anyone's lost
+ * fallback, even when its stale tag still names the thread looking. */
+static stack_t g_probe;
+static long probe_apply(const stack_t *ss)
+{
+	g_probe = DISABLED;
+	tawc_sigalt_ensure(&g_probe, fake_apply);
+	return fake_apply(ss);
+}
+
+test(sigalt_claim_unseen_until_published)
+{
+	reset();
+	int tid = gettid();
+	/* This thread's fallback, lost in an SS_AUTODISARM handler, then
+	 * freed by its exit: the slot keeps the stale tag. */
+	stack_t in_handler = DISABLED;
+	tawc_sigalt_ensure(&in_handler, fake_apply);
+	void *slot = in_handler.ss_sp;
+	stack_t guest = mk(g_buf, 0, TAWC_SIGALT_MIN);
+	thread_exit(&guest, tid);
+
+	stack_t cur = DISABLED;
+	stack_t small = mk(g_buf, 0, TAWC_SIGALT_KERN_MIN);
+	test_int_eq(tawc_sigalt_commit(&cur, &small, tid + 1, probe_apply), 0);
+	test_true(cur.ss_sp == slot);
+	test_true(tawc_sigalt_is_slab(g_probe.ss_sp));
+	test_true(g_probe.ss_sp != slot);
 }

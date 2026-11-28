@@ -1,7 +1,7 @@
 /* Tiny x86_64 static guest fixture: exit_group(42).
  *
- * Used by tests/unit/test_loader_smoke.c to verify the manual loader
- * (parser + mapper + stack synth + trampoline) end-to-end. We pick a
+ * Verifies the manual loader (parser + mapper + stack synth +
+ * trampoline) end-to-end. We pick a
  * specific exit code (42, not 0) so the test fails clearly if the
  * binary never ran or ran the wrong path.
  *

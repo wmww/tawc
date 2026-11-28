@@ -49,8 +49,8 @@ _start:
 	cmp     w0, #42
 	b.ne    .Lfail_code_a
 
-	/* Stage 2: plain clone(SIGCHLD) + execve. With the leaked lock
-	 * this child inherits exec_lock=1 and spins in the handler. */
+	/* Stage 2: plain clone(SIGCHLD) + execve. With leaked exec
+	 * state this child would spin in the handler. */
 	mov     x0, #17                  /* SIGCHLD                       */
 	mov     x1, #0
 	mov     x2, #0
