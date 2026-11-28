@@ -365,8 +365,9 @@ static long do_translate_unix_addr(int nr, const tawcroot_syscall_args *args)
 	struct tawc_sockaddr_un un_out;
 	long new_addrlen;
 	int close_fd;
+	/* addrlen is an int to the kernel. */
 	long t = translate_unix_sockaddr(
-		(const void *)(uintptr_t)args->b, (long)args->c,
+		(const void *)(uintptr_t)args->b, (long)(int)args->c,
 		&un_out, &new_addrlen, nr == TAWC_SYS_bind, &close_fd);
 	if (t < 0) return t;
 	if (t == 0)
@@ -538,7 +539,7 @@ static long rtnl_send_fallback(int fd, long rv,
 static long sendto_native(const tawcroot_syscall_args *args)
 {
 	const void *dest = (const void *)(uintptr_t)args->e;
-	long addrlen = (long)args->f;
+	long addrlen = (long)(int)args->f;  /* an int to the kernel */
 	if (!dest || addrlen <= 0) {
 		return TAWC_RAW(TAWC_SYS_sendto, args->a, args->b, args->c,
 				args->d, args->e, args->f);
@@ -605,7 +606,7 @@ static long sendmsg_native(const tawcroot_syscall_args *args)
 	long new_addrlen;
 	int close_fd;
 	long t = translate_unix_sockaddr(
-		(const void *)(uintptr_t)mh.msg_name, (long)mh.msg_namelen,
+		(const void *)(uintptr_t)mh.msg_name, (long)(int)mh.msg_namelen,
 		&un_out, &new_addrlen, 0, &close_fd);
 	if (t < 0) return t;
 	if (t == 0) {
@@ -675,7 +676,12 @@ static long getname_with_reverse(int nr, long a, long guest_addr_l,
 	_Static_assert(sizeof kbuf >= sizeof(struct tawc_sockaddr_un),
 		       "kernel sockaddr buffer must hold a full sockaddr_un");
 	uint32_t klen = sizeof kbuf;
-	long rv = TAWC_RAW(nr, a, (long)&kbuf, (long)&klen, d, 0, 0);
+	/* An accepted fd stays CLOEXEC until its address is out, so one
+	 * we have to drop never reaches a sibling's fork+exec child. A
+	 * sibling closing and reusing the number first is not covered:
+	 * the kernel copies out before it installs the fd; we can't. */
+	long kd = nr == TAWC_SYS_accept4 ? d | O_CLOEXEC : d;
+	long rv = TAWC_RAW(nr, a, (long)&kbuf, (long)&klen, kd, 0, 0);
 	if (rv < 0) return rv;
 
 	long kern_len = (long)klen;
@@ -714,7 +720,11 @@ static long getname_with_reverse(int nr, long a, long guest_addr_l,
 	else if ((copy && tawc_copy_to_guest(guest_addr, &kbuf, copy) < 0) ||
 		 tawc_copy_to_guest(guest_lenp, &report, sizeof report) < 0)
 		e2 = TAWC_EFAULT;
-	if (e2 == 0) return rv;
+	if (e2 == 0) {
+		if (nr == TAWC_SYS_accept4 && !(d & O_CLOEXEC))
+			TAWC_RAW(TAWC_SYS_fcntl, rv, F_SETFD, 0, 0, 0, 0);
+		return rv;
+	}
 	/* Like the kernel: an accepted connection whose address can't be
 	 * returned is dropped, not left open under an fd nobody knows. */
 	if (nr == TAWC_SYS_accept4) tawc_close((int)rv);
