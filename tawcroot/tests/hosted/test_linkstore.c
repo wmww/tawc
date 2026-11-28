@@ -1074,6 +1074,17 @@ ls_test(linkstore_store_path_canonical_at_configure)
 	test_int_eq((long)st.st_nlink, 2);
 	test_int_eq(close((int)fd), 0);
 
+	/* Neither the store nor its parent exists yet: the deepest
+	 * existing ancestor is canonicalised, the tail kept. */
+	char deep[4600], deep_want[4600];
+	snprintf(deep, sizeof deep, "%s/m1//m2/store", alias);
+	*slash = 0;  /* alias names want's parent */
+	snprintf(deep_want, sizeof deep_want, "%s/m1/m2/store", want);
+	*slash = '/';
+	tawcroot_linkstore_configure(deep);
+	test_int_eq(tawcroot_linkstore_state(), TAWCROOT_STORE_LATENT);
+	test_str_eq(tawcroot_store_host_path, deep_want);
+
 	test_int_eq(unlink(alias), 0);
 }
 

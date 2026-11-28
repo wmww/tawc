@@ -730,22 +730,23 @@ int tawcroot_linkstore_latent_upgrade(void)
  * lock-free: -r may spell it through symlinks (/data/user/0 →
  * /data/data) and every compare against a /proc fd link (linkat
  * backstops, fd-nlink fixup, tmpfile publish) needs the kernel's
- * spelling. A not-yet-created store canonicalises its parent. */
+ * spelling. A not-yet-created store canonicalises its deepest existing
+ * ancestor; the missing tail holds no symlinks. */
 static void canonicalise_store_path(void)
 {
 	char *path = tawcroot_store_host_path;
 	size_t len = tawcroot_store_host_path_len;
-	const char *base = "";
-	long fd = tawc_openat(AT_FDCWD, path, O_PATH | O_CLOEXEC, 0);
-	if (fd < 0) {
-		size_t cut = len;
-		while (cut > 0 && path[cut - 1] != '/') cut--;
-		if (cut <= 1 || cut == len) return;
-		path[cut - 1] = 0;
+	size_t cut = len;
+	long fd;
+	for (;;) {
+		char saved = path[cut];
+		path[cut] = 0;
 		fd = tawc_openat(AT_FDCWD, path, O_PATH | O_CLOEXEC, 0);
-		path[cut - 1] = '/';
-		if (fd < 0) return;
-		base = path + cut;
+		path[cut] = saved;
+		if (fd >= 0) break;
+		while (cut > 0 && path[cut - 1] != '/') cut--;
+		while (cut > 1 && path[cut - 1] == '/') cut--;
+		if (cut <= 1) return;
 	}
 	TAWCROOT_PATH_SCRATCH_AUTO(scratch);
 	char *buf = scratch->buf[0];
@@ -753,11 +754,15 @@ static void canonicalise_store_path(void)
 					       TAWCROOT_PATH_SCRATCH_SIZE);
 	tawc_close((int)fd);
 	if (n <= 0) return;
+	/* The tail, slash runs collapsed as the kernel would spell it. */
 	size_t pos = (size_t)n;
-	if (base[0] &&
-	    (tawc_str_append(buf, TAWCROOT_PATH_SCRATCH_SIZE, &pos, "/") ||
-	     tawc_str_append(buf, TAWCROOT_PATH_SCRATCH_SIZE, &pos, base)))
-		return;
+	for (size_t i = cut; i < len; i++) {
+		if (path[i] == '/' && (buf[pos - 1] == '/' || i + 1 == len))
+			continue;
+		if (pos + 1 >= TAWCROOT_PATH_SCRATCH_SIZE) return;
+		buf[pos++] = path[i];
+	}
+	buf[pos] = 0;
 	if (tawc_str_copy(path, sizeof tawcroot_store_host_path, buf) > 0)
 		tawcroot_store_host_path_len = pos;
 }
