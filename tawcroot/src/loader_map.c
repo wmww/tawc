@@ -10,6 +10,7 @@
 #include <stdint.h>
 
 #include "errno_neg.h"
+#include "loader_exec.h"
 #include "loader_map.h"
 #include "raw_sys.h"
 #include "tawc_string.h"
@@ -35,16 +36,11 @@ static int loader_prot_to_mmap(unsigned p)
  * comparing the returned address to the request and synthesise
  * `-EEXIST` (with an undo munmap) when they disagree, restoring the
  * modern-kernel error contract. */
-static uintptr_t map(void *addr, size_t len, int prot, int flags, int fd,
-                     uint64_t offset)
-{
-	return (uintptr_t)tawc_mmap(addr, len, prot, flags, fd, (long)offset);
-}
-
 static uintptr_t mmap_fixed_noreplace_checked(
 	void *addr, size_t len, int prot, int flags, int fd, uint64_t offset)
 {
-	uintptr_t rv = map(addr, len, prot, flags, fd, offset);
+	uintptr_t rv = (uintptr_t)tawc_mmap(addr, len, prot, flags, fd,
+	                                     (long)offset);
 	if (tawc_loader_mmap_is_err(rv)) return rv;
 	if (rv != (uintptr_t)addr) {
 		(void)tawc_munmap((void *)rv, len);
@@ -114,9 +110,11 @@ long tawc_loader_map(const struct tawc_loader_image *img, int fd,
 		size_t span = (size_t)img->addr_max;
 		size_t align = img->max_align <= MAX_HONOURED_ALIGN
 			? (size_t)img->max_align : 0;
-		size_t extra = align > 4096 ? align : 0;
-		uintptr_t rv = map((void *)0, span + extra, TAWC_MM_PROT_NONE,
-		                   TAWC_MM_MAP_PRIVATE | TAWC_MM_MAP_ANON, -1, 0);
+		/* mmap already aligns to the page. */
+		size_t extra = align > tawcroot_host_page_size() ? align : 0;
+		uintptr_t rv = (uintptr_t)tawc_mmap(
+			(void *)0, span + extra, TAWC_MM_PROT_NONE,
+			TAWC_MM_MAP_PRIVATE | TAWC_MM_MAP_ANON, -1, 0);
 		if (tawc_loader_mmap_is_err(rv))
 			return tawc_loader_mmap_errno(rv);
 		base = rv;
@@ -159,8 +157,9 @@ long tawc_loader_map(const struct tawc_loader_image *img, int fd,
 				 * would refuse to overwrite our PROT_NONE
 				 * reservation. */
 				int flags = TAWC_MM_MAP_PRIVATE | TAWC_MM_MAP_FIXED;
-				rv = map((void *)seg_va, s->file_size, load_prot,
-				         flags, fd, s->file_offset);
+				rv = (uintptr_t)tawc_mmap(
+					(void *)seg_va, s->file_size, load_prot,
+					flags, fd, (long)s->file_offset);
 			} else {
 				int flags = TAWC_MM_MAP_PRIVATE |
 				            TAWC_MM_MAP_FIXED_NOREPLACE;
@@ -199,8 +198,8 @@ long tawc_loader_map(const struct tawc_loader_image *img, int fd,
 			if (is_dyn) {
 				int flags = TAWC_MM_MAP_PRIVATE |
 				            TAWC_MM_MAP_ANON | TAWC_MM_MAP_FIXED;
-				rv = map((void *)avirt, alen, seg_prot, flags,
-				         -1, 0);
+				rv = (uintptr_t)tawc_mmap((void *)avirt, alen,
+				                          seg_prot, flags, -1, 0);
 			} else {
 				int flags = TAWC_MM_MAP_PRIVATE |
 				            TAWC_MM_MAP_ANON |
