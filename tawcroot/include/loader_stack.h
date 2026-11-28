@@ -137,14 +137,6 @@ long tawc_loader_build_stack(void *region_low, size_t region_size,
  * (strings, vectors, auxv, alignment). */
 size_t tawc_loader_stack_bytes(const struct tawc_loader_stack_input *in);
 
-/* Walk a synthesized stack at `sp` the way a libc _start does and
- * return argc/argv/envp/auxv. A test oracle. */
-void tawc_loader_walk_stack(uintptr_t sp,
-                            int *out_argc,
-                            char *const **out_argv,
-                            char *const **out_envp,
-                            const struct tawc_loader_aux_entry **out_auxv);
-
 #ifdef __cplusplus
 }
 #endif

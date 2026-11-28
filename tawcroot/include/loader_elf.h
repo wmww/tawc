@@ -1,45 +1,11 @@
-/* In-process ELF loader: parser + segment geometry.
+/* In-process ELF loader, pure half: parse ELF and program headers
+ * into a `tawc_loader_image` (PT_LOAD geometry, PT_INTERP, PT_PHDR)
+ * for loader_map.c, plus the "#!" line parser. No syscalls; unit-
+ * tested from cleat. 64-bit little-endian only; the caller checks
+ * e_machine. Section headers, symbols and relocations are ld.so's.
  *
- * =======================================================================
- *  WHAT THIS IS
- * =======================================================================
- *
- * Phase-2 of tawcroot needs to load an ELF binary (and its ld.so) into
- * the current address space without invoking `execve`, because doing
- * so resets our SIGSYS handler and the inherited seccomp filter then
- * SIGSYS-kills the guest's first path-bearing syscall. See
- * notes/tawcroot/path-translation.md §"execve handling in detail".
- *
- * This header is the *parser + geometry* half: it consumes raw ELF
- * bytes and produces a `tawc_loader_image` describing what the mapper
- * (loader_map.c, separate file) needs to do. No syscalls live here —
- * the parser is pure data math, fully unit-testable from cleat.
- *
- * =======================================================================
- *  WHAT IT IS NOT
- * =======================================================================
- *
- * - Not a full ELF reader: we ignore section headers, symbol tables,
- *   dynamic relocations, debug info. ld.so does relocations; we just
- *   place PT_LOAD segments and (later) jump to ld.so's entry.
- * - Not a relocator: ET_DYN load addresses come from the *mapper*
- *   choosing a free range; the parser only reports the size of the
- *   span and the per-segment offsets within it.
- * - Not multi-arch tolerant: each tawcroot binary loads guests for its
- *   own architecture only (an aarch64 tawcroot does not load x86_64
- *   guests). The parser reports `e_machine` and the caller checks it.
- *
- * =======================================================================
- *  REFERENCE READING (no code is copied)
- * =======================================================================
- *
- *  - musl `ldso/dynlink.c::map_library` — canonical layout walk; we
- *    derive the same `addr_min`/`addr_max` discipline and the BSS
- *    partial-page split from there.
- *  - Linux `fs/binfmt_elf.c::load_elf_binary` — what the kernel does
- *    on `execve`; the file we are partly reproducing.
- *  - System V ABI ELF spec (`man 5 elf` and the ABI document) — the
- *    binary format itself.
+ * References (no code copied): musl ldso/dynlink.c map_library,
+ * Linux fs/binfmt_elf.c load_elf_binary, fs/binfmt_script.c.
  */
 
 #pragma once

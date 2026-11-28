@@ -212,29 +212,3 @@ long tawc_loader_build_stack(void *region_low, size_t region_size,
 	out->data_hi = hi;
 	return 0;
 }
-
-void tawc_loader_walk_stack(uintptr_t sp,
-                            int *out_argc,
-                            char *const **out_argv,
-                            char *const **out_envp,
-                            const struct tawc_loader_aux_entry **out_auxv)
-{
-	uintptr_t w = sp;
-	int argc = (int)*(uint64_t *)w;
-	w += sizeof(uint64_t);
-
-	char *const *argv = (char *const *)w;
-	w += (size_t)(argc + 1) * sizeof(uintptr_t);
-
-	char *const *envp = (char *const *)w;
-	while (*(uint64_t *)w) w += sizeof(uint64_t);
-	w += sizeof(uint64_t);  /* skip NULL */
-
-	const struct tawc_loader_aux_entry *auxv =
-	    (const struct tawc_loader_aux_entry *)w;
-
-	if (out_argc)  *out_argc  = argc;
-	if (out_argv)  *out_argv  = argv;
-	if (out_envp)  *out_envp  = envp;
-	if (out_auxv)  *out_auxv  = auxv;
-}

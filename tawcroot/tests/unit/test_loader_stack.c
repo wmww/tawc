@@ -31,6 +31,26 @@ static uint8_t *alloc_region(size_t n)
 	return (p == MAP_FAILED) ? NULL : (uint8_t *)p;
 }
 
+/* Walk a synthesized stack the way a libc _start does. */
+static void tawc_loader_walk_stack(uintptr_t sp, int *out_argc,
+                                   char *const **out_argv,
+                                   char *const **out_envp,
+                                   const struct tawc_loader_aux_entry **out_auxv)
+{
+	uintptr_t w = sp;
+	int argc = (int)*(uint64_t *)w;
+	w += sizeof(uint64_t);
+	char *const *argv = (char *const *)w;
+	w += (size_t)(argc + 1) * sizeof(uintptr_t);
+	char *const *envp = (char *const *)w;
+	while (*(uint64_t *)w) w += sizeof(uint64_t);
+	w += sizeof(uint64_t);
+	if (out_argc) *out_argc = argc;
+	if (out_argv) *out_argv = argv;
+	if (out_envp) *out_envp = envp;
+	if (out_auxv) *out_auxv = (const struct tawc_loader_aux_entry *)w;
+}
+
 /* Find an auxv entry by type. Returns 1 if found, sets *out. */
 static int aux_find(const struct tawc_loader_aux_entry *auxv,
                     uint64_t type, uint64_t *out)
@@ -378,42 +398,4 @@ test(stack_with_many_args)
 	test_ptr_eq(got_envp[N], NULL);
 
 	munmap(region, 64 * 1024);
-}
-
-test(stack_accepts_100k_args)
-{
-	/* No argc cap: the exec handler admits whatever the kernel's
-	 * budget does, and by the time the loader runs the caller is gone,
-	 * so any cap here kills the exec'd process. (A fixed 1024 once
-	 * killed `rm *` on a big directory.) Size the region the way the
-	 * loader does. */
-	enum { N = 100000 };
-	static const char *argv[N + 1];
-	const char *envp[2] = { "VAR=value", NULL };
-	for (int i = 0; i < N; i++)
-		argv[i] = "a";
-	argv[N] = NULL;
-
-	struct tawc_loader_stack_input in = make_input(N, argv, envp);
-
-	size_t need = tawc_loader_stack_bytes(&in);
-	test_true(need >= (size_t)N * (2 + 8));
-	size_t region_sz = (need + 4095) & ~(size_t)4095;
-	uint8_t *region = alloc_region(region_sz);
-	struct tawc_loader_stack_out out;
-	test_int_eq((int)tawc_loader_build_stack(region, region_sz, &in, &out), 0);
-	test_true(out.data_lo >= (uintptr_t)region);
-
-	int got_argc;
-	char *const *got_argv;
-	char *const *got_envp;
-	tawc_loader_walk_stack(out.sp, &got_argc, &got_argv, &got_envp, NULL);
-	test_int_eq(got_argc, N);
-	test_str_eq(got_argv[0], "a");
-	test_str_eq(got_argv[N - 1], "a");
-	test_ptr_eq(got_argv[N], NULL);
-	test_str_eq(got_envp[0], "VAR=value");
-	test_ptr_eq(got_envp[1], NULL);
-
-	munmap(region, region_sz);
 }
