@@ -7,11 +7,11 @@ shared inode, live `st_nlink`, any-order unlink, regular-file
 NOFOLLOW/readlink semantics. This note records the shipped design,
 format, and behavior (distilled from the completed — and since
 deleted — plans/tawcroot-full-link-emulation.md).
-Code: `src/linkstore.c`, `include/linkstore.h`,
-handler integration in `src/syscalls_link.c` (linkat/renameat2),
-`src/syscalls_stat.c` (stats), `src/syscalls_fs.c` (unlinkat/openat/
-readlinkat/symlinkat/utimensat/fchownat) and
-`src/syscalls_fd.c` (getdents64 d_type rewrite), `src/syscalls_xattr.c`.
+Code: `src/linkstore.c`, `include/linkstore.h`; handler integration in
+`src/syscalls_link.c` (linkat/renameat2/unlinkat/symlinkat),
+`src/syscalls_stat.c`, `src/syscalls_fs.c` (openat/readlinkat/
+utimensat/fchownat), `src/syscalls_xattr.c` and `src/syscalls_fd.c`
+(getdents64 d_type rewrite).
 
 ## On-disk format (store version 1)
 

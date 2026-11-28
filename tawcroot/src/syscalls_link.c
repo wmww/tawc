@@ -1,4 +1,5 @@
-/* linkat / renameat: the hardlink-emulation front end
+/* Name creation and removal — linkat, renameat, unlinkat, symlinkat —
+ * and with them the hardlink-emulation front end
  * (notes/tawcroot/link-emulation.md); the store is linkstore.c. */
 
 #include <stddef.h>
@@ -14,11 +15,13 @@
 #include "path.h"
 #include "path_scratch.h"
 #include "raw_sys.h"
+#include "shm.h"
 #include "syscalls_fs.h"
 #include "syscalls_fs_internal.h"
 #include "sysnr.h"
 #include "tawc_string.h"
 #include "tawc_uapi.h"
+#include "usercopy.h"
 
 /* v1 link emulation, for when the store can't be used (none configured
  * or creatable, cross-fs bind source, a name in a bind): move the file
@@ -262,6 +265,67 @@ static long handle_linkat(const tawcroot_syscall_args *args, ucontext_t *uc)
 			    npath, rv);
 }
 
+/* unlink of an emulated name is a counted DEL. AT_REMOVEDIR passes
+ * through: the kernel ENOTDIRs a symlink leaf itself. */
+static long handle_unlinkat(const tawcroot_syscall_args *args, ucontext_t *uc)
+{
+	(void)uc;
+	int dirfd = (int)args->a;
+	int flag = (int)args->c;
+	TAWCROOT_PATH_SCRATCH_AUTO(scratch);
+	long e = tawcroot_fs_fetch_path(scratch, 0,
+					(const char *)(uintptr_t)args->b);
+	if (e) return e;
+
+	const char *shm_name;
+	int kind = tawcroot_fs_classify_shm(scratch->buf[0], &shm_name);
+	if (kind == SHM_PEEK_NAME)
+		return (flag & AT_REMOVEDIR) ? TAWC_ENOTDIR
+					     : tawcroot_shm_unlink(shm_name);
+	if (kind == SHM_PEEK_DIR)
+		return (flag & AT_REMOVEDIR) ? TAWC_EBUSY : TAWC_EISDIR;
+
+	struct fs_path t;
+	e = tawcroot_fs_translate_local(scratch, 0, dirfd,
+					TAWCROOT_PATH_PARENT_REMOVE,
+					TAWCROOT_PATH_INTENT_WRITE, &t);
+	if (e) return e;
+	/* The kernel's errnos for "/" (rmdir(".") would be EINVAL). */
+	if (t.is_root)
+		return (flag & AT_REMOVEDIR) ? TAWC_EBUSY : TAWC_EISDIR;
+	char tok[TAWCROOT_LINK_TOKEN_MAX];
+	if (!(flag & AT_REMOVEDIR) && tawcroot_fs_emulated_leaf(&t, tok))
+		return tawcroot_link_del(tok, t.fd, t.path);
+	return TAWC_RAW(TAWC_SYS_unlinkat, t.fd, (long)t.path, flag, 0, 0, 0);
+}
+
+/* Only the destination is a path. Forgery guard: a guest-authored
+ * `tawcroot:` target would be a phantom referrer of a cluster, the one
+ * route to data loss; refused even with no store open, since such a
+ * target would go live once one is. */
+static long handle_symlinkat(const tawcroot_syscall_args *args,
+			     ucontext_t *uc)
+{
+	(void)uc;
+	TAWCROOT_PATH_SCRATCH_AUTO(scratch);
+	char *tgt = scratch->buf[2];
+	long tn = tawc_copy_string_from_guest(tgt, TAWCROOT_PATH_SCRATCH_SIZE,
+					      (const char *)(uintptr_t)args->a);
+	if (tn < 0) return tn;
+	if (tn >= TAWCROOT_LINK_GUARD_PREFIX_LEN &&
+	    memcmp(tgt, TAWCROOT_LINK_GUARD_PREFIX,
+		   TAWCROOT_LINK_GUARD_PREFIX_LEN) == 0)
+		return TAWC_EPERM;
+	struct fs_path t;
+	long e = tawcroot_fs_translate_at(scratch, 0, (int)args->b,
+					  (const char *)(uintptr_t)args->c,
+					  TAWCROOT_PATH_PARENT_CREATE,
+					  TAWCROOT_PATH_INTENT_WRITE, &t);
+	if (e) return e;
+	return TAWC_RAW(TAWC_SYS_symlinkat, (long)tgt, t.fd,
+			(long)tawcroot_fs_arg(&t), 0, 0, 0);
+}
+
 /* renameat and renameat2 share this; renameat is flags 0. Both operands
  * are write intents, so an RO bind EROFSes before anything else. */
 static long do_renameat(int olddirfd, const char *oldpath,
@@ -321,4 +385,6 @@ void tawcroot_fs_link_register(void)
 	tawcroot_dispatch_install(TAWC_SYS_linkat,      handle_linkat);
 	tawcroot_dispatch_install(TAWC_SYS_renameat,    handle_renameat);
 	tawcroot_dispatch_install(TAWC_SYS_renameat2,   handle_renameat2);
+	tawcroot_dispatch_install(TAWC_SYS_unlinkat,    handle_unlinkat);
+	tawcroot_dispatch_install(TAWC_SYS_symlinkat,   handle_symlinkat);
 }
