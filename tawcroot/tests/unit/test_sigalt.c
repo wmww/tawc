@@ -5,6 +5,7 @@
 #include <signal.h>
 #include <stdint.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "sigalt.h"
 
@@ -252,6 +253,32 @@ test(sigalt_ensure_gives_fallback_once)
 	tawc_sigalt_ensure(&c2, fake_apply);
 	test_int_eq(c2.ss_flags, SS_DISABLE);
 	test_true(c2.ss_sp == NULL);
+}
+
+/* A trap inside a guest SS_AUTODISARM handler sees no altstack; its
+ * fallback is lost when the guest handler returns. The next one reuses
+ * it instead of claiming a slot per signal, and exit frees it. */
+test(sigalt_ensure_in_autodisarm_handler_reuses_slot)
+{
+	reset();
+	int tid = gettid();
+	stack_t guest = mk(g_buf, SS_AUTODISARM, TAWC_SIGALT_MIN);
+	stack_t cur = DISABLED;
+	commit_ok(&cur, &guest, tid);
+	void *first = NULL;
+	for (int sig = 0; sig < 2 * TAWC_SIGALT_SLOTS; sig++) {
+		stack_t in_handler = DISABLED;   /* kernel disarmed it */
+		tawc_sigalt_ensure(&in_handler, fake_apply);
+		test_true(tawc_sigalt_is_slab(in_handler.ss_sp));
+		if (!first) first = in_handler.ss_sp;
+		test_true(in_handler.ss_sp == first);
+		/* The guest handler's sigreturn restores its altstack. */
+	}
+	/* Exit (on the guest's stack) frees it: a fresh thread gets it. */
+	thread_exit(&guest, tid);
+	stack_t other = DISABLED;
+	test_int_eq(tawc_sigalt_commit(&other, &DISABLED, tid + 1, fake_apply), 0);
+	test_true(other.ss_sp == first);
 }
 
 test(sigalt_thread_exit_hands_back_live_slot_only)
