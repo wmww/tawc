@@ -64,7 +64,7 @@ static long link_fallback_v1(int src_fd, const char *src_suf,
  * passthroughs aren't reserved and count as not in a bind. */
 static int fs_path_in_bind(const struct fs_path *t)
 {
-	return t->fd != tawcroot_rootfs_fd &&
+	return t->fd != tawcroot_view_rootfs_fd() &&
 	       t->fd != tawcroot_store_link_fd &&
 	       tawcroot_fd_is_reserved(t->fd);
 }
@@ -167,9 +167,7 @@ static long linkat_empty_path(struct tawcroot_path_scratch *scratch,
 					    TAWCROOT_PATH_SCRATCH_SIZE) <= 0)
 		return TAWC_EXDEV;
 	/* In view but not under the rootfs: a bind. */
-	int src_in_bind = !tawcroot_host_path_under(
-		hostp, (size_t)hn, tawcroot_rootfs_host_path,
-		tawcroot_rootfs_host_path_len);
+	int src_in_bind = !tawcroot_host_path_under_rootfs(hostp, (size_t)hn);
 	return link_emulate(AT_FDCWD, hostp, src_in_bind, &tnew, npath, rv);
 }
 

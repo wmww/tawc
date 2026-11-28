@@ -553,8 +553,14 @@ seqlock write section (`tawcroot_view_write_begin`/`end`, path.c); the
 view-reading entry points (translate, reverse translation, the RO
 checks) retry a pass that raced it, so another thread sees the old view
 or the new one, never a mix (`hosted_chroot_swap_is_atomic_for_readers`).
-Direct reads of the view globals elsewhere (exec ferry, shm, getdents'
-delink gate, linkat's in-bind test) are outside it.
+Readers outside path.c use its accessors, which retry the same way:
+`tawcroot_view_snapshot` (the exec ferry), `tawcroot_view_rootfs_fd`
+(shm, linkat), `tawcroot_host_path_under_rootfs` (getdents' delink
+gate, linkat), `tawcroot_view_fd_host_path` (AF_UNIX rendering). The
+writer backs the old view up first, so a fork child that inherits a
+write in progress (odd sequence, no writer in `tawc_seq_writers`, as in
+`seqlock.h`) rolls it back instead of spinning
+(`hosted_chroot_fork_mid_swap_child_rolls_back`).
 `pivot_root` stays `-EPERM`.
 
 ## Read-only binds

@@ -89,7 +89,7 @@ static long handle_chroot(const tawcroot_syscall_args *args, ucontext_t *uc)
 	long fd = open_chroot_target(gpath, &ro, &route);
 	if (fd < 0) return fd;
 	/* chroot("/"), chroot("."): the view is unchanged. */
-	if (route == tawcroot_rootfs_fd && same_inode((int)fd, route)) {
+	if (route == tawcroot_view_rootfs_fd() && same_inode((int)fd, route)) {
 		tawc_close((int)fd);
 		return 0;
 	}
@@ -116,8 +116,8 @@ static long handle_chroot(const tawcroot_syscall_args *args, ucontext_t *uc)
 		return resv;
 	}
 
-	int old_root = tawcroot_rootfs_fd;
 	tawcroot_view_write_begin();
+	int old_root = tawcroot_rootfs_fd;
 	tawcroot_path_binds_reanchor(tawcroot_binds, tawcroot_n_binds,
 				     gn < 0 ? NULL : guest);
 	for (size_t i = 0; i < (size_t)hn; i++)

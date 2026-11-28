@@ -124,20 +124,6 @@ struct tawc_sockaddr_un {
  * and `getsockname()` reports a synthesized sockaddr_nl (see
  * getname_with_reverse) so `monitor_set_nl_address()` succeeds. */
 
-/* Look up the host path stored for `base_fd`. Matches against rootfs
- * first, then the bind table. Returns NULL if nothing matches; in that
- * case the caller falls back to /proc/self/fd/. */
-static const char *host_path_for_base_fd(int base_fd)
-{
-	if (base_fd == tawcroot_rootfs_fd && tawcroot_rootfs_host_path_len > 0)
-		return tawcroot_rootfs_host_path;
-	for (size_t i = 0; i < tawcroot_n_binds; i++) {
-		if (tawcroot_binds[i].src_fd == base_fd)
-			return tawcroot_binds[i].src;
-	}
-	return 0;
-}
-
 /* Render `<host_prefix>/<suffix>` into `dst`. Used when we know the
  * host-absolute path of the base directory; the kernel's namei resolves
  * a regular path uniformly, sidestepping the AF_UNIX-specific quirk
@@ -145,12 +131,14 @@ static const char *host_path_for_base_fd(int base_fd)
  * ENOENT for bind/connect on some Android kernel + app-sandbox combos
  * (see tawcroot-gpg-agent-hangs-from-app-context fix). Returns byte
  * count excluding NUL, or -ENAMETOOLONG if it doesn't fit in `cap`. */
-static long render_host_path(char *dst, size_t cap,
-                             const char *host_prefix, const char *suffix)
+static long render_host_path(char *dst, size_t cap, int base_fd,
+                             const char *suffix)
 {
-	size_t i = 0;
-	long e = tawc_str_append(dst, cap, &i, host_prefix);
-	if (!e && suffix && suffix[0]) {
+	long n = tawcroot_view_fd_host_path(base_fd, dst, cap);
+	if (n < 0) return n;
+	size_t i = (size_t)n;
+	long e = 0;
+	if (suffix && suffix[0]) {
 		e = tawc_str_append(dst, cap, &i, "/");
 		if (!e) e = tawc_str_append(dst, cap, &i, suffix);
 	}
@@ -336,19 +324,13 @@ static long translate_unix_sockaddr(const void *guest_addr, long addrlen,
 	if (r.err) return r.err;
 
 	un_out->sun_family = AF_UNIX_FAMILY;
-	const char *host_prefix = host_path_for_base_fd(r.base_fd);
-	long n;
-	if (host_prefix) {
-		n = render_host_path(un_out->sun_path, sizeof un_out->sun_path,
-				     host_prefix, suffix);
-		if (n == TAWC_ENAMETOOLONG)
-			n = tawc_proc_fd_path(un_out->sun_path,
-					      sizeof un_out->sun_path,
-					      r.base_fd, suffix);
-	} else {
+	/* The base fd's host prefix (the rootfs or a bind src), else
+	 * /proc/self/fd/N. */
+	long n = render_host_path(un_out->sun_path, sizeof un_out->sun_path,
+				  r.base_fd, suffix);
+	if (n == TAWC_ENOENT || n == TAWC_ENAMETOOLONG)
 		n = tawc_proc_fd_path(un_out->sun_path, sizeof un_out->sun_path,
 				      r.base_fd, suffix);
-	}
 	if (n == TAWC_ENAMETOOLONG)
 		n = render_parent_fd_path(un_out->sun_path,
 					  sizeof un_out->sun_path,
@@ -407,10 +389,12 @@ static long expand_proc_fd_sun_path(const char *host, long hl,
 	const char *rest = host + i + 1;
 
 	size_t pos = 0;
-	const char *known = host_path_for_base_fd((int)fd);
-	long e;
-	if (known) {
-		e = tawc_str_append(out, out_cap, &pos, known);
+	long e = tawcroot_view_fd_host_path((int)fd, out, out_cap);
+	if (e >= 0) {
+		pos = (size_t)e;
+		e = 0;
+	} else if (e != TAWC_ENOENT) {
+		return e;
 	} else if (sock_parent_fd_known((int)fd)) {
 		e = tawcroot_proc_fd_to_host_path((int)fd, out, out_cap);
 		if (e < 0) return e;

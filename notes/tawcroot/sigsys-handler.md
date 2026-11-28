@@ -172,14 +172,13 @@ Rules:
   well-known-link memo) are written at supervisor init and otherwise
   only by the `chroot` handler. There is no cached guest cwd:
   `AT_FDCWD` paths derive from the kernel cwd via raw `getcwd`.
-- **chroot race.** `handle_chroot` (`src/chroot.c`) zeroes the host
-  path length, writes the bytes, republishes the length, then swaps
-  the fd; the old root fd stays reserved because another thread may be
-  mid-translation on it. A concurrent reader sees the old view or an
-  empty one (`-ENOENT`); without barriers aarch64 gives no hard
-  guarantee, but the worst case is one wrong or failed path syscall.
-  Accepted: chroot callers (pacman hooks) are effectively
-  single-threaded. A seqlock snapshot is the fix if that changes.
+- **chroot race.** `handle_chroot` (`src/chroot.c`) swaps the view in
+  a sequence-lock write section (path.c); every reader outside path.c
+  goes through a path.c accessor that retries across it (translation,
+  `tawcroot_view_snapshot` for exec, `tawcroot_view_rootfs_fd`, ...),
+  so a thread sees the old view or the new one. The old root fd stays
+  reserved because another thread may be mid-translation on it. A fork
+  child of a write in progress rolls the view back (path.c).
 - **Other mutable process-wide state** must be lock-free and
   handler-safe: the identity and the guest's SIGSYS action are under
   one seqlock pattern (`include/seqlock.h`); the reserved-fd table, the
