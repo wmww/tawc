@@ -17,6 +17,7 @@
 #include "sysnr.h"
 
 #define BPF_BAD 0xfffffffeu
+#define ENOSYS_RET (SECCOMP_RET_ERRNO | 38)
 
 /* Interpreter for the subset the builder emits. *steps counts executed
  * instructions; *loads_other is set when anything but nr/arch is
@@ -64,6 +65,8 @@ static uint32_t reference(const struct tawcroot_trap *t, size_t n,
 			  const struct seccomp_data *d)
 {
 	if (d->arch != arch) return SECCOMP_RET_KILL_PROCESS;
+	if (arch == AUDIT_ARCH_X86_64 && (uint32_t)d->nr >= 0x40000000u)
+		return ENOSYS_RET;
 	for (size_t i = 0; i < n; i++) {
 		if (t[i].nr != d->nr) continue;
 		int hit = t[i].n_preds == 0;
@@ -175,6 +178,24 @@ test(filter_untrapped_numbers_are_constant_allow)
 	       n, len, max_untrapped, max_trapped);
 	test_true(max_untrapped <= 24);
 	test_true(max_trapped <= 40);
+}
+
+test(filter_x32_numbers_are_enosys)
+{
+	struct tawcroot_trap t[] = { { .nr = TAWC_SYS_openat } };
+	struct seccomp_data d = {
+		.nr = 0x40000000 | TAWC_SYS_openat, .arch = AUDIT_ARCH_X86_64,
+		.instruction_pointer = STUB + 2,
+	};
+	long len = build(t, 1, AUDIT_ARCH_X86_64);
+	test_int_eq(run(g_prog, (size_t)len, &d, 0, 0), ENOSYS_RET);
+	d.nr = -1;
+	test_int_eq(run(g_prog, (size_t)len, &d, 0, 0), ENOSYS_RET);
+	/* arm64 has no such ABI: nothing to catch. */
+	len = build(t, 1, AUDIT_ARCH_AARCH64);
+	d.arch = AUDIT_ARCH_AARCH64;
+	d.nr = 0x40000000 | TAWC_SYS_openat;
+	test_int_eq(run(g_prog, (size_t)len, &d, 0, 0), SECCOMP_RET_ALLOW);
 }
 
 test(filter_predicates)

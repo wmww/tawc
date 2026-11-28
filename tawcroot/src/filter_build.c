@@ -5,7 +5,7 @@
  * Shape:
  *
  *     LD arch; wrong arch            → KILL_PROCESS
- *     LD nr
+ *     LD nr;   x86_64 nr ≥ 2^30      → ERRNO(ENOSYS)   (x32 ABI)
  *     binary search on nr; untrapped → ALLOW
  *     trapped: predicates (if any) hold, else → ALLOW
  *     tail: ip == stub return        → ALLOW, else TRAP
@@ -20,12 +20,15 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <linux/audit.h>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
 
 #include "errno_neg.h"
 #include "filter_build.h"
 
+#define X32_SYSCALL_BIT 0x40000000u
+#define ENOSYS_ERRNO    38
 #define LEAF            4               /* linear scan below this */
 #define TO_TAIL         0xffffffffu     /* JA placeholder, patched last */
 
@@ -107,6 +110,10 @@ long tawcroot_build_filter(struct sock_filter *prog, size_t prog_cap,
 	emit(&b, BPF_JMP | BPF_JEQ | BPF_K, audit_arch, 1, 0);
 	RET(&b, SECCOMP_RET_KILL_PROCESS);
 	LD(&b, offsetof(struct seccomp_data, nr));
+	if (audit_arch == AUDIT_ARCH_X86_64) {
+		emit(&b, BPF_JMP | BPF_JGE | BPF_K, X32_SYSCALL_BIT, 0, 1);
+		RET(&b, SECCOMP_RET_ERRNO | ENOSYS_ERRNO);
+	}
 	emit_tree(&b, traps, n_traps);
 
 	size_t tail = b.n;
