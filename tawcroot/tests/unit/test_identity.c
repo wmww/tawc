@@ -15,9 +15,11 @@
 #include "errno_neg.h"
 #include "identity.h"
 #include "sysnr.h"
+#include "usercopy.h"
 
 static long ident_sys(TestCtx *test_ctx, long nr, long a, long b, long c)
 {
+	if (!tawc_usercopy_works) test_int_eq(tawc_usercopy_init(), 0);
 	tawcroot_handler_fn fn = tawcroot_dispatch_get((int)nr);
 	test_nonnull((void *)fn);
 	tawcroot_syscall_args args = { .nr = nr, .a = a, .b = b, .c = c };
@@ -34,6 +36,29 @@ test(identity_getgroups_sorted)
 	test_int_eq(isys(TAWC_SYS_getgroups, 8, out, 0), 5);
 	const uint32_t want[] = { 0, 4, 4, 27, 100 };
 	for (int i = 0; i < 5; i++) test_int_eq(out[i], want[i]);
+	tawcroot_identity_reset();
+}
+
+test(identity_groups_rules)
+{
+	tawcroot_dispatch_init();
+	uint32_t buf[TAWC_IDENTITY_NGROUPS + 1] = { 77 };
+	test_int_eq(isys(TAWC_SYS_getgroups, 0, 0, 0), 1);
+	test_int_eq(isys(TAWC_SYS_getgroups, TAWC_IDENTITY_NGROUPS, buf, 0), 1);
+	test_int_eq(buf[0], 0);
+	uint32_t two[2] = { 5, 7 };
+	test_int_eq(isys(TAWC_SYS_setgroups, 2, two, 0), 0);
+	test_int_eq(isys(TAWC_SYS_getgroups, 1, buf, 0), TAWC_EINVAL);
+	test_int_eq(isys(TAWC_SYS_getgroups, -1, buf, 0), TAWC_EINVAL);
+	/* Over the fixed shadow: kernel-plausible ENOMEM. */
+	test_int_eq(isys(TAWC_SYS_setgroups, TAWC_IDENTITY_NGROUPS + 1, buf, 0),
+		    TAWC_ENOMEM);
+	test_int_eq(isys(TAWC_SYS_setgroups, -1, buf, 0), TAWC_EINVAL);
+	test_int_eq(isys(TAWC_SYS_setgroups, 0, 0, 0), 0);
+	test_int_eq(isys(TAWC_SYS_getgroups, 0, 0, 0), 0);
+	/* Unprivileged: EPERM before the list is even read. */
+	test_int_eq(isys(TAWC_SYS_setresuid, 1000, 1000, 1000), 0);
+	test_int_eq(isys(TAWC_SYS_setgroups, 1, (void *)8, 0), TAWC_EPERM);
 	tawcroot_identity_reset();
 }
 
