@@ -35,41 +35,23 @@
 
 #define LOADER_FAIL(code) tawc_exit_group(code)
 
-/* Captured-at-startup auxv values. Populated by tawcroot_main_capture_auxv
- * (called from tawcroot_main right after argv lands) and re-populated by
- * --exec-child the same way (re-exec gives us a fresh kernel auxv).
- *
- * Without this, the synthesized guest auxv leaves AT_HWCAP / AT_HWCAP2 /
- * AT_SYSINFO_EHDR / AT_CLKTCK / AT_FLAGS at zero. glibc tolerates that —
- * but Firefox's xul-side CPU/feature detection treats AT_HWCAP=0 as
- * "no SSE/AVX" on x86_64 and aborts when the hardcoded SIMD code-path
- * gets selected anyway. Mozilla's nsTraceRefcnt stack-canary init also
- * reads AT_RANDOM but that we already pass through. */
-static uint64_t  g_host_at_hwcap         = 0;
-static uint64_t  g_host_at_hwcap2        = 0;
-static uintptr_t g_host_at_sysinfo_ehdr  = 0;
-static uint64_t  g_host_at_clktck        = 0;
-static uint64_t  g_host_at_flags         = 0;
-static size_t    g_host_page_size        = 4096;
+/* The kernel's auxv for this incarnation (on our initial stack, which
+ * stays mapped), forwarded to the guest. Missing HWCAPs once sent
+ * Firefox down SIMD paths the CPU lacked; a missing vDSO makes every
+ * clock_gettime a trapped syscall. */
+static const struct tawc_loader_aux_entry *g_host_auxv;
+static size_t g_host_page_size = 4096;
 
-/* True iff `v` is a non-zero power of two. */
-static int is_pow2(uint64_t v)
+void tawcroot_loader_set_host_auxv(const void *auxv)
 {
-	return v != 0 && (v & (v - 1)) == 0;
-}
-
-void tawcroot_loader_set_host_auxv(uint64_t hwcap, uint64_t hwcap2,
-                                   uintptr_t sysinfo_ehdr,
-                                   uint64_t clktck, uint64_t flags,
-                                   uint64_t page_size)
-{
-	g_host_at_hwcap        = hwcap;
-	g_host_at_hwcap2       = hwcap2;
-	g_host_at_sysinfo_ehdr = sysinfo_ehdr;
-	g_host_at_clktck       = clktck;
-	g_host_at_flags        = flags;
-	/* Fall back to 4 KiB for a missing / nonsensical AT_PAGESZ. */
-	g_host_page_size = is_pow2(page_size) ? (size_t)page_size : 4096;
+	g_host_auxv = (const struct tawc_loader_aux_entry *)auxv;
+	for (const struct tawc_loader_aux_entry *a = g_host_auxv;
+	     a->a_type != TAWC_AT_NULL; a++) {
+		uint64_t v = a->a_val;
+		/* Keep 4 KiB for a nonsensical AT_PAGESZ. */
+		if (a->a_type == TAWC_AT_PAGESZ && v >= 4096 && !(v & (v - 1)))
+			g_host_page_size = (size_t)v;
+	}
 }
 
 size_t tawcroot_host_page_size(void)
@@ -306,6 +288,8 @@ void tawcroot_loader_exec(const struct tawc_loader_exec_args *args)
 
 	uint8_t random16[16];
 	if (tawc_getrandom(random16, 16, 0) != 16) LOADER_FAIL(71);
+	tawc_identity id;
+	tawcroot_identity_get(&id);
 
 	struct tawc_loader_stack_input in = {
 		/* Use the (possibly shebang-rewritten) effective argv. For
@@ -325,22 +309,11 @@ void tawcroot_loader_exec(const struct tawc_loader_exec_args *args)
 		.at_execfn     = args->guest_path,
 		.at_platform   = args->platform,
 		.at_random16   = random16,
-		.at_pagesz     = PAGE,
-		/* AT_CLKTCK / AT_HWCAP / AT_HWCAP2 / AT_SYSINFO_EHDR /
-		 * AT_FLAGS: forwarded from the kernel's auxv to ours.
-		 * tawcroot_main_capture_auxv (or the equivalent in
-		 * --exec-child) is responsible for stashing them at the
-		 * startup of every tawcroot incarnation. Leaving them zero
-		 * has bitten us specifically with Firefox: AT_HWCAP=0 on
-		 * x86_64 trips xul's CPU-feature gating into a SIMD path
-		 * the host can't run, then SIGSEGVs early in startup; and
-		 * AT_SYSINFO_EHDR=0 forces clock_gettime through the syscall
-		 * trap on every call, which is a measurable perf hit. */
-		.at_clktck       = g_host_at_clktck,
-		.at_hwcap        = g_host_at_hwcap,
-		.at_hwcap2       = g_host_at_hwcap2,
-		.at_sysinfo_ehdr = g_host_at_sysinfo_ehdr,
-		.at_flags        = g_host_at_flags,
+		.at_uid        = id.ruid,
+		.at_euid       = id.euid,
+		.at_gid        = id.rgid,
+		.at_egid       = id.egid,
+		.host_auxv     = g_host_auxv,
 	};
 
 	/* --- 4. Allocate fresh stack. ---

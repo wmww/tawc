@@ -48,10 +48,10 @@
 extern "C" {
 #endif
 
-/* AT_* constants we emit. Values match Linux uapi (see <elf.h>'s
- * AT_*). We define our own to keep the synth freestanding-clean. */
+/* AT_* values (Linux uapi) the synthesizer owns. */
 #define TAWC_AT_NULL          0
 #define TAWC_AT_IGNORE        1
+#define TAWC_AT_EXECFD        2
 #define TAWC_AT_PHDR          3
 #define TAWC_AT_PHENT         4
 #define TAWC_AT_PHNUM         5
@@ -67,10 +67,16 @@ extern "C" {
 #define TAWC_AT_HWCAP        16
 #define TAWC_AT_CLKTCK       17
 #define TAWC_AT_SECURE       23
+#define TAWC_AT_BASE_PLATFORM 24
 #define TAWC_AT_RANDOM       25
 #define TAWC_AT_HWCAP2       26
 #define TAWC_AT_EXECFN       31
 #define TAWC_AT_SYSINFO_EHDR 33
+
+struct tawc_loader_aux_entry {
+	uint64_t a_type;
+	uint64_t a_val;
+};
 
 struct tawc_loader_stack_input {
 	/* What the guest sees as argv/envp. argv[argc] must be NULL;
@@ -94,17 +100,15 @@ struct tawc_loader_stack_input {
 	 * reads these for stack-canary init; missing/zero ⇒ abort. */
 	const uint8_t *at_random16;
 
-	/* Inherited verbatim from the host's auxv. Caller pulls these
-	 * from /proc/self/auxv at tawcroot init time. Zero values are
-	 * filtered: missing entries are simply omitted. */
-	uint64_t   at_pagesz;
-	uint64_t   at_clktck;
-	uint64_t   at_hwcap;
-	uint64_t   at_hwcap2;
-	uintptr_t  at_sysinfo_ehdr;    /* vDSO base; 0 = omit */
+	/* The virtual identity (AT_UID / EUID / GID / EGID). */
+	uint32_t   at_uid, at_euid, at_gid, at_egid;
 
-	/* AT_FLAGS — kernel default is 0; we pass through. */
-	uint64_t   at_flags;
+	/* The kernel's auxv for this process, AT_NULL-terminated, or
+	 * NULL. Forwarded as is (HWCAPs, PAGESZ, vDSO, MINSIGSTKSZ, ...)
+	 * except for the entries above, AT_SECURE (always 0) and the
+	 * host-stack pointers AT_EXECFD / AT_BASE_PLATFORM, which are
+	 * dropped. */
+	const struct tawc_loader_aux_entry *host_auxv;
 };
 
 struct tawc_loader_stack_out {
@@ -133,23 +137,8 @@ long tawc_loader_build_stack(void *region_low, size_t region_size,
  * (strings, vectors, auxv, alignment). */
 size_t tawc_loader_stack_bytes(const struct tawc_loader_stack_input *in);
 
-/* Walk a synthesized stack at `sp` and pull out argc/argv/envp/auxv
- * pointers, the way glibc's _start does. Used by the unit tests as
- * an oracle: we build a stack, walk it back, and compare against the
- * input. (The production guest's _start is glibc/musl/bionic startup
- * code — we don't reimplement it; we just verify our synth produces
- * something a real ld.so can parse.)
- *
- *  out_argc:  written
- *  out_argv:  pointer to argv pointer array on the stack (NULL-term)
- *  out_envp:  pointer to envp pointer array on the stack (NULL-term)
- *  out_auxv:  pointer to first auxv entry (terminated by AT_NULL pair)
- */
-struct tawc_loader_aux_entry {
-	uint64_t a_type;
-	uint64_t a_val;
-};
-
+/* Walk a synthesized stack at `sp` the way a libc _start does and
+ * return argc/argv/envp/auxv. A test oracle. */
 void tawc_loader_walk_stack(uintptr_t sp,
                             int *out_argc,
                             char *const **out_argv,

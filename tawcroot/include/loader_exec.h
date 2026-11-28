@@ -29,24 +29,13 @@ extern "C" {
 long tawcroot_shebang_read(int fd, char *line, const char **interp,
                            const char **arg);
 
-/* Stash kernel-supplied auxv values for forwarding to the synthesized
- * guest stack. Call once per tawcroot incarnation (production main and
- * --exec-child both, since the kernel rebuilds auxv on each execve).
- * Caller must walk past argv and envp to find the auxv array; missing
- * entries should be passed as 0 and will be omitted from the synth.
- *
- * `page_size` is the kernel's AT_PAGESZ. It drives ELF segment parsing,
- * mmap alignment, the stack guard page, and the synthesized AT_PAGESZ —
- * a 16 KiB-page kernel (Android 15+, Pixel emulator images) rejects
- * 4 KiB-aligned file-backed mmaps and lies to the guest's ld.so/malloc
- * if we hardcode 4096. Passed as 0 (or a non-power-of-two) falls back
- * to 4096. */
-void tawcroot_loader_set_host_auxv(uint64_t hwcap, uint64_t hwcap2,
-                                   uintptr_t sysinfo_ehdr,
-                                   uint64_t clktck, uint64_t flags,
-                                   uint64_t page_size);
+/* Record this incarnation's kernel auxv (the AT_NULL-terminated pairs
+ * past envp on the initial stack, which must stay mapped) for the
+ * guest stack, and its AT_PAGESZ: a 16 KiB-page kernel rejects
+ * 4 KiB-aligned file mmaps. Once per incarnation, before any exec. */
+void tawcroot_loader_set_host_auxv(const void *auxv);
 
-/* AT_PAGESZ as stashed above (4096 until then). */
+/* AT_PAGESZ as recorded above (4096 until then). */
 size_t tawcroot_host_page_size(void);
 
 /* Arguments to forward to the guest as argv/envp. Passed directly to

@@ -139,42 +139,12 @@ static char **derive_envp(int argc, char **argv)
 	return argv + argc + 1;
 }
 
-/* Walk the kernel-supplied auxv (which lives just past envp's NULL
- * terminator) and forward the values that matter to the guest. The
- * synthesizer omits zero values, so missing entries are fine.
- *
- * Why this exists: leaving AT_HWCAP=0 caused Firefox to abort early in
- * startup on x86_64 (xul-side CPU-feature gating treats HWCAP=0 as
- * "no SSE/AVX" but its hardcoded SIMD code still runs and faults).
- * AT_SYSINFO_EHDR=0 is also expensive — clock_gettime falls back to
- * a trapped syscall on every call instead of a vDSO call.
- *
- * Match the Linux uapi AT_* values we actually thread through; mirrors
- * `include/loader_stack.h`'s TAWC_AT_*. */
+/* The kernel's auxv sits just past envp's NULL terminator. */
 static void capture_host_auxv(int argc, char **argv)
 {
 	char **envp = derive_envp(argc, argv);
 	while (*envp) envp++;
-	uint64_t *aux = (uint64_t *)(envp + 1);
-
-	uint64_t hwcap = 0, hwcap2 = 0, clktck = 0, flags = 0, pagesz = 0;
-	uintptr_t sysinfo_ehdr = 0;
-
-	for (size_t i = 0; aux[i] != 0 /* AT_NULL */; i += 2) {
-		uint64_t t = aux[i];
-		uint64_t v = aux[i + 1];
-		switch (t) {
-			case 6:  pagesz       = v; break;            /* AT_PAGESZ */
-			case 8:  flags        = v; break;            /* AT_FLAGS */
-			case 16: hwcap        = v; break;            /* AT_HWCAP */
-			case 17: clktck       = v; break;            /* AT_CLKTCK */
-			case 26: hwcap2       = v; break;            /* AT_HWCAP2 */
-			case 33: sysinfo_ehdr = (uintptr_t)v; break; /* AT_SYSINFO_EHDR */
-			default: break;
-		}
-	}
-	tawcroot_loader_set_host_auxv(hwcap, hwcap2, sysinfo_ehdr,
-	                              clktck, flags, pagesz);
+	tawcroot_loader_set_host_auxv(envp + 1);
 }
 
 /* Tiny ASCII-decimal parser for `--exec-child <fd>`. Returns the

@@ -11,7 +11,8 @@
  * exits 0 iff /proc/self/cmdline is exactly the NUL-joined argv;
  * "sigmask [sys]" exits 0 iff SIGUSR1+SIGCHLD (+SIGSYS) are blocked
  * and SIGUSR1 is pending; "arglen ..." (a shebang argument) prints its
- * length.
+ * length; "auxv" prints the host-forwarded auxv entries; "auxids"
+ * exits 0 iff AT_UID.. match the dropped ids.
  *
  * Outcomes: "ok", "exit N", "signal N", or the execve errno name.
  */
@@ -23,6 +24,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/auxv.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -32,6 +34,7 @@ static const char *self;
 static char tmpdir[1024];
 static size_t max_strlen;       /* MAX_ARG_STRLEN incl. NUL */
 static sigset_t pre_block;      /* blocked (and SIGUSR1 raised) pre-exec */
+static int pre_drop_ids;        /* drop to uid/gid 4321 pre-exec */
 
 static size_t budget(rlim_t stack)
 {
@@ -78,6 +81,10 @@ static void try_exec(const char *name, const char *path, char **argv,
 		if (stack) setrlimit(RLIMIT_STACK, &rl);
 		struct rlimit al = { as, as };
 		if (as) setrlimit(RLIMIT_AS, &al);
+		/* Only fake root can drop: natively this is skipped as "ok". */
+		if (pre_drop_ids && (setresgid(4321, 4321, 4321) != 0 ||
+		                     setresuid(4321, 4321, 4321) != 0))
+			_exit(0);
 		if (sigismember(&pre_block, SIGUSR1)) {
 			sigprocmask(SIG_BLOCK, &pre_block, NULL);
 			raise(SIGUSR1);
@@ -275,6 +282,39 @@ static void report(void)
 	sigemptyset(&pre_block);
 
 	shebang_cases();
+
+	/* The guest auxv carries the host's entries and the virtual ids. */
+	char *ax[] = { "x", "auxv", NULL };
+	try_exec("auxv", self, ax, noenv, 8 * MiB, 0);
+	char *ids[] = { "x", "auxids", NULL };
+	pre_drop_ids = 1;
+	try_exec("auxv_ids_after_drop", self, ids, noenv, 8 * MiB, 0);
+	pre_drop_ids = 0;
+}
+
+static int print_auxv(void)
+{
+	static const struct { const char *name; unsigned long t; } a[] = {
+		{ "HWCAP", AT_HWCAP }, { "HWCAP2", AT_HWCAP2 },
+		{ "HWCAP3", 29 }, { "HWCAP4", 30 },
+		{ "PAGESZ", AT_PAGESZ }, { "CLKTCK", AT_CLKTCK },
+		{ "FLAGS", AT_FLAGS }, { "SECURE", AT_SECURE },
+		{ "MINSIGSTKSZ", 51 }, { "RSEQ_FEATURE_SIZE", 27 },
+		{ "RSEQ_ALIGN", 28 },
+	};
+	for (size_t i = 0; i < sizeof a / sizeof a[0]; i++)
+		printf("  %s=%#lx\n", a[i].name, getauxval(a[i].t));
+	const char *plat = (const char *)getauxval(AT_PLATFORM);
+	printf("  PLATFORM=%s vdso=%d\n", plat ? plat : "-",
+	       getauxval(AT_SYSINFO_EHDR) != 0);
+	return 0;
+}
+
+static int check_auxids(void)
+{
+	return getauxval(AT_UID) == getuid() && getauxval(AT_EUID) == geteuid() &&
+	       getauxval(AT_GID) == getgid() && getauxval(AT_EGID) == getegid() &&
+	       getuid() == 4321 && getegid() == 4321 ? 0 : 3;
 }
 
 static int check_sigmask(int argc, char **argv)
@@ -330,6 +370,8 @@ int main(int argc, char **argv)
 		return argc >= 3 && argc == atoi(argv[2]) ? 0 : 3;
 	if (!strcmp(argv[1], "cmdline")) return check_cmdline(argc, argv);
 	if (!strcmp(argv[1], "sigmask")) return check_sigmask(argc, argv);
+	if (!strcmp(argv[1], "auxv")) return print_auxv();
+	if (!strcmp(argv[1], "auxids")) return check_auxids();
 	if (!strncmp(argv[1], "arglen ", 7)) {
 		printf("  arglen %zu\n", strlen(argv[1]));
 		return 0;

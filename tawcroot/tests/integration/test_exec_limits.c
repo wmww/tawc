@@ -90,6 +90,7 @@ test(exec_limits_match_kernel)
 		"shebang_long_arg: ok", "shebang_long_interp: ENOEXEC",
 		"shebang_empty: EACCES", "shebang_blank_line: ENOEXEC",
 		"shebang_depth_5: ok", "shebang_depth_6: ELOOP",
+		"auxv: ok", "auxv_ids_after_drop: ok",
 	};
 	for (size_t i = 0; i < sizeof expect / sizeof expect[0]; i++) {
 		if (!has_line(&native, expect[i]))

@@ -50,6 +50,26 @@ static const uint8_t fake_random[16] = {
 	0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0,
 };
 
+/* A host auxv: forwarded entries mixed with ones the synth owns. */
+static const struct tawc_loader_aux_entry host_auxv[] = {
+	{ TAWC_AT_SYSINFO_EHDR, 0x7ffff7ffd000ull },
+	{ 51 /* AT_MINSIGSTKSZ */, 3632 },
+	{ TAWC_AT_HWCAP, 0xbfebfbff },
+	{ TAWC_AT_PAGESZ, 4096 },
+	{ TAWC_AT_CLKTCK, 100 },
+	{ TAWC_AT_PHDR, 0x1111 },
+	{ TAWC_AT_UID, 1006 },
+	{ TAWC_AT_SECURE, 1 },
+	{ TAWC_AT_EXECFD, 3 },
+	{ TAWC_AT_FLAGS, 0 },
+	{ TAWC_AT_HWCAP2, 0x2 },
+	{ TAWC_AT_RANDOM, 0x2222 },
+	{ TAWC_AT_EXECFN, 0x3333 },
+	{ TAWC_AT_PLATFORM, 0x4444 },
+	{ 27 /* AT_RSEQ_FEATURE_SIZE */, 28 },
+	{ TAWC_AT_NULL, 0 },
+};
+
 static struct tawc_loader_stack_input make_input(int argc,
                                                  const char *const *argv,
                                                  const char *const *envp)
@@ -66,12 +86,11 @@ static struct tawc_loader_stack_input make_input(int argc,
 		.at_execfn   = "/usr/bin/test-exe",
 		.at_platform = "x86_64",
 		.at_random16 = fake_random,
-		.at_pagesz   = 4096,
-		.at_clktck   = 100,
-		.at_hwcap    = 0xbfebfbff,
-		.at_hwcap2   = 0x2,
-		.at_sysinfo_ehdr = 0x7ffff7ffd000ull,
-		.at_flags    = 0,
+		.at_uid      = 1000,
+		.at_euid     = 1001,
+		.at_gid      = 1002,
+		.at_egid     = 1003,
+		.host_auxv   = host_auxv,
 	};
 	return in;
 }
@@ -167,36 +186,28 @@ test(stack_auxv_required_entries_present)
 	test_true(aux_find(auxv, TAWC_AT_EXECFN, &v));
 	test_true(aux_find(auxv, TAWC_AT_PLATFORM, &v));
 
-	/* Fake-root identity. */
+	/* The virtual identity, never the host's. */
 	test_true(aux_find(auxv, TAWC_AT_UID, &v));
-	test_int_eq((int)v, 0);
+	test_int_eq((int)v, 1000);
 	test_true(aux_find(auxv, TAWC_AT_EUID, &v));
-	test_int_eq((int)v, 0);
+	test_int_eq((int)v, 1001);
 	test_true(aux_find(auxv, TAWC_AT_GID, &v));
-	test_int_eq((int)v, 0);
+	test_int_eq((int)v, 1002);
 	test_true(aux_find(auxv, TAWC_AT_EGID, &v));
-	test_int_eq((int)v, 0);
+	test_int_eq((int)v, 1003);
 	test_true(aux_find(auxv, TAWC_AT_SECURE, &v));
 	test_int_eq((int)v, 0);
-
-	/* Optional entries (set in our input). */
-	test_true(aux_find(auxv, TAWC_AT_HWCAP, &v));
-	test_true(aux_find(auxv, TAWC_AT_HWCAP2, &v));
-	test_true(aux_find(auxv, TAWC_AT_CLKTCK, &v));
-	test_true(aux_find(auxv, TAWC_AT_SYSINFO_EHDR, &v));
 
 	munmap(region, 8 * 1024);
 }
 
-test(stack_auxv_optional_omitted_when_zero)
+/* Every host entry the synth doesn't own is forwarded verbatim, once;
+ * owned ones appear once with our value; EXECFD is dropped. */
+test(stack_auxv_forwards_host_entries)
 {
 	const char *argv[] = { "p", NULL };
 	const char *envp[] = { NULL };
 	struct tawc_loader_stack_input in = make_input(1, argv, envp);
-	in.at_clktck = 0;
-	in.at_hwcap  = 0;
-	in.at_hwcap2 = 0;
-	in.at_sysinfo_ehdr = 0;
 
 	uint8_t *region = alloc_region(8 * 1024);
 	struct tawc_loader_stack_out out;
@@ -205,10 +216,26 @@ test(stack_auxv_optional_omitted_when_zero)
 	const struct tawc_loader_aux_entry *auxv;
 	tawc_loader_walk_stack(out.sp, NULL, NULL, NULL, &auxv);
 
-	test_false(aux_find(auxv, TAWC_AT_CLKTCK, NULL));
-	test_false(aux_find(auxv, TAWC_AT_HWCAP, NULL));
-	test_false(aux_find(auxv, TAWC_AT_HWCAP2, NULL));
-	test_false(aux_find(auxv, TAWC_AT_SYSINFO_EHDR, NULL));
+	static const struct { uint64_t t, v; } fwd[] = {
+		{ TAWC_AT_SYSINFO_EHDR, 0x7ffff7ffd000ull }, { 51, 3632 },
+		{ TAWC_AT_HWCAP, 0xbfebfbff }, { TAWC_AT_PAGESZ, 4096 },
+		{ TAWC_AT_CLKTCK, 100 }, { TAWC_AT_FLAGS, 0 },
+		{ TAWC_AT_HWCAP2, 0x2 }, { 27, 28 },
+		{ TAWC_AT_PHDR, 0x40123456 }, { TAWC_AT_UID, 1000 },
+	};
+	for (size_t i = 0; i < sizeof fwd / sizeof fwd[0]; i++) {
+		int n = 0;
+		uint64_t v = 0;
+		for (const struct tawc_loader_aux_entry *p = auxv;
+		     p->a_type != TAWC_AT_NULL; p++)
+			if (p->a_type == fwd[i].t) { n++; v = p->a_val; }
+		test_int_eq(n, 1);
+		test_true(v == fwd[i].v);
+	}
+	test_false(aux_find(auxv, TAWC_AT_EXECFD, NULL));
+	uint64_t v;
+	test_true(aux_find(auxv, TAWC_AT_RANDOM, &v));
+	test_true(v != 0x2222);
 
 	munmap(region, 8 * 1024);
 }
