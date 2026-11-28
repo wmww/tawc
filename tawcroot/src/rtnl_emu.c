@@ -8,10 +8,9 @@
  * pauses its whole session) and Chromium's address tracker.
  *
  * When a one-time probe shows the kernel denies the bind, socket() for
- * NETLINK_ROUTE returns a stub instead: an AF_UNIX datagram socket
- * bound to an abstract name carrying TAWC_RTNL_TAG, so later syscalls
- * recognize it without fd bookkeeping (like the uevent stub in
- * syscalls_socket.c). bind/connect on the stub succeed; getsockname
+ * NETLINK_ROUTE returns a stub instead (tawcroot_stub_open, shared with
+ * the uevent stub in syscalls_socket.c). bind/connect on the stub
+ * succeed; getsockname
  * reports a sockaddr_nl. Sends on it fail natively (ENOTCONN / EINVAL),
  * and only then does syscalls_socket.c hand the datagram here:
  *
@@ -80,8 +79,6 @@
 #define TAWC_ENODEV   (-19)
 #define TAWC_EMSGSIZE (-90)
 
-#define TAWC_RTNL_TAG "tawcroot-rtnl."
-
 /* Scratch: guest request, kernel reply, outgoing datagram. Mapped per
  * call — the handler stack is a few KiB and this path is rare. */
 #define REQ_CAP   (32 * 1024)
@@ -132,14 +129,19 @@ struct ctx {
 	long           err;     /* first queueing failure */
 };
 
-int tawcroot_rtnl_is_stub_name(const void *addr, long len)
+int tawcroot_stub_name_is(const char *tag, const void *addr, long len)
 {
 	const struct un_addr *un = addr;
-	size_t tag = sizeof(TAWC_RTNL_TAG) - 1;
-	if (un->fam != AF_UNIX_FAM) return 0;
-	if (len < (long)(sizeof(uint16_t) + 1 + tag)) return 0;
-	if (un->path[0] != '\0') return 0;
-	return memcmp(un->path + 1, TAWC_RTNL_TAG, tag) == 0;
+	if (un->fam != AF_UNIX_FAM || un->path[0] != '\0') return 0;
+	const char *tags[2] = { tag ? tag : TAWC_STUB_RTNL,
+				tag ? 0 : TAWC_STUB_UEVENT };
+	for (int i = 0; i < 2 && tags[i]; i++) {
+		size_t n = strlen(tags[i]);
+		if (len >= (long)(sizeof(uint16_t) + 1 + n) &&
+		    memcmp(un->path + 1, tags[i], n) == 0)
+			return 1;
+	}
+	return 0;
 }
 
 static long sock_name(int fd, struct un_addr *un)
@@ -151,37 +153,52 @@ static long sock_name(int fd, struct un_addr *un)
 	return rv < 0 ? rv : (long)len;
 }
 
-int tawcroot_rtnl_is_stub(int fd)
+int tawcroot_stub_fd_is(const char *tag, int fd)
 {
 	struct un_addr un;
 	long len = sock_name(fd, &un);
-	return len > 0 && tawcroot_rtnl_is_stub_name(&un, len);
+	return len > 0 && tawcroot_stub_name_is(tag, &un, len);
+}
+
+long tawcroot_stub_open(const char *tag, long type)
+{
+	long s = TAWC_RAW(TAWC_SYS_socket, AF_UNIX_FAM,
+			  (type & ~0xfL) | SOCK_DGRAM_T, 0, 0, 0, 0);
+	if (s < 0) return s;
+
+	/* Unique per socket: the counter is per process (a fork inherits
+	 * it, the pid keeps children apart); a collision retries. */
+	static unsigned long seq;
+	unsigned long parts[2] = { (unsigned long)tawc_getpid(), 0 };
+	long e = TAWC_EADDRINUSE;
+	for (int attempt = 0; attempt < 64 && e == TAWC_EADDRINUSE;
+	     attempt++) {
+		struct un_addr un;
+		memset(&un, 0, sizeof un);
+		un.fam = AF_UNIX_FAM;
+		size_t pos = 1;
+		for (size_t i = 0; tag[i]; i++) un.path[pos++] = tag[i];
+		parts[1] = __atomic_fetch_add(&seq, 1, __ATOMIC_RELAXED);
+		for (int p = 0; p < 2; p++) {
+			if (p) un.path[pos++] = '.';
+			int n = tawc_long_to_str(un.path + pos,
+						 sizeof un.path - pos,
+						 (long)parts[p]);
+			pos += (size_t)n;
+		}
+		e = TAWC_RAW(TAWC_SYS_bind, s, (long)&un,
+			     (long)(sizeof(uint16_t) + pos), 0, 0, 0);
+	}
+	if (e < 0) {
+		tawc_close((int)s);
+		return e;
+	}
+	return s;
 }
 
 unsigned int tawcroot_rtnl_port_id(void)
 {
 	return (unsigned int)tawc_getpid();
-}
-
-/* "\0tawcroot-rtnl.<pid>.<seq>"; returns the addrlen. */
-static long stub_addr(struct un_addr *un, unsigned long pid,
-		      unsigned long seq)
-{
-	memset(un, 0, sizeof *un);
-	un->fam = AF_UNIX_FAM;
-	size_t pos = 1;
-	const char *tag = TAWC_RTNL_TAG;
-	for (size_t i = 0; tag[i]; i++) un->path[pos++] = tag[i];
-	unsigned long parts[2] = { pid, seq };
-	for (int p = 0; p < 2; p++) {
-		char tmp[21];
-		int n = 0;
-		unsigned long v = parts[p];
-		do { tmp[n++] = (char)('0' + v % 10); v /= 10; } while (v);
-		while (n) un->path[pos++] = tmp[--n];
-		if (p == 0) un->path[pos++] = '.';
-	}
-	return (long)(sizeof(uint16_t) + pos);
 }
 
 /* Writer for reply datagrams. Its abstract name is "\0<x>" plus eight
@@ -625,30 +642,4 @@ int tawcroot_rtnl_denied(void)
 	mode = (e == TAWC_EACCES || e == TAWC_EPERM) ? 1 : 2;
 	__atomic_store_n(&rtnl_mode, mode, __ATOMIC_RELAXED);
 	return mode == 1;
-}
-
-long tawcroot_rtnl_open_stub(long type)
-{
-	long base = type & 0xf;
-	if (base != SOCK_RAW_T && base != SOCK_DGRAM_T) return TAWC_EINVAL;
-	long s = TAWC_RAW(TAWC_SYS_socket, AF_UNIX_FAM,
-			  (type & ~0xfL) | SOCK_DGRAM_T, 0, 0, 0, 0);
-	if (s < 0) return s;
-
-	static unsigned long seq;
-	long pid = tawc_getpid();
-	long e = TAWC_EADDRINUSE;
-	for (int attempt = 0; attempt < 64 && e == TAWC_EADDRINUSE;
-	     attempt++) {
-		struct un_addr un;
-		long len = stub_addr(&un, (unsigned long)pid,
-				     __atomic_fetch_add(&seq, 1,
-							__ATOMIC_RELAXED));
-		e = TAWC_RAW(TAWC_SYS_bind, s, (long)&un, len, 0, 0, 0);
-	}
-	if (e < 0) {
-		tawc_close((int)s);
-		return e;
-	}
-	return s;
 }

@@ -81,11 +81,9 @@
 #define SO_PEERCRED_OPT 17
 #define SOCK_TYPE_MASK  0xf
 #define SOCK_DGRAM_TYPE 2
+#define SOCK_RAW_TYPE   3
 
-/* sockaddr_nl layout, mirrored locally for the same reason as
- * sockaddr_un below (no kernel headers in the freestanding build):
- *   uint16_t nl_family;  uint16_t nl_pad;
- *   uint32_t nl_pid;     uint32_t nl_groups;   */
+/* Kernel ABI layouts, mirrored so no libc socket header is needed. */
 struct tawc_sockaddr_nl {
 	uint16_t nl_family;
 	uint16_t nl_pad;
@@ -93,14 +91,6 @@ struct tawc_sockaddr_nl {
 	uint32_t nl_groups;
 };
 
-/* sockaddr_un layout, mirrored locally to avoid pulling <sys/un.h>:
- *   uint16_t sun_family;
- *   char     sun_path[108];
- * Total 110 bytes.
- *
- * We don't include <linux/un.h> because the freestanding handler build
- * runs without sysroot includes for kernel headers. This local mirror
- * matches the kernel ABI and stays small. */
 struct tawc_sockaddr_un {
 	uint16_t sun_family;
 	char     sun_path[108];
@@ -133,94 +123,11 @@ struct tawc_sockaddr_un {
  * on a host where netlink works the guest keeps the real socket and
  * real events.
  *
- * The stub binds itself to an abstract name carrying TAWC_UEVENT_TAG so
- * later syscalls can recognize it with no fd bookkeeping: no table to
- * keep in sync across fork/exec, and nothing to confuse when the guest
- * closes the fd and the kernel reuses the number for something else.
- * libudev's remaining calls then work out: `setsockopt(SO_PASSCRED)` is
- * native on AF_UNIX, `bind()` of a sockaddr_nl is answered 0 (see
- * handle_bind), and `getsockname()` reports a synthesized sockaddr_nl
- * (see getname_with_reverse) so `monitor_set_nl_address()` succeeds. */
-#define TAWC_UEVENT_TAG "tawcroot-uevent."
-
-/* True iff a kernel-returned sockaddr is one of our stubs' abstract
- * names. `len` is the kernel's reported addrlen. */
-static int is_uevent_stub_name(const struct tawc_sockaddr_un *un, long len)
-{
-	size_t tag = sizeof(TAWC_UEVENT_TAG) - 1;
-	if (un->sun_family != AF_UNIX_FAMILY) return 0;
-	if (len < (long)(sizeof(uint16_t) + 1 + tag)) return 0;
-	if (un->sun_path[0] != '\0') return 0;  /* abstract namespace */
-	return memcmp(un->sun_path + 1, TAWC_UEVENT_TAG, tag) == 0;
-}
-
-/* Ask the kernel whether `fd` is one of our stubs. Only called from
- * bind(), and only for an AF_NETLINK address, so the extra syscall
- * never lands on a hot path. */
-static int fd_is_uevent_stub(int fd)
-{
-	struct tawc_sockaddr_un un;
-	uint32_t len = sizeof un;
-	memset(&un, 0, sizeof un);
-	long rv = TAWC_RAW(TAWC_SYS_getsockname, fd, (long)&un, (long)&len,
-			   0, 0, 0);
-	if (rv < 0) return 0;
-	return is_uevent_stub_name(&un, (long)len);
-}
-
-/* Build "\0tawcroot-uevent.<pid>.<seq>" into `un`; returns the addrlen
- * (abstract names are not NUL-terminated — the length delimits them). */
-static long uevent_stub_addr(struct tawc_sockaddr_un *un, unsigned long pid,
-			     unsigned long seq)
-{
-	memset(un, 0, sizeof *un);
-	un->sun_family = AF_UNIX_FAMILY;
-	size_t pos = 1;  /* sun_path[0] stays NUL: abstract namespace */
-	const char *tag = TAWC_UEVENT_TAG;
-	for (size_t i = 0; tag[i]; i++) un->sun_path[pos++] = tag[i];
-	unsigned long parts[2] = { pid, seq };
-	for (int p = 0; p < 2; p++) {
-		char tmp[21];
-		int n = 0;
-		unsigned long v = parts[p];
-		do { tmp[n++] = (char)('0' + v % 10); v /= 10; } while (v);
-		while (n) un->sun_path[pos++] = tmp[--n];
-		if (p == 0) un->sun_path[pos++] = '.';
-	}
-	return (long)(sizeof(uint16_t) + pos);
-}
-
-/* Create a stub for a denied uevent socket. `type` is the guest's
- * socket type word: the base type (SOCK_RAW) is replaced with
- * SOCK_DGRAM (AF_UNIX has no raw sockets) while SOCK_CLOEXEC /
- * SOCK_NONBLOCK are preserved — libudev asks for both and relies on
- * the non-blocking read. Returns the fd, or a negative errno for the
- * caller to fall back on. */
-static long open_uevent_stub(long type)
-{
-	long fd = TAWC_RAW(TAWC_SYS_socket, AF_UNIX_FAMILY,
-			   (type & ~(long)SOCK_TYPE_MASK) | SOCK_DGRAM_TYPE,
-			   0, 0, 0, 0);
-	if (fd < 0) return fd;
-
-	/* A process can hold several monitors; the abstract name must be
-	 * unique per socket. The counter is per-process (a fork inherits
-	 * it, but the pid in the name keeps children distinct), and any
-	 * residual collision retries. */
-	static unsigned long uevent_seq;
-	long pid = TAWC_RAW(TAWC_SYS_getpid, 0, 0, 0, 0, 0, 0);
-	for (int attempt = 0; attempt < 64; attempt++) {
-		struct tawc_sockaddr_un un;
-		long addrlen = uevent_stub_addr(&un, (unsigned long)pid,
-						uevent_seq++);
-		long e = TAWC_RAW(TAWC_SYS_bind, fd, (long)&un, addrlen,
-				  0, 0, 0);
-		if (e == 0) return fd;
-		if (e != TAWC_EADDRINUSE) break;
-	}
-	tawc_close((int)fd);
-	return TAWC_EACCES;
-}
+ * The stub (tawcroot_stub_open) is recognized by its name, so libudev's
+ * remaining calls work out: `setsockopt(SO_PASSCRED)` is native on
+ * AF_UNIX, `bind()` of a sockaddr_nl is answered 0 (see handle_bind),
+ * and `getsockname()` reports a synthesized sockaddr_nl (see
+ * getname_with_reverse) so `monitor_set_nl_address()` succeeds. */
 
 /* Look up the host path stored for `base_fd`. Matches against rootfs
  * first, then the bind table. Returns NULL if nothing matches; in that
@@ -592,8 +499,7 @@ static long handle_bind(const tawcroot_syscall_args *args, ucontext_t *uc)
 	(void)uc;
 	int fd = (int)args->a;
 	if (guest_family(args->b, args->c) == AF_NETLINK_FAMILY) {
-		if (fd_is_uevent_stub(fd) || tawcroot_rtnl_is_stub(fd))
-			return 0;
+		if (tawcroot_stub_fd_is(0, fd)) return 0;
 	}
 	return do_translate_unix_addr(TAWC_SYS_bind, args);
 }
@@ -605,7 +511,7 @@ static long handle_connect(const tawcroot_syscall_args *args, ucontext_t *uc)
 	(void)uc;
 	long rv = do_translate_unix_addr(TAWC_SYS_connect, args);
 	if (rv < 0 && guest_family(args->b, args->c) == AF_NETLINK_FAMILY &&
-	    tawcroot_rtnl_is_stub((int)args->a))
+	    tawcroot_stub_fd_is(TAWC_STUB_RTNL, (int)args->a))
 		return 0;
 	return rv;
 }
@@ -617,7 +523,7 @@ static long rtnl_send_fallback(int fd, long rv,
 			       const struct tawc_rtnl_iov *iov, size_t n)
 {
 	if ((rv != TAWC_ENOTCONN && rv != TAWC_EINVAL) ||
-	    !tawcroot_rtnl_is_stub(fd))
+	    !tawcroot_stub_fd_is(TAWC_STUB_RTNL, fd))
 		return rv;
 	return tawcroot_rtnl_send(fd, iov, n);
 }
@@ -779,8 +685,7 @@ static long getname_with_reverse(int nr, long a, long guest_addr_l,
 	 * an autobound netlink socket would have (port id = pid, no
 	 * multicast groups). */
 	if (nr == TAWC_SYS_getsockname &&
-	    (is_uevent_stub_name(&kbuf.un, kern_len) ||
-	     tawcroot_rtnl_is_stub_name(&kbuf.un, kern_len))) {
+	    tawcroot_stub_name_is(0, &kbuf.un, kern_len)) {
 		struct tawc_sockaddr_nl nl;
 		memset(&nl, 0, sizeof nl);
 		nl.nl_family = AF_NETLINK_FAMILY;
@@ -945,21 +850,23 @@ static long handle_socket(const tawcroot_syscall_args *args, ucontext_t *uc)
 		return TAWC_EPROTONOSUPPORT;
 	/* NETLINK_ROUTE sockets are created fine, but are useless where
 	 * the kernel denies bind and RTM_GETLINK — see rtnl_emu.c. */
+	long base = (long)args->b & SOCK_TYPE_MASK;
 	if ((int)args->a == AF_NETLINK_FAMILY &&
-	    (int)args->c == NETLINK_ROUTE_PROTO && tawcroot_rtnl_denied()) {
-		long stub = tawcroot_rtnl_open_stub(args->b);
+	    (int)args->c == NETLINK_ROUTE_PROTO &&
+	    (base == SOCK_RAW_TYPE || base == SOCK_DGRAM_TYPE) &&
+	    tawcroot_rtnl_denied()) {
+		long stub = tawcroot_stub_open(TAWC_STUB_RTNL, (long)args->b);
 		if (stub >= 0) return stub;
 	}
 	long rv = TAWC_RAW(TAWC_SYS_socket, args->a, args->b, args->c,
 			   0, 0, 0);
 	/* Substitute a silent stub only for the uevent monitor, and only
-	 * once the kernel has actually refused us — see TAWC_UEVENT_TAG. */
-	if (rv == TAWC_EACCES || rv == TAWC_EPERM) {
-		if ((int)args->a == AF_NETLINK_FAMILY &&
-		    (int)args->c == NETLINK_KOBJECT_UEVENT_PROTO) {
-			long stub = open_uevent_stub(args->b);
-			if (stub >= 0) return stub;
-		}
+	 * once the kernel has actually refused us (see above). */
+	if ((rv == TAWC_EACCES || rv == TAWC_EPERM) &&
+	    (int)args->a == AF_NETLINK_FAMILY &&
+	    (int)args->c == NETLINK_KOBJECT_UEVENT_PROTO) {
+		long stub = tawcroot_stub_open(TAWC_STUB_UEVENT, (long)args->b);
+		if (stub >= 0) return stub;
 	}
 	return rv;
 }

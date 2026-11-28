@@ -168,7 +168,7 @@ test(hosted_rtnl_real_socket_when_allowed)
 	th_setup(&v, "rtnl");
 	tawcroot_rtnl_reset();
 	long fd = nl_socket(test_ctx, SOCK_RAW);
-	test_false(tawcroot_rtnl_is_stub((int)fd));
+	test_false(tawcroot_stub_fd_is(TAWC_STUB_RTNL, (int)fd));
 	close((int)fd);
 	th_teardown(&v);
 }
@@ -181,7 +181,7 @@ test(hosted_rtnl_stub_bind_and_name)
 	th_setup(&v, "rtnl");
 	android_on(1);
 	long fd = nl_socket(test_ctx, SOCK_RAW | SOCK_CLOEXEC | SOCK_NONBLOCK);
-	test_true(tawcroot_rtnl_is_stub((int)fd));
+	test_true(tawcroot_stub_fd_is(TAWC_STUB_RTNL, (int)fd));
 	test_true(fcntl((int)fd, F_GETFL) & O_NONBLOCK);
 	test_true(fcntl((int)fd, F_GETFD) & FD_CLOEXEC);
 
@@ -278,7 +278,7 @@ test(hosted_rtnl_relay)
 	th_setup(&v, "rtnl");
 	android_on(0);
 	long fd = nl_socket(test_ctx, SOCK_DGRAM);
-	test_true(tawcroot_rtnl_is_stub((int)fd));
+	test_true(tawcroot_stub_fd_is(TAWC_STUB_RTNL, (int)fd));
 
 	test_true(send_getlink(test_ctx, fd, NLM_F_DUMP, 10, 0) > 0);
 	struct reply r;
