@@ -17,15 +17,11 @@
  *     this branch as part of normal operation.
  *
  * Testhost-only diagnostic argv (gated behind TAWCROOT_TESTHOST so
- * production never exposes them):
- *   tawcroot-testhost --exec PATH [ARGS...]
- *     Loader-only diagnostic — host-fs paths, no translation, no
- *     handler/filter. Lets integration tests exercise manual-load in
- *     isolation.
- *   tawcroot-testhost --exec-via-handler PATH [ARGS...]
- *     Diagnostic for the SIGSYS-handler-side execve interception
- *     (writes a memfd and re-execs ourselves into --exec-child). No
- *     real seccomp trap; the handler function is called directly.
+ * production never exposes it):
+ *   tawcroot-testhost --exec-via-handler [--argv0=NAME] PATH [ARGS...]
+ *     The guest-execve path (exec_state memfd, re-exec into
+ *     --exec-child) called directly, without a seccomp trap. A failed
+ *     exec exits 100 + errno.
  *
  * The cleat test runner (`build/tawcroot-host/tests`) execs
  * `tawcroot-testhost` for these and for handler-layer smoke. See
@@ -207,7 +203,6 @@ static __attribute__((noreturn)) void usage(int code)
 #ifdef TAWCROOT_TESTHOST
 	tawc_io_str("tawcroot-testhost: usage:\n"
 	            "  tawcroot-testhost                         (foundation smoke)\n"
-	            "  tawcroot-testhost --exec PATH [ARGS...]   (loader diagnostic)\n"
 	            "  tawcroot-testhost --exec-via-handler [--argv0=NAME] PATH [ARGS...]\n"
 	            "  tawcroot-testhost --exec-child <fd>       (handler re-exec target)\n"
 	            "  tawcroot-testhost -r ROOTFS [-b SRC:DST[:ro]]...\n");
@@ -398,7 +393,6 @@ enum tawcroot_entry {
 	ENTRY_PROD,             /* production: -r ROOTFS [-b ...] -- CMD     */
 	ENTRY_EXEC_CHILD,       /* --exec-child <fd> (same-process re-exec)  */
 #ifdef TAWCROOT_TESTHOST
-	ENTRY_EXEC,             /* --exec PATH ARGS (loader-only diagnostic) */
 	ENTRY_EXEC_VIA_HANDLER, /* --exec-via-handler PATH ARGS (handler dx) */
 	ENTRY_TESTHOST,         /* smoke driver / phase suites               */
 #endif
@@ -432,7 +426,6 @@ static enum tawcroot_entry classify_entry(int argc, char **argv)
 	}
 
 #ifdef TAWCROOT_TESTHOST
-	if (tawc_streq(argv[1], "--exec"))             return ENTRY_EXEC;
 	if (tawc_streq(argv[1], "--exec-via-handler")) return ENTRY_EXEC_VIA_HANDLER;
 	return ENTRY_TESTHOST;
 #else
@@ -536,19 +529,6 @@ void tawcroot_main(int argc, char **argv)
 			                           HOST_PLATFORM);
 
 #ifdef TAWCROOT_TESTHOST
-		case ENTRY_EXEC: {
-			if (argc < 3) usage(2);
-			capture_host_auxv(argc, argv);
-			struct tawc_loader_exec_args ea = {
-				.guest_path = argv[2],
-				.argc       = argc - 2,
-				.argv       = (const char *const *)(argv + 2),
-				.envp       = (const char *const *)derive_envp(argc, argv),
-				.platform   = HOST_PLATFORM,
-			};
-			tawcroot_loader_exec(&ea);
-		}
-
 		case ENTRY_EXEC_VIA_HANDLER: {
 			if (argc < 3) usage(2);
 			capture_host_auxv(argc, argv);
@@ -570,10 +550,7 @@ void tawcroot_main(int argc, char **argv)
 				exec_path,
 				(const char *const *)(argv + pi),
 				(const char *const *)derive_envp(argc, argv));
-			tawc_io_str("tawcroot: --exec-via-handler: handler returned ");
-			tawc_io_dec(rc);
-			tawc_io_str("\n");
-			tawc_exit_group(50);
+			tawc_exit_group(100 + (int)-rc);
 		}
 
 		case ENTRY_TESTHOST: {

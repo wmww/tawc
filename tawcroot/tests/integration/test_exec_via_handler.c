@@ -1,30 +1,14 @@
-/* End-to-end test of the SIGSYS-handler-side execve interception via
- * the testhost-only `--exec-via-handler` diagnostic.
- *
- * `--exec-via-handler` exercises `tawcroot_exec_handler_perform()`,
- * which builds an exec_state in a memfd, opens /proc/self/exe, and
- * execveats into us with `--exec-child <fd>` — the same dance the
- * real SIGSYS handler will perform when it traps the guest's
- * `execve(2)`. Production gates `--exec-via-handler` off (only the
- * `--exec-child` re-entry is reachable in production); tawcroot-
- * testhost exposes both halves so we can test the round-trip.
- *
- * The handler's `/proc/self/exe` re-exec lands back in testhost main
- * with `--exec-child <bare-int>`, which testhost dispatches to the
- * production loader-child path (see main.c). So this test exercises
- * the same code path production runs at SIGSYS-driven exec time.
- *
- * Success of these tests means front + back halves of the phase-2.6
- * dance are wired correctly. The remaining phase-2.6 work (hooking
- * the handler into the dispatch table for actual SIGSYS-driven
- * traps) is a small wrapper that reads guest memory via usercopy.c
- * and calls into this same code path.
+/* The guest-execve path end to end, via testhost's
+ * `--exec-via-handler`: prepare the exec_state memfd, execveat
+ * /proc/self/exe as `--exec-child <fd>`, load the guest. Same code as
+ * a trapped execve, minus the trap.
  */
 
 #include <cleat/test.h>
 #include <cleat/subproc.h>
 #include <stc/cstr.h>
 
+#include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -122,102 +106,80 @@ test(exec_via_handler_system_bin_true)
 	test_int_eq(run(args), 0);
 }
 
-test(exec_via_handler_nonexistent_returns_50)
-{
-	/* `--exec-via-handler` reports any handler-perform negative
-	 * return code via main and exits 50. Probe of nonexistent path
-	 * fails at the open() step inside the handler. */
-	const char *args[] = {
-		"--exec-via-handler",
-		"/this/path/does/not/exist/promise", NULL,
-	};
-	test_int_eq(run(args), 50);
-}
-
-test(exec_via_handler_directory_returns_50)
-{
-	/* execve of a directory must fail cleanly at the probe (EISDIR)
-	 * — NOT execveat into the loader, which would destroy the calling
-	 * process and exit with a loader code. Regression: the probe's
-	 * O_RDONLY open succeeds on directories. */
-	const char *args[] = { "--exec-via-handler", "/etc", NULL };
-	test_int_eq(run(args), 50);
-}
-
-test(exec_via_handler_non_executable_returns_50)
-{
-	/* Same for a mode-644 regular file: real execve gives EACCES and
-	 * the caller survives. /etc/hostname is a stable non-executable
-	 * file on every host we run on. */
-	const char *args[] = { "--exec-via-handler", "/etc/hostname", NULL };
-	test_int_eq(run(args), 50);
-}
-
-/* Write `contents` to a fresh 0755 temp file; returns the path in a
- * static buffer (single-threaded test, one outstanding at a time). */
-static const char *make_exec_file(const char *suffix, const char *contents)
+/* Write `n` bytes to a fresh temp file with `mode`; returns the path
+ * in a static buffer (one outstanding at a time). */
+static const char *make_file(const char *suffix, const void *data, size_t n,
+                             mode_t mode)
 {
 	static char path[256];
 	snprintf(path, sizeof path, "%s/tawcroot-classify-%s",
 	         TAWCROOT_TEST_TMPDIR, suffix);
-	int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+	(void)unlink(path);
+	int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, mode);
 	if (fd < 0) return NULL;
-	size_t n = strlen(contents);
-	if (write(fd, contents, n) != (ssize_t)n) { close(fd); return NULL; }
+	if (write(fd, data, n) != (ssize_t)n) { close(fd); return NULL; }
 	close(fd);
 	return path;
 }
 
-test(exec_via_handler_non_elf_text_returns_50)
+static const char *make_exec_file(const char *suffix, const char *contents)
 {
-	/* A `chmod +x`'d text file with no shebang: real execve returns
-	 * -ENOEXEC (so a shell falls back to `sh file`). Pre-fix the probe
-	 * passed it through to execveat and the loader died post-commit
-	 * with exit 61. The classification probe must turn it into a clean
-	 * -ENOEXEC, reported as exit 50. */
-	const char *p = make_exec_file("text", "this is not a program\n");
-	test_true(p != NULL);
-	const char *args[] = { "--exec-via-handler", p, NULL };
-	test_int_eq(run(args), 50);
-	(void)unlink(p);
+	return make_file(suffix, contents, strlen(contents), 0755);
 }
 
-test(exec_via_handler_wrong_arch_elf_returns_50)
+/* An ELF64 header that parses, for the other machine. */
+static size_t wrong_arch_elf(unsigned char *eh)
 {
-	/* A structurally valid ELF64 for the OTHER machine: real execve
-	 * returns -ENOEXEC. Pre-fix, classify_elf checked only e_type, so
-	 * the probe passed a cross-arch binary through to the commit and
-	 * the loader mapped and jumped into foreign code (SIGILL — a
-	 * destroyed caller instead of a shell's `cannot execute binary
-	 * file`). Header fields other than e_machine are all valid so
-	 * only the machine check can reject it. */
-	unsigned char eh[64] = {
-		0x7f, 'E', 'L', 'F',
-		2,  /* ELFCLASS64 */
-		1,  /* ELFDATA2LSB */
-		1,  /* EV_CURRENT */
-	};
+	memset(eh, 0, 64);
+	memcpy(eh, "\x7f" "ELF\x02\x01\x01", 7);
 	uint16_t wrong = (TAWC_EM_HOST == TAWC_EM_X86_64)
 		? TAWC_EM_AARCH64 : TAWC_EM_X86_64;
 	eh[16] = 2;                          /* e_type = ET_EXEC */
-	eh[18] = (unsigned char)(wrong & 0xff);      /* e_machine */
+	eh[18] = (unsigned char)(wrong & 0xff);
 	eh[19] = (unsigned char)(wrong >> 8);
-	eh[20] = 1;                          /* e_version = EV_CURRENT */
-	eh[32] = 64;                         /* e_phoff = sizeof(ehdr) */
-	eh[54] = 56;                         /* e_phentsize = sizeof(phdr) */
-	eh[56] = 1;                          /* e_phnum = 1 */
+	eh[20] = 1;                          /* e_version */
+	eh[32] = 64;                         /* e_phoff */
+	eh[54] = 56;                         /* e_phentsize */
+	eh[56] = 1;                          /* e_phnum */
+	return 64;
+}
 
-	static char path[256];
-	snprintf(path, sizeof path, "%s/tawcroot-classify-xarch",
-	         TAWCROOT_TEST_TMPDIR);
-	int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0755);
-	test_true(fd >= 0);
-	test_true(write(fd, eh, sizeof eh) == (ssize_t)sizeof eh);
-	close(fd);
-
-	const char *args[] = { "--exec-via-handler", path, NULL };
-	test_int_eq(run(args), 50);
-	(void)unlink(path);
+/* A failed exec must come back as execve(2)'s errno with the caller
+ * intact (testhost exits 100 + errno), never as a post-commit loader
+ * death: shells key off the errno (ENOEXEC runs `sh file`). */
+test(exec_via_handler_failures_return_kernel_errno)
+{
+	static unsigned char xarch[64];
+	size_t xarch_n = wrong_arch_elf(xarch);
+	static const char text[] = "this is not a program\n";
+	static const char script[] = "#!/bin/sh\n";
+	static const char badinterp[] = "#!/no/such/interpreter/here\necho\n";
+	static const char nointerp[] = "#!\n";
+	const struct {
+		const char *name;   /* temp file suffix, or an absolute path */
+		const void *data;
+		size_t      n;
+		mode_t      mode;
+		int         err;
+	} cases[] = {
+		{ "/this/path/does/not/exist/promise", NULL, 0, 0, ENOENT },
+		{ "/etc", NULL, 0, 0, EISDIR },
+		{ "noexec", script, sizeof script - 1, 0644, EACCES },
+		{ "text", text, sizeof text - 1, 0755, ENOEXEC },
+		{ "xarch", xarch, xarch_n, 0755, ENOEXEC },
+		{ "badinterp", badinterp, sizeof badinterp - 1, 0755, ENOENT },
+		{ "nointerp", nointerp, sizeof nointerp - 1, 0755, ENOEXEC },
+	};
+	for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+		const char *p = cases[i].name;
+		if (p[0] != '/')
+			p = make_file(p, cases[i].data, cases[i].n, cases[i].mode);
+		test_true(p != NULL);
+		const char *args[] = { "--exec-via-handler", p, NULL };
+		printf("  %s\n", cases[i].name);
+		test_int_eq(run(args), 100 + cases[i].err);
+		if (cases[i].name[0] != '/') (void)unlink(p);
+	}
 }
 
 test(exec_via_handler_sets_comm_and_cmdline)
@@ -312,30 +274,10 @@ test(exec_via_handler_shebang_cmdline_has_interpreter)
 	(void)unlink(p);
 }
 
-test(exec_via_handler_300_args_roundtrip)
-{
-	/* The loader's eff_argv was once sized to ~264 entries; the 265th
-	 * arg destroyed the exec'd process post-commit (bare exit 74, no
-	 * errno, no stderr) — `cat *` over a few hundred files silently
-	 * no-op'd. Anything the collection layer accepts must survive. */
-	enum { N = 300 };
-	static const char *args[N + 6];
-	int n = 0;
-	args[n++] = "--exec-via-handler";
-	args[n++] = "/bin/sh";
-	args[n++] = "-c";
-	args[n++] = "[ \"$#\" = 300 ] && exit 42; exit 8";
-	args[n++] = "sh";
-	for (int i = 0; i < N; i++) args[n++] = "a";
-	args[n] = NULL;
-	test_int_eq(run(args), 42);
-}
-
 test(exec_via_handler_shebang_300_args_roundtrip)
 {
-	/* Same wall via a #! script (threshold was one lower there: the
-	 * interpreter prepend consumed an eff_argv slot). Mirrors the
-	 * original repro: ./argc.sh with a few hundred args exited 75. */
+	/* A #! script with a few hundred args: the loader's argv once
+	 * had a fixed cap, so `./argc.sh` with 300 args exited 75. */
 	const char *p = make_exec_file("argc300",
 	                               "#!/bin/sh\n"
 	                               "[ \"$#\" = 300 ] && exit 42\n"
@@ -371,19 +313,4 @@ test(exec_via_handler_100k_args_roundtrip)
 	for (int i = 0; i < NA; i++) args[n++] = "a";
 	args[n] = NULL;
 	test_int_eq(run(args), 42);
-}
-
-test(exec_via_handler_shebang_missing_interp_returns_50)
-{
-	/* A script whose interpreter doesn't exist: real execve returns
-	 * -ENOENT. Pre-fix the loader chased the shebang post-commit and
-	 * died with exit 75. The probe resolves the shebang and surfaces
-	 * the missing-interpreter errno as exit 50. */
-	const char *p = make_exec_file("badinterp",
-	                               "#!/no/such/interpreter/here\n"
-	                               "echo hi\n");
-	test_true(p != NULL);
-	const char *args[] = { "--exec-via-handler", p, NULL };
-	test_int_eq(run(args), 50);
-	(void)unlink(p);
 }
