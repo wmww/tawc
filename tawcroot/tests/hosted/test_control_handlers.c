@@ -2,7 +2,10 @@
 
 #include <cleat/test.h>
 
+#include <errno.h>
 #include <signal.h>
+#include <string.h>
+#include <ucontext.h>
 #include <sys/time.h>
 #include <stdint.h>
 #include <time.h>
@@ -10,6 +13,7 @@
 
 #include "hosted.h"
 
+#include "dispatch.h"
 #include "errno_neg.h"
 #include "sysnr.h"
 
@@ -223,5 +227,47 @@ test(hosted_rt_sigaction_strips_sigsys_from_sa_mask)
 			   8, 0, 0), TAWC_EFAULT);
 
 	signal(SIGUSR1, SIG_DFL);
+	th_teardown(&v);
+}
+
+/* rt_sigprocmask edits uc_sigmask (sigreturn applies it) and never lets
+ * SIGSYS in; the guest still reads its SIGSYS bit back. */
+static long sigmask_call(ucontext_t *uc, long how, const void *set, void *old)
+{
+	tawcroot_syscall_args a = { .nr = TAWC_SYS_rt_sigprocmask, .a = how,
+				    .b = (long)set, .c = (long)old, .d = 8 };
+	return tawcroot_dispatch_get(TAWC_SYS_rt_sigprocmask)(&a, uc);
+}
+
+test(hosted_rt_sigprocmask_shapes)
+{
+	th_view v;
+	th_setup(&v, "ctl-sigmask");
+	const uint64_t usr1 = 1ULL << (SIGUSR1 - 1), sys = 1ULL << (SIGSYS - 1);
+	const uint64_t both = usr1 | sys;
+	ucontext_t uc;
+	memset(&uc, 0, sizeof uc);
+	uint64_t *kmask = (uint64_t *)&uc.uc_sigmask;
+
+	uint64_t set = usr1 | sys, old = 0;
+	test_int_eq(sigmask_call(&uc, SIG_BLOCK, &set, &old), 0);
+	test_int_eq(*kmask, usr1);
+	test_int_eq(sigmask_call(&uc, SIG_BLOCK, NULL, &old), 0);
+	test_int_eq(old, both);
+
+	/* A bad `how` only matters with a set. */
+	test_int_eq(sigmask_call(&uc, 99, &set, NULL), -EINVAL);
+	test_int_eq(sigmask_call(&uc, 99, NULL, &old), 0);
+
+	/* A faulting oldset changes nothing. */
+	set = 0;
+	test_int_eq(sigmask_call(&uc, SIG_SETMASK, &set, (void *)8), -EFAULT);
+	test_int_eq(*kmask, usr1);
+	test_int_eq(sigmask_call(&uc, SIG_UNBLOCK, &set, &old), 0);
+	test_int_eq(old, both);
+
+	test_int_eq(sigmask_call(&uc, SIG_SETMASK, &set, NULL), 0);
+	test_int_eq(sigmask_call(&uc, SIG_BLOCK, NULL, &old), 0);
+	test_int_eq(old, 0);
 	th_teardown(&v);
 }
