@@ -93,7 +93,7 @@ static int parent_main(int argc, char **argv)
 		const char *prefix = "--state-fd=";
 		size_t plen = tawc_strlen(prefix);
 		for (size_t i = 0; i < plen; i++) fd_arg[i] = prefix[i];
-		tawc_int_to_str(fd_arg + plen, sizeof(fd_arg) - plen,
+		tawc_long_to_str(fd_arg + plen, sizeof(fd_arg) - plen,
 				(int)mfd);
 	}
 	char arg0[] = "tawcroot";

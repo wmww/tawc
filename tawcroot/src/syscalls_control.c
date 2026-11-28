@@ -40,9 +40,6 @@
 #include "sysnr.h"
 #include "usercopy.h"
 
-#ifndef PR_GET_SECCOMP
-# define PR_GET_SECCOMP 21
-#endif
 #ifndef PR_SET_SECCOMP
 # define PR_SET_SECCOMP 22
 #endif

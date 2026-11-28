@@ -8,8 +8,7 @@
  *
  * Pure (no syscalls), async-signal-safe, thread-safe. */
 
-#ifndef TAWCROOT_SIGNAL_SHADOW_H
-#define TAWCROOT_SIGNAL_SHADOW_H
+#pragma once
 
 #include <stddef.h>
 
@@ -41,5 +40,3 @@ void tawc_sigshadow_action_set(const void *in);
 
 /* Reset all state to "fresh process". For tests. */
 void tawc_sigshadow_reset(void);
-
-#endif

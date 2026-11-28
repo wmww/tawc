@@ -149,6 +149,17 @@ void tawcroot_path_memoize_well_known(void)
 	__atomic_store_n(&g_memo, set, __ATOMIC_RELEASE);
 }
 
+const void *tawcroot_path_memo_current(void)
+{
+	return __atomic_load_n(&g_memo, __ATOMIC_ACQUIRE);
+}
+
+void tawcroot_path_memo_restore(const void *memo)
+{
+	__atomic_store_n(&g_memo, (const struct memo_set *)memo,
+			 __ATOMIC_RELEASE);
+}
+
 /* Memoized target of the prefix suf[0..len) into `out`, or -1. */
 static long memo_readlink(const struct memo_set *set, const char *suf,
 			  size_t len, char *out)

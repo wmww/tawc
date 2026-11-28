@@ -51,12 +51,11 @@ Real gaps, not deliberate choices. The bigger ones have issue files:
     exec with `SIGXFSZ`.
 - **Fork during a seqlock write can hang the child on pre-4.14
   kernels.** Identity, the guest SIGSYS action and the root view
-  (path.c) are seqlocks (`include/seqlock.h`); a fork while another
-  thread is mid-write leaves the child's sequence odd. The child repairs
-  it, but only where `MADV_WIPEONFORK` (4.14) lets it tell an inherited
-  write from a live one. The root view's own sequence (path.c, written
-  by `chroot`) has no repair: a fork racing a `chroot` on another thread
-  still hangs the child.
+  (path.c, written by `chroot`) are sequence locks; a fork while
+  another thread is mid-write leaves the child's sequence odd. The child
+  repairs it (`include/seqlock.h`; the view rolls back to the pre-chroot
+  one), but only where `MADV_WIPEONFORK` (4.14) lets it tell an
+  inherited write from a live one.
 - **Pre-4.11 kernels (Android 11 on 4.9) are untested.** `statx` is
   emulated from `newfstatat` there (wmww/tawc#30, covered by the
   `androidfilter_nostatx` smoke and `test_prod_no_statx`); every other

@@ -2,7 +2,6 @@
  * lock must not leave the child spinning, and a CLONE_VM child must
  * still wait for the live writer instead of "repairing" it. */
 
-#define _GNU_SOURCE
 #include <cleat/test.h>
 #include <sched.h>
 #include <signal.h>

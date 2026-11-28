@@ -1635,6 +1635,7 @@ test(hosted_chroot_swap_is_atomic_for_readers)
 {
 	th_view v;
 	th_setup(&v, "chroot-atomic");
+	g_reader_go = 0;
 	pthread_t t;
 	test_int_eq(pthread_create(&t, NULL, racing_reader, NULL), 0);
 	g_writer_tid = gettid();
@@ -1645,6 +1646,84 @@ test(hosted_chroot_swap_is_atomic_for_readers)
 	test_int_eq(g_reader_saw_pause, 0);
 	/* The new view: /usr has no etc/. */
 	test_int_eq(g_reader_rv, TAWC_ENOENT);
+	th_teardown(&v);
+}
+
+/* exec's view snapshot waits out the swap too: it gets the new view
+ * whole, never the new binds with the old root. */
+static struct tawcroot_view_snap g_snap;
+static int g_snap_saw_pause = -1;
+
+static void *racing_snapshot(void *arg)
+{
+	(void)arg;
+	while (!__atomic_load_n(&g_reader_go, __ATOMIC_ACQUIRE)) usleep(100);
+	tawcroot_view_snapshot(&g_snap);
+	g_snap_saw_pause = __atomic_load_n(&g_paused, __ATOMIC_ACQUIRE);
+	return NULL;
+}
+
+test(hosted_chroot_swap_is_atomic_for_exec_snapshot)
+{
+	th_view v;
+	th_setup(&v, "chroot-snap");
+	g_reader_go = 0;
+	pthread_t t;
+	test_int_eq(pthread_create(&t, NULL, racing_snapshot, NULL), 0);
+	g_writer_tid = gettid();
+	tawcroot_test_raw_hook = pause_swap_hook;
+	test_int_eq(sys_chroot("/usr"), 0);
+	tawcroot_test_raw_hook = NULL;
+	test_int_eq(pthread_join(t, NULL), 0);
+	test_int_eq(g_snap_saw_pause, 0);
+	test_int_eq((long)g_snap.host_len, (long)tawcroot_rootfs_host_path_len);
+	test_str_eq(g_snap.host, tawcroot_rootfs_host_path);
+	th_teardown(&v);
+}
+
+/* A fork from another thread while the chroot is mid-swap (paused in
+ * the memo rebuild, view half-written): the child inherits an odd view
+ * sequence with no writer. It rolls the view back to the old root
+ * instead of spinning forever. */
+static int g_fork_status = -1;
+
+static void *racing_forker(void *arg)
+{
+	(void)arg;
+	while (!__atomic_load_n(&g_paused, __ATOMIC_ACQUIRE)) usleep(100);
+	pid_t pid = fork();
+	if (pid == 0) {
+		alarm(5);
+		tawcroot_syscall_args a = { .nr = TAWC_SYS_openat,
+					    .a = AT_FDCWD,
+					    .b = (long)"/etc/probe",
+					    .c = O_RDONLY };
+		long fd = tawcroot_dispatch_get(TAWC_SYS_openat)(&a, NULL);
+		/* And the child can chroot afterwards. */
+		long cr = sys_chroot("/usr");
+		_exit(fd >= 0 && cr == 0 ? 0 : 1);
+	}
+	int st = -1;
+	if (pid > 0) waitpid(pid, &st, 0);
+	g_fork_status = st;
+	return NULL;
+}
+
+test(hosted_chroot_fork_mid_swap_child_rolls_back)
+{
+	th_view v;
+	th_setup(&v, "chroot-fork");
+	g_reader_go = 0;
+	g_paused = 0;
+	pthread_t t;
+	test_int_eq(pthread_create(&t, NULL, racing_forker, NULL), 0);
+	g_writer_tid = gettid();
+	tawcroot_test_raw_hook = pause_swap_hook;
+	test_int_eq(sys_chroot("/usr"), 0);
+	tawcroot_test_raw_hook = NULL;
+	test_int_eq(pthread_join(t, NULL), 0);
+	test_true(WIFEXITED(g_fork_status));
+	test_int_eq(WEXITSTATUS(g_fork_status), 0);
 	th_teardown(&v);
 }
 

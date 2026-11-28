@@ -332,9 +332,7 @@ static long handle_getdents64(const tawcroot_syscall_args *args,
 		 * DT_UNKNOWN (in-buffer, no extra syscalls). Cross-fs binds
 		 * (/system, procfs) cannot hold token names. */
 		if (tawcroot_linkstore_latent_upgrade() < 0) return n;
-		if (tawcroot_host_path_under(proc_link, (size_t)ln,
-		                             tawcroot_rootfs_host_path,
-		                             tawcroot_rootfs_host_path_len))
+		if (tawcroot_host_path_under_rootfs(proc_link, (size_t)ln))
 			return tawcroot_dirent_filter_delink_types(buf, n);
 		struct stat dst;
 		char *gv = scratch->buf[1];

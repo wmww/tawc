@@ -9,13 +9,16 @@
 #include <stddef.h>
 
 /* Current root: O_PATH | O_DIRECTORY, reserved (guest can't close it).
- * Replaced by chroot(2) emulation. */
+ * Replaced by chroot(2) emulation. The view globals here are read
+ * directly only by path.c, chroot.c's write section and single-threaded
+ * init; handlers use the tawcroot_view_* accessors. */
 extern int tawcroot_rootfs_fd;
 
 /* chroot.c's root-view swap: between these, every view-reading entry
  * point here (translate, reverse translation, the RO checks) waits and
  * retries, so readers see the old view or the new one, never a mix.
- * Single writer; nothing in the section may read the view through them. */
+ * Single writer; nothing in the section may read the view through them.
+ * A fork child of a write in progress rolls the view back (path.c). */
 void tawcroot_view_write_begin(void);
 void tawcroot_view_write_end(void);
 
@@ -38,6 +41,15 @@ static inline int tawcroot_host_path_under(const char *host, size_t n,
 		if (host[i] != prefix[i]) return 0;
 	return n == pl || host[pl] == '/' || prefix[pl - 1] == '/';
 }
+
+/* Consistent reads of the view outside path.c (retried across a
+ * chroot swap, like translation). The current rootfs fd; whether
+ * host[0..n) lies under the rootfs; and the host path of a view base
+ * fd (the rootfs or a bind src) into `out`: its length, -ENOENT for
+ * any other fd, -ENAMETOOLONG. */
+int  tawcroot_view_rootfs_fd(void);
+int  tawcroot_host_path_under_rootfs(const char *host, size_t n);
+long tawcroot_view_fd_host_path(int fd, char *out, size_t out_cap);
 
 /* Translation result: pass base_fd as dirfd and the suffix as pathname.
  * An empty suffix means base_fd itself (the rootfs root or a bind dst;
@@ -109,6 +121,21 @@ struct tawcroot_bind {
 extern struct tawcroot_bind tawcroot_binds[TAWCROOT_MAX_BINDS];
 extern size_t               tawcroot_n_binds;
 
+/* The view exec ferries to the child, copied in one consistent read.
+ * Active binds only; host_len 0 when there is no rootfs. */
+struct tawcroot_view_snap {
+	size_t host_len;
+	char   host[4096];
+	int    root_ro;
+	size_t n_binds;
+	struct {
+		char src[256];
+		char dst[256];
+		int  read_only;
+	} binds[TAWCROOT_MAX_BINDS];
+};
+void tawcroot_view_snapshot(struct tawcroot_view_snap *out);
+
 /* Add a bind before the filter is installed. `dst` is folded (leading
  * '/' optional). -errno when the table is full, src can't be opened,
  * or dst is too long or folds to the root. */
@@ -129,6 +156,11 @@ void tawcroot_path_binds_reanchor(struct tawcroot_bind *binds, size_t n_binds,
  * var/run, ...) for the current rootfs fd: the resolver then skips the
  * readlink for those prefixes. At init and after every chroot. */
 void tawcroot_path_memoize_well_known(void);
+
+/* The memo in use, and putting a saved one back (path.c's fork repair
+ * of a chroot write). */
+const void *tawcroot_path_memo_current(void);
+void tawcroot_path_memo_restore(const void *memo);
 
 /* Lexical fold of an absolute path: `.` dropped, `..` clamped at the
  * root, '/' runs collapsed. Output has no leading '/'. -ENOENT for a

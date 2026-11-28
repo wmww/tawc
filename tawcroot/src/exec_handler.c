@@ -68,6 +68,7 @@ struct exec_scratch {
 	const char   *bind_src[TAWCROOT_MAX_BINDS];
 	const char   *bind_dst[TAWCROOT_MAX_BINDS];
 	unsigned char bind_ro[TAWCROOT_MAX_BINDS];
+	struct tawcroot_view_snap view;
 	char          shm_name[TAWCROOT_SHM_MAX][TAWCROOT_SHM_NAME_MAX + 1];
 	const char   *shm_name_ptr[TAWCROOT_SHM_MAX];
 	int           shm_fd[TAWCROOT_SHM_MAX];
@@ -436,7 +437,9 @@ static long prepare(struct exec_scratch *s, const char *path,
 {
 	/* execve("/proc/self/exe") names libtawcroot.so to the kernel;
 	 * re-exec the guest binary instead, as readlinkat reports it.
-	 * busybox's standalone shell runs most applets this way. */
+	 * busybox's standalone shell runs most applets this way. Not
+	 * left to translation: the child derives its exe from this path
+	 * (issues/tawcroot-exec-via-proc-self-exe-symlink.md). */
 	if (tawcroot_guest_exe_path_len > 0 && tawcroot_is_proc_self_exe(path))
 		path = tawcroot_guest_exe_path;
 
@@ -530,28 +533,28 @@ static long prepare(struct exec_scratch *s, const char *path,
 		.sigmask  = sigmask,
 	};
 
-	if (tawcroot_rootfs_fd >= 0 && tawcroot_rootfs_host_path_len > 0) {
-		extras.rootfs_host = tawcroot_rootfs_host_path;
+	/* One consistent copy: a chroot racing on another thread must not
+	 * hand the child a mix of two views. */
+	tawcroot_view_snapshot(&s->view);
+	if (s->view.host_len > 0) {
+		extras.rootfs_host = s->view.host;
 		/* The original store path: after a guest chroot the rootfs
 		 * is no longer the store's sibling. */
 		extras.store_host = tawcroot_store_host_path_len > 0
 			? tawcroot_store_host_path : (const char *)0;
-		/* Binds a guest chroot deactivated are dropped (their dst
-		 * is cleared). */
-		uint32_t nb = 0;
-		for (size_t i = 0; i < tawcroot_n_binds; i++) {
-			if (!tawcroot_binds[i].active) continue;
-			s->bind_src[nb] = tawcroot_binds[i].src;
-			s->bind_dst[nb] = tawcroot_binds[i].dst;
-			s->bind_ro[nb]  = (unsigned char)
-				tawcroot_binds[i].read_only;
-			nb++;
+		/* Binds a guest chroot deactivated are dropped. */
+		uint32_t nb = (uint32_t)s->view.n_binds;
+		for (uint32_t i = 0; i < nb; i++) {
+			s->bind_src[i] = s->view.binds[i].src;
+			s->bind_dst[i] = s->view.binds[i].dst;
+			s->bind_ro[i]  = (unsigned char)
+				s->view.binds[i].read_only;
 		}
 		extras.n_binds  = nb;
 		extras.bind_src = s->bind_src;
 		extras.bind_dst = s->bind_dst;
 		extras.bind_ro  = s->bind_ro;
-		extras.root_ro  = (uint32_t)tawcroot_root_ro;
+		extras.root_ro  = (uint32_t)s->view.root_ro;
 
 		/* The shm memfds are non-CLOEXEC: the child re-registers
 		 * the same fd numbers. */

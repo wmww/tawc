@@ -463,7 +463,8 @@ static long migrate_fds(const int *fds, size_t n)
 	/* Memfds (shmem) answer F_GET_SEALS; plain files EINVAL. */
 	long seals = tawc_fcntl(fds[0], F_GET_SEALS, 0);
 	if (seals < 0) return seals;
-	if (tawcroot_rootfs_fd < 0) return TAWC_ENOENT;
+	int root_fd = tawcroot_view_rootfs_fd();
+	if (root_fd < 0) return TAWC_ENOENT;
 
 	TAWCROOT_PATH_SCRATCH_AUTO(scratch);
 	r = other_fd_has_inode(fds, n, st.st_dev, st.st_ino, scratch->buf[0]);
@@ -480,7 +481,7 @@ static long migrate_fds(const int *fds, size_t n)
 		tf = tawc_openat((int)sd, ".",
 				 TAWC_O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
 	if (tf < 0)
-		tf = tawc_openat(tawcroot_rootfs_fd, ".",
+		tf = tawc_openat(root_fd, ".",
 				 TAWC_O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
 	if (tf < 0) return tf;
 	r = TAWC_RAW(TAWC_SYS_fchmod, tf,

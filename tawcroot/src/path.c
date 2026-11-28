@@ -19,6 +19,7 @@
 #include "proc_shadow.h"
 #include "raw_sys.h"
 #include "rescue.h"
+#include "seqlock.h"
 #include "sysnr.h"
 #include "tawc_string.h"
 #include "tawc_uapi.h"
@@ -131,14 +132,55 @@ static size_t view_match(const char *host, size_t n,
 /* Root-view sequence, even = stable. chroot swaps the view (rootfs fd
  * and host path, RO bit, bind table, memo) inside a write section; the
  * view-reading entry points below retry a pass that raced it, so no
- * thread acts on a mix of two views. */
+ * thread acts on a mix of two views.
+ *
+ * Fork repair, as in seqlock.h: the writer counts itself in
+ * tawc_seq_writers (wiped on fork) and, before touching the view,
+ * backs it up and marks `g_view_backed`. A fork child that finds the
+ * sequence odd with no writer counted rolls the view back from the
+ * backup (or, unmarked, finds it untouched) and ends the write: the
+ * child sees the view from before the chroot, as if it forked first. */
 static uint32_t g_view_seq;
+static uint32_t g_view_backed;  /* odd seq whose old view g_view_bak holds */
+static struct {
+	int         rootfs_fd, root_ro;
+	size_t      host_len, n_binds;
+	char        host[sizeof tawcroot_rootfs_host_path];
+	struct tawcroot_bind binds[TAWCROOT_MAX_BINDS];
+	const void *memo;
+} g_view_bak;
+
+static void view_repair(void)
+{
+	uint32_t s = __atomic_load_n(&g_view_seq, __ATOMIC_SEQ_CST);
+	if (!(s & 1) || __atomic_load_n(tawc_seq_writers, __ATOMIC_SEQ_CST))
+		return;
+	/* Odd and uncounted: inherited. Claimed at s + 2, like a writer. */
+	__atomic_fetch_add(tawc_seq_writers, 1, __ATOMIC_SEQ_CST);
+	if (__atomic_compare_exchange_n(&g_view_seq, &s, s + 2, 0,
+					__ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+		if (__atomic_load_n(&g_view_backed, __ATOMIC_ACQUIRE) == s) {
+			tawcroot_rootfs_fd = g_view_bak.rootfs_fd;
+			tawcroot_root_ro   = g_view_bak.root_ro;
+			tawcroot_rootfs_host_path_len = g_view_bak.host_len;
+			memcpy(tawcroot_rootfs_host_path, g_view_bak.host,
+			       sizeof g_view_bak.host);
+			tawcroot_n_binds = g_view_bak.n_binds;
+			memcpy(tawcroot_binds, g_view_bak.binds,
+			       sizeof g_view_bak.binds);
+			tawcroot_path_memo_restore(g_view_bak.memo);
+		}
+		__atomic_store_n(&g_view_seq, s + 3, __ATOMIC_SEQ_CST);
+	}
+	__atomic_fetch_sub(tawc_seq_writers, 1, __ATOMIC_SEQ_CST);
+}
 
 static uint32_t view_read_begin(void)
 {
-	for (;;) {
+	for (unsigned spins = 0;;) {
 		uint32_t s = __atomic_load_n(&g_view_seq, __ATOMIC_ACQUIRE);
 		if (!(s & 1)) return s;
+		if (++spins % TAWC_SEQ_REPAIR_SPINS == 0) view_repair();
 	}
 }
 
@@ -152,21 +194,37 @@ static uint32_t g_view_write_s;
 
 void tawcroot_view_write_begin(void)
 {
-	for (;;) {
+	for (unsigned spins = 0;;) {
 		uint32_t s = __atomic_load_n(&g_view_seq, __ATOMIC_RELAXED);
-		if (!(s & 1) &&
-		    __atomic_compare_exchange_n(&g_view_seq, &s, s + 1, 0,
+		if (s & 1) {
+			if (++spins % TAWC_SEQ_REPAIR_SPINS == 0) view_repair();
+			continue;
+		}
+		/* Counted before odd, uncounted after even (seqlock.h). */
+		__atomic_fetch_add(tawc_seq_writers, 1, __ATOMIC_SEQ_CST);
+		if (__atomic_compare_exchange_n(&g_view_seq, &s, s + 1, 0,
 						__ATOMIC_SEQ_CST,
 						__ATOMIC_RELAXED)) {
 			g_view_write_s = s;
-			return;
+			break;
 		}
+		__atomic_fetch_sub(tawc_seq_writers, 1, __ATOMIC_SEQ_CST);
 	}
+	g_view_bak.rootfs_fd = tawcroot_rootfs_fd;
+	g_view_bak.root_ro   = tawcroot_root_ro;
+	g_view_bak.host_len  = tawcroot_rootfs_host_path_len;
+	memcpy(g_view_bak.host, tawcroot_rootfs_host_path,
+	       sizeof g_view_bak.host);
+	g_view_bak.n_binds = tawcroot_n_binds;
+	memcpy(g_view_bak.binds, tawcroot_binds, sizeof g_view_bak.binds);
+	g_view_bak.memo = tawcroot_path_memo_current();
+	__atomic_store_n(&g_view_backed, g_view_write_s + 1, __ATOMIC_RELEASE);
 }
 
 void tawcroot_view_write_end(void)
 {
-	__atomic_store_n(&g_view_seq, g_view_write_s + 2, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_view_seq, g_view_write_s + 2, __ATOMIC_SEQ_CST);
+	__atomic_fetch_sub(tawc_seq_writers, 1, __ATOMIC_SEQ_CST);
 }
 
 /* host[pl..n) under `dst` (NULL: the root) as "/<dst>/<rest>". */
@@ -243,6 +301,89 @@ long tawcroot_host_path_to_guest_abs_via(int route_fd, const char *host,
 	return rv;
 }
 
+int tawcroot_view_rootfs_fd(void)
+{
+	int fd;
+	uint32_t s;
+	do {
+		s = view_read_begin();
+		fd = tawcroot_rootfs_fd;
+	} while (view_read_retry(s));
+	return fd;
+}
+
+int tawcroot_host_path_under_rootfs(const char *host, size_t n)
+{
+	int under;
+	uint32_t s;
+	do {
+		s = view_read_begin();
+		under = tawcroot_host_path_under(host, n,
+						 tawcroot_rootfs_host_path,
+						 tawcroot_rootfs_host_path_len);
+	} while (view_read_retry(s));
+	return under;
+}
+
+static long view_fd_host_path_once(int fd, char *out, size_t out_cap)
+{
+	const char *src = 0;
+	size_t len = 0;
+	if (fd >= 0 && fd == tawcroot_rootfs_fd &&
+	    tawcroot_rootfs_host_path_len > 0) {
+		src = tawcroot_rootfs_host_path;
+		len = tawcroot_rootfs_host_path_len;
+	}
+	for (size_t i = 0; !src && fd >= 0 && i < tawcroot_n_binds; i++) {
+		if (tawcroot_binds[i].src_fd != fd) continue;
+		src = tawcroot_binds[i].src;
+		len = tawcroot_binds[i].src_len;
+	}
+	if (!src) return TAWC_ENOENT;
+	if (len >= out_cap) return TAWC_ENAMETOOLONG;
+	memcpy(out, src, len);
+	out[len] = 0;
+	return (long)len;
+}
+
+long tawcroot_view_fd_host_path(int fd, char *out, size_t out_cap)
+{
+	long rv;
+	uint32_t s;
+	do {
+		s = view_read_begin();
+		rv = view_fd_host_path_once(fd, out, out_cap);
+	} while (view_read_retry(s));
+	return rv;
+}
+
+static void view_snapshot_once(struct tawcroot_view_snap *out)
+{
+	out->host_len = tawcroot_rootfs_fd >= 0
+		? tawcroot_rootfs_host_path_len : 0;
+	memcpy(out->host, tawcroot_rootfs_host_path, sizeof out->host);
+	out->root_ro = tawcroot_root_ro;
+	size_t nb = 0;
+	for (size_t i = 0; i < tawcroot_n_binds; i++) {
+		const struct tawcroot_bind *b = &tawcroot_binds[i];
+		if (!b->active) continue;
+		memcpy(out->binds[nb].src, b->src, sizeof b->src);
+		memcpy(out->binds[nb].dst, b->dst, sizeof b->dst);
+		out->binds[nb].read_only = b->read_only;
+		nb++;
+	}
+	out->n_binds = nb;
+}
+
+void tawcroot_view_snapshot(struct tawcroot_view_snap *out)
+{
+	uint32_t s;
+	do {
+		s = view_read_begin();
+		view_snapshot_once(out);
+	} while (view_read_retry(s));
+}
+
 int tawcroot_host_path_in_ro_bind(const char *host, size_t n)
 {
 	if (!host) return 0;
@@ -273,11 +414,16 @@ long tawcroot_fd_to_guest_abs(int fd, char *out, size_t out_cap)
 
 long tawcroot_fd_deep_owner(int fd, int *ro)
 {
-	size_t longest = tawcroot_rootfs_host_path_len;
-	for (size_t i = 0; i < tawcroot_n_binds; i++)
-		if (tawcroot_binds[i].active &&
-		    tawcroot_binds[i].src_len > longest)
-			longest = tawcroot_binds[i].src_len;
+	size_t longest;
+	uint32_t s;
+	do {
+		s = view_read_begin();
+		longest = tawcroot_rootfs_host_path_len;
+		for (size_t i = 0; i < tawcroot_n_binds; i++)
+			if (tawcroot_binds[i].active &&
+			    tawcroot_binds[i].src_len > longest)
+				longest = tawcroot_binds[i].src_len;
+	} while (view_read_retry(s));
 
 	TAWCROOT_PATH_SCRATCH_AUTO(scratch);
 	char *dots = scratch->buf[0];
@@ -300,7 +446,6 @@ long tawcroot_fd_deep_owner(int fd, int *ro)
 		if ((size_t)n < longest + sizeof tawcroot_binds[0].dst)
 			return TAWC_ENAMETOOLONG;
 		size_t pl;
-		uint32_t s;
 		do {
 			s = view_read_begin();
 			const struct tawcroot_bind *b;
