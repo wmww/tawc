@@ -110,7 +110,7 @@ static int parent_main(int argc, char **argv)
 	char *new_argv[] = { arg0, arg1, fd_arg, 0 };
 
 	long exe_fd = open_self_exe();
-	fails += tawc_io_step("openat(/proc/self/exe)", exe_fd >= 0);
+	fails += tawc_io_step("open self for re-exec", exe_fd >= 0);
 	if (exe_fd < 0) return 1;
 
 	char *envp_empty[] = { 0 };
