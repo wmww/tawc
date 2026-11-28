@@ -34,10 +34,7 @@
 /* include/uapi/linux/limits.h ARG_MAX: the budget floor. */
 #define KERNEL_ARG_MAX   (128u * 1024u)
 #define RLIMIT_STACK_RES 3
-#define MREMAP_MAYMOVE   1
-#define MAP_SHARED_      0x01
-/* First size of the state mapping; it doubles on demand. */
-#define STATE_INITIAL    (64u * 1024u)
+#define HDR              sizeof(tawcroot_exec_state_header)
 /* getname() rejects PATH_MAX; a dirfd-joined path may be longer. */
 #define EXEC_PATH_MAX    4096
 #define RESOLVED_MAX     (16 * 1024)
@@ -48,12 +45,13 @@ _Static_assert(TAWCROOT_EXEC_STATE_MAX_BINDS == TAWCROOT_MAX_BINDS,
 _Static_assert(TAWCROOT_EXEC_STATE_MAX_SHM == TAWCROOT_SHM_MAX,
                "exec_state must carry every shm entry");
 
-/* Everything prepare() stages, in one anonymous mapping per exec.
- * Nothing may be static: handlers run concurrently on several threads
- * and a CLONE_VM child shares our memory. A vfork child's successful
- * execveat never returns to clean up in the memory it shares with its
- * parent, so this and the state mapping are unmapped before commit,
- * and commit maps nothing (title_buf aside, which is per process). */
+/* Everything prepare() stages, in a slot claimed per exec (handlers
+ * run concurrently on several threads, and a CLONE_VM child shares our
+ * memory). The slots are static so an exec maps nothing new: a guest
+ * may lower RLIMIT_AS below its current size before execve (glycin
+ * does), which native execve doesn't care about. A vfork child's
+ * successful execveat never returns to clean up in the memory it
+ * shares with its parent, so the slot is released before commit. */
 struct exec_scratch {
 	char path[EXEC_PATH_MAX];
 	char resolved[RESOLVED_MAX];
@@ -73,9 +71,21 @@ struct exec_scratch {
 	char          shm_name[TAWCROOT_SHM_MAX][TAWCROOT_SHM_NAME_MAX + 1];
 	const char   *shm_name_ptr[TAWCROOT_SHM_MAX];
 	int           shm_fd[TAWCROOT_SHM_MAX];
+	tawcroot_exec_state_header hdr;
+	/* Buffered writes to the state memfd: out[0] lands at out_off. */
+	int           out_fd;
+	size_t        out_off, out_n;
+	uint8_t       out[4096];
 };
 
-/* A prepared exec: the state memfd (already unmapped), the guest argv
+/* Two slots: an exec on each of two threads (or vfork children) at
+ * once. Past that, and for slots a fork child inherited claimed from
+ * its parent's other threads, a per-call mapping. */
+#define EXEC_SLOTS 2
+static struct exec_scratch g_slot[EXEC_SLOTS];
+static uint8_t g_slot_busy[EXEC_SLOTS];
+
+/* A prepared exec: the state memfd (complete), the guest argv
  * size commit pads the re-exec's arg region to, and what the re-exec
  * is charged for besides. */
 struct exec_prep {
@@ -93,6 +103,32 @@ static void *anon_map(size_t len)
 	                   TAWC_MM_MAP_PRIVATE | TAWC_MM_MAP_ANON, -1, 0);
 	return tawc_loader_mmap_is_err((uintptr_t)m) ? (void *)0
 	                                             : (void *)(uintptr_t)m;
+}
+
+static struct exec_scratch *scratch_get(void)
+{
+	struct exec_scratch *s = (struct exec_scratch *)0;
+	for (int i = 0; i < EXEC_SLOTS && !s; i++) {
+		uint8_t z = 0;
+		if (__atomic_compare_exchange_n(&g_slot_busy[i], &z, 1, 0,
+		                                __ATOMIC_ACQUIRE,
+		                                __ATOMIC_RELAXED))
+			s = &g_slot[i];
+	}
+	if (!s) s = (struct exec_scratch *)anon_map(sizeof *s);
+	/* A reused slot's readers still cache an old exec's pages. */
+	if (s) s->ptr_reader.len = s->str_reader.len = 0;
+	return s;
+}
+
+static void scratch_put(struct exec_scratch *s)
+{
+	uintptr_t off = (uintptr_t)s - (uintptr_t)g_slot;
+	if (off < sizeof g_slot)
+		__atomic_store_n(&g_slot_busy[off / sizeof *s], 0,
+		                 __ATOMIC_RELEASE);
+	else
+		(void)tawc_munmap(s, sizeof *s);
 }
 
 /* MAX_ARG_STRLEN: 32 pages, NUL included. */
@@ -238,29 +274,53 @@ static long classify_loadable(struct exec_scratch *s, int *fdp,
 	}
 }
 
-/* The growing state memfd + its MAP_SHARED mapping. */
-struct collect {
-	int      fd;
-	uint8_t *base;
-	size_t   cap;
-	size_t   len;
-	size_t   soft_max;   /* doubling stops here; exact growth after */
-};
-
-static long collect_grow(struct collect *c, size_t need)
+static long out_flush(struct exec_scratch *s)
 {
-	if (need <= c->cap) return 0;
-	size_t nc = c->cap;
-	while (nc < need) nc *= 2;
-	if (nc > c->soft_max) nc = need > c->soft_max ? need : c->soft_max;
-	nc = (nc + 4095) & ~(size_t)4095;
-	long r = tawc_ftruncate(c->fd, (long)nc);
-	if (r < 0) return r;
-	long m = tawc_mremap(c->base, c->cap, nc, MREMAP_MAYMOVE);
-	if (tawc_loader_mmap_is_err((uintptr_t)m)) return m;
-	c->base = (uint8_t *)(uintptr_t)m;
-	c->cap  = nc;
+	for (size_t done = 0; done < s->out_n;) {
+		long w = tawc_pwrite64(s->out_fd, s->out + done,
+		                       s->out_n - done,
+		                       (long)(s->out_off + done));
+		if (w < 0) return w;
+		if (w == 0) return TAWC_ENOMEM;
+		done += (size_t)w;
+	}
+	s->out_off += s->out_n;
+	s->out_n = 0;
 	return 0;
+}
+
+static long out_put(struct exec_scratch *s, const void *p, size_t n)
+{
+	const uint8_t *b = (const uint8_t *)p;
+	while (n > 0) {
+		if (s->out_n == sizeof s->out) {
+			long r = out_flush(s);
+			if (r < 0) return r;
+		}
+		size_t k = sizeof s->out - s->out_n;
+		if (k > n) k = n;
+		memcpy(s->out + s->out_n, b, k);
+		s->out_n += k; b += k; n -= k;
+	}
+	return 0;
+}
+
+static long out_emit(void *ctx, const char *str, size_t n)
+{
+	return out_put((struct exec_scratch *)ctx, str, n);
+}
+
+static size_t out_pos(const struct exec_scratch *s)
+{
+	return s->out_off + s->out_n;
+}
+
+/* Later writes land at `off` (a hole past EOF reads as zeros). */
+static long out_seek(struct exec_scratch *s, size_t off)
+{
+	long r = out_flush(s);
+	s->out_off = off;
+	return r;
 }
 
 /* Count a guest pointer array (NULL = empty). Stops with -E2BIG past
@@ -282,10 +342,10 @@ static long count_array(struct tawc_guest_reader *rd,
 	return 0;
 }
 
-/* Copy n guest strings from `arr` to the end of the state, charging
- * each (NUL included) against *left. */
-static long collect_strings(struct exec_scratch *s, struct collect *c,
-                            const char *const *arr, size_t n, size_t *left)
+/* Copy n guest strings from `arr` to the state, charging each (NUL
+ * included) against *left. *first is the first one's size. */
+static long collect_strings(struct exec_scratch *s, const char *const *arr,
+                            size_t n, size_t *left, size_t *first)
 {
 	size_t smax = max_arg_strlen();
 	for (size_t i = 0; i < n; i++) {
@@ -295,60 +355,68 @@ static long collect_strings(struct exec_scratch *s, struct collect *c,
 		/* NULL here means the guest rewrote its array mid-exec. */
 		if (!p) return TAWC_EFAULT;
 		size_t lim = smax < *left ? smax : *left;
+		size_t len = 0;
 		for (;;) {
-			size_t room = c->cap - c->len;
-			size_t cap = room < lim ? room : lim;
-			long sn = tawc_guest_read_string(&s->str_reader,
-			                                 (char *)c->base + c->len,
-			                                 cap, (const char *)p);
-			if (sn >= 0) {
-				c->len += (size_t)sn + 1;
-				*left  -= (size_t)sn + 1;
-				break;
-			}
-			if (sn != TAWC_ENAMETOOLONG) return sn;
-			if (cap == lim) return TAWC_E2BIG;
-			long g = collect_grow(c, c->cap + 1);
-			if (g < 0) return g;
+			if (len == lim) return TAWC_E2BIG;
+			size_t av;
+			const unsigned char *seg = tawc_guest_peek(
+				&s->str_reader, (const char *)p + len, &av);
+			if (!seg) return TAWC_EFAULT;
+			if (av > lim - len) av = lim - len;
+			size_t k = 0;
+			while (k < av && seg[k]) k++;
+			int end = k < av;
+			k += (size_t)end;
+			long r = out_put(s, seg, k);
+			if (r < 0) return r;
+			len += k;
+			if (end) break;
 		}
+		*left -= len;
+		if (i == 0) *first = len;
 	}
 	return 0;
 }
 
-static uint8_t *put_str(uint8_t *at, const char *str)
+/* Room left in front of argv[1] for binfmt_script's argv prefix: the
+ * path plus one interpreter line (interp and arg) per level. */
+static size_t shebang_gap(size_t path_bytes)
 {
-	size_t n = tawc_strlen(str) + 1;
-	memcpy(at, str, n);
-	return at + n;
+	return path_bytes + (TAWC_SHEBANG_MAX_DEPTH + 1) *
+	                    (TAWC_SHEBANG_BUF + 1);
 }
 
-/* Replace the collected argv[0] (`argv0_bytes` at `argv_off`) with
- * binfmt_script's prefix [i_n-1, a_n-1, ..., i_0, a_0, path]. Sets
- * the argv byte and count deltas. */
-static long splice_shebang_argv(struct exec_scratch *s, struct collect *c,
-                                size_t argv_off, size_t argv0_bytes,
-                                const char *path, long *bytes_delta,
-                                uint32_t *argc_delta)
+/* Replace the collected argv[0] (`argv0_bytes` at *argv_off, with
+ * shebang_gap() of hole before it) with binfmt_script's prefix
+ * [i_n-1, a_n-1, ..., i_0, a_0, path], moving *argv_off back. Sets the
+ * argv byte and count deltas. */
+static long splice_shebang_argv(struct exec_scratch *s, size_t *argv_off,
+                                size_t argv0_bytes, const char *path,
+                                long *bytes_delta, uint32_t *argc_delta)
 {
-	size_t pre = tawc_strlen(path) + 1;
+	size_t path_bytes = tawc_strlen(path) + 1;
+	size_t pre = path_bytes;
 	uint32_t k = 0;
 	for (int d = 0; d < s->n_sb; d++) {
 		pre += tawc_strlen(s->sb[d].interp) + 1;
 		k++;
 		if (s->sb[d].arg) { pre += tawc_strlen(s->sb[d].arg) + 1; k++; }
 	}
-	if (pre > argv0_bytes) {
-		long g = collect_grow(c, c->len + pre - argv0_bytes);
-		if (g < 0) return g;
+	if (pre > shebang_gap(path_bytes) + argv0_bytes) return TAWC_E2BIG;
+	size_t end = out_pos(s);
+	size_t at = *argv_off + argv0_bytes - pre;
+	long r = out_seek(s, at);
+	for (int d = s->n_sb - 1; d >= 0 && r == 0; d--) {
+		r = out_emit(s, s->sb[d].interp,
+		             tawc_strlen(s->sb[d].interp) + 1);
+		if (r == 0 && s->sb[d].arg)
+			r = out_emit(s, s->sb[d].arg,
+			             tawc_strlen(s->sb[d].arg) + 1);
 	}
-	uint8_t *at = c->base + argv_off;
-	memmove(at + pre, at + argv0_bytes, c->len - argv_off - argv0_bytes);
-	c->len = c->len + pre - argv0_bytes;
-	for (int d = s->n_sb - 1; d >= 0; d--) {
-		at = put_str(at, s->sb[d].interp);
-		if (s->sb[d].arg) at = put_str(at, s->sb[d].arg);
-	}
-	put_str(at, path);
+	if (r == 0) r = out_put(s, path, path_bytes);
+	if (r == 0) r = out_seek(s, end);
+	if (r < 0) return r;
+	*argv_off    = at;
 	*bytes_delta = (long)pre - (long)argv0_bytes;
 	*argc_delta  = k;
 	return 0;
@@ -415,44 +483,38 @@ static long prepare(struct exec_scratch *s, const char *path,
 	}
 	size_t left = limit - ptrs - charged;
 
-	/* (3) Collect into a memfd, growing it on demand so a small exec
-	 * never maps megabytes. CLOEXEC until commit, like exec_fd: a
-	 * sibling thread's fork child must not inherit it. */
-	struct collect c = { .fd = -1 };
+	/* (3) Stream into a memfd through pwrite: no mapping, so this
+	 * needs no address space. CLOEXEC until commit, like exec_fd: a
+	 * sibling thread's fork child must not inherit it. Layout: header
+	 * (written last), path, a hole for a shebang prefix, argv, envp,
+	 * extras. */
 	long mfd = tawc_memfd_create("tawcroot-exec-state", MFD_CLOEXEC);
 	if (mfd < 0) { tawc_close((int)probe); return mfd; }
-	c.fd = (int)mfd;
-	c.soft_max = sizeof(tawcroot_exec_state_header) + limit + 64 * 1024;
-	r = tawc_ftruncate(c.fd, STATE_INITIAL);
-	if (r == 0) {
-		long m = tawc_mmap((void *)0, STATE_INITIAL,
-		                   TAWC_MM_PROT_READ | TAWC_MM_PROT_WRITE,
-		                   MAP_SHARED_, c.fd, 0);
-		if (tawc_loader_mmap_is_err((uintptr_t)m)) r = m;
-		else { c.base = (uint8_t *)(uintptr_t)m; c.cap = STATE_INITIAL; }
-	}
-	/* 64 KiB always holds the header + a path (≤ 16 KiB). */
-	if (r == 0) r = tawcroot_exec_state_begin(c.base, c.cap, &c.len, path);
-	size_t argv_off = c.len;
-	if (r == 0) r = collect_strings(s, &c, argv, argc, &left);
+	s->out_fd = (int)mfd;
+	s->out_off = HDR;
+	s->out_n = 0;
+	tawcroot_exec_state_init(&s->hdr);
+	r = out_put(s, path, path_bytes);
+	size_t argv_off = HDR + path_bytes + shebang_gap(path_bytes);
+	if (r == 0) r = out_seek(s, argv_off);
+	size_t argv0_bytes = 1, envp0;
+	if (r == 0) r = collect_strings(s, argv, argc, &left, &argv0_bytes);
 	/* argc 0 runs as argv {""}, as since Linux 5.18. */
-	if (r == 0 && argc == 0) { c.base[c.len++] = 0; argc = 1; }
-	size_t argv_bytes = c.len - argv_off;
-	if (r == 0) r = collect_strings(s, &c, envp, envc, &left);
-	size_t envp_bytes = c.len - argv_off - argv_bytes;
+	if (r == 0 && argc == 0) { r = out_put(s, "", 1); argc = 1; }
+	size_t argv_bytes = out_pos(s) - argv_off;
+	if (r == 0) r = collect_strings(s, envp, envc, &left, &envp0);
+	size_t envp_bytes = out_pos(s) - argv_off - argv_bytes;
 
 	/* (4) Binary format, after the size checks like the kernel's
 	 * search_binary_handler; then the argv the loader installs. */
 	int fd = (int)probe;
 	if (r == 0) {
-		size_t argv0_bytes = tawc_strlen((const char *)c.base +
-		                                 argv_off) + 1;
 		r = classify_loadable(s, &fd, left, argv0_bytes, path_bytes);
 		long bd = 0;
 		uint32_t ad = 0;
 		if (r == 0 && s->n_sb > 0)
-			r = splice_shebang_argv(s, &c, argv_off, argv0_bytes,
-			                        path, &bd, &ad);
+			r = splice_shebang_argv(s, &argv_off, argv0_bytes, path,
+			                        &bd, &ad);
 		argv_bytes = (size_t)((long)argv_bytes + bd);
 		argc += ad;
 	}
@@ -503,24 +565,23 @@ static long prepare(struct exec_scratch *s, const char *path,
 	}
 
 	if (r == 0) {
-		tawcroot_exec_state_set_args(c.base, argv_off, (uint32_t)argc,
+		tawcroot_exec_state_set_args(&s->hdr, argv_off, (uint32_t)argc,
 		                             argv_bytes, (uint32_t)envc,
 		                             envp_bytes);
-		r = collect_grow(&c, c.len +
-		                 tawcroot_exec_state_extras_bytes(&extras));
+		size_t len = out_pos(s);
+		r = tawcroot_exec_state_put_extras(&s->hdr, &len, &extras,
+		                                   out_emit, s);
 	}
-	if (r == 0) r = tawcroot_exec_state_finish(c.base, c.cap, &c.len,
-	                                           &extras);
-	/* Trim the memfd to the state; the child sizes it with lseek. */
-	if (r == 0) r = tawc_ftruncate(c.fd, (long)c.len);
-	if (c.base) (void)tawc_munmap(c.base, c.cap);
+	if (r == 0) r = out_seek(s, 0);
+	if (r == 0) r = out_put(s, &s->hdr, sizeof s->hdr);
+	if (r == 0) r = out_flush(s);
 	if (r < 0) {
-		tawc_close(c.fd);
+		tawc_close(s->out_fd);
 		tawc_close(fd);
 		return r;
 	}
 	prep->exec_fd    = fd;
-	prep->mfd        = c.fd;
+	prep->mfd        = s->out_fd;
 	prep->argv_bytes = argv_bytes;
 	prep->envc       = envc;
 	prep->envp_bytes = envp_bytes;
@@ -534,34 +595,29 @@ static void prep_release(struct exec_prep *prep)
 	tawc_close(prep->exec_fd);
 }
 
-/* The re-exec's argv is at most this many title pieces: one per
- * MAX_ARG_STRLEN (>= 128 KiB) of a budget capped at 6 MiB. */
+/* Title pieces are at most this long: MAX_ARG_STRLEN with 4 KiB
+ * pages, less than it with bigger ones. */
+#define TITLE_PIECE (128u * 1024u)
+/* So the re-exec's argv is at most this many pieces of a budget capped
+ * at 6 MiB. */
 #define TITLE_MAX_PIECES 48
 
-/* Spaces ending in one NUL, max_arg_strlen() bytes: every title piece
- * of n bytes is its last n. Mapped once per process and only ever
- * written with the same bytes, so threads and CLONE_VM children share
- * it, and nothing per exec is left mapped. */
-static char *g_title_buf;
+/* TITLE_PIECE - 1 spaces and a NUL: every title piece of n bytes is its
+ * last n. Static, like the exec slots, so an exec maps nothing; filled
+ * once per process with the same bytes by whichever thread gets there,
+ * so threads and CLONE_VM children share it. */
+static char g_title[TITLE_PIECE];
+static int g_title_ready;
 
 static char *title_buf(size_t n)
 {
-	size_t len = max_arg_strlen();
-	char *b = __atomic_load_n(&g_title_buf, __ATOMIC_ACQUIRE);
-	if (!b) {
-		char *m = anon_map(len);
-		if (!m) return (char *)0;
-		if (__atomic_compare_exchange_n(&g_title_buf, &b, m, 0,
-		                                __ATOMIC_ACQ_REL,
-		                                __ATOMIC_ACQUIRE))
-			b = m;
-		else
-			(void)tawc_munmap(m, len);
+	if (!__atomic_load_n(&g_title_ready, __ATOMIC_ACQUIRE)) {
+		volatile char *v = g_title;
+		for (size_t i = 0; i + 1 < TITLE_PIECE; i++) v[i] = ' ';
+		v[TITLE_PIECE - 1] = 0;
+		__atomic_store_n(&g_title_ready, 1, __ATOMIC_RELEASE);
 	}
-	volatile char *v = b;
-	for (size_t i = len - n; i + 1 < len; i++) v[i] = ' ';
-	v[len - 1] = 0;
-	return b + len - n;
+	return g_title + TITLE_PIECE - n;
 }
 
 /* execveat self as `--exec-child <mfd>`, with the guest's own envp
@@ -594,7 +650,7 @@ static long commit(struct exec_prep *prep, const char *const *envp)
 	size_t overhead = sizeof "--exec-child" + (size_t)fdlen + 1;
 	size_t title = prep->argv_bytes > overhead + 1
 		? prep->argv_bytes - overhead : 1;
-	size_t smax = max_arg_strlen();
+	size_t smax = TITLE_PIECE;
 	size_t npieces = (title + smax - 1) / smax;
 	/* The kernel charges the re-exec its own filename ("/dev/fd/N")
 	 * and argv, which can cost a few bytes more than the guest's exec
@@ -615,13 +671,12 @@ static long commit(struct exec_prep *prep, const char *const *envp)
 		title -= over;
 		npieces = (title + smax - 1) / smax;
 	}
-	char *tb = npieces <= TITLE_MAX_PIECES && fdlen > 0
-		? title_buf(title < smax ? title : smax) : (char *)0;
-	if (!tb) {
+	if (npieces > TITLE_MAX_PIECES || fdlen <= 0) {
 		tawc_close((int)exe_fd);
 		prep_release(prep);
 		return TAWC_ENOMEM;
 	}
+	char *tb = title_buf(title < smax ? title : smax);
 	char *new_argv[TITLE_MAX_PIECES + 3];
 	size_t pos = 0;
 	for (size_t i = 0; i < npieces; i++) {
@@ -650,14 +705,14 @@ static long commit(struct exec_prep *prep, const char *const *envp)
 	return er;
 }
 
-/* prepare on `s` (which this unmaps), then commit. */
+/* prepare on `s` (which this releases), then commit. */
 static long exec_run(struct exec_scratch *s, const char *path,
                      int empty_path_fd, const char *const *argv,
                      const char *const *envp, uint64_t sigmask)
 {
 	struct exec_prep prep;
 	long r = prepare(s, path, empty_path_fd, argv, envp, sigmask, &prep);
-	(void)tawc_munmap(s, sizeof *s);
+	scratch_put(s);
 	if (r < 0) return r;
 	/* commit() execveats past the dispatch wrapper, which would then
 	 * never put back a mode it widened to open the binary (a 4111
@@ -729,13 +784,13 @@ static long exec_trapped(int dirfd, const char *guest_path,
 {
 	if (flags & ~(AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW)) return TAWC_EINVAL;
 	if (flags & AT_SYMLINK_NOFOLLOW) return TAWC_ENOSYS;
-	struct exec_scratch *s = anon_map(sizeof *s);
+	struct exec_scratch *s = scratch_get();
 	if (!s) return TAWC_ENOMEM;
 	const char *path;
 	int empty_path_fd = -1;
 	long r = exec_path(s, dirfd, guest_path, flags, &path, &empty_path_fd);
 	if (r < 0) {
-		(void)tawc_munmap(s, sizeof *s);
+		scratch_put(s);
 		return r;
 	}
 	return exec_run(s, path, empty_path_fd, argv, envp,
@@ -771,7 +826,7 @@ long tawcroot_exec_handler_perform(const char *path,
 		long u = tawc_usercopy_init();
 		if (u < 0) return u;
 	}
-	struct exec_scratch *s = anon_map(sizeof *s);
+	struct exec_scratch *s = scratch_get();
 	if (!s) return TAWC_ENOMEM;
 	return exec_run(s, path, -1, argv, envp, 0);
 }

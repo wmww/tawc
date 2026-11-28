@@ -3,7 +3,7 @@
  *
  * A fixed header, then a string pool: the exec path (offset 0), the
  * final argv (after shebang rewriting) back to back, the envp back to
- * back, then the optional extras. argv/envp are regions (offset, byte
+ * back, then the optional extras. Gaps between them are allowed. argv/envp are regions (offset, byte
  * length, count); readers rebuild pointer arrays by walking the NULs.
  * Writer and reader are the same binary, so there is no back-compat:
  * bump the version on any change.
@@ -110,17 +110,19 @@ typedef struct {
 
 /* ---- Writer ----
  *
- * Built in steps over a caller-owned buffer `buf` of `cap` bytes (the
- * exec handler collects guest strings straight into the memfd);
+ * Built in steps over a caller-owned buffer `buf` of `cap` bytes;
  * `*len` is the bytes used so far, header included. begin and finish
  * return 0 or -ENOSPC when `cap` is too small (nothing is written past
- * it; the caller grows and retries).
+ * it). The exec handler instead streams the strings into the memfd
+ * (init, set_args and put_extras on a header it writes last).
  *
+ *   tawcroot_exec_state_init      empty header
  *   tawcroot_exec_state_begin     header + path
  *   (append argc strings, then envc strings, at buf + *len)
  *   tawcroot_exec_state_set_args  record them
  *   tawcroot_exec_state_finish    extras; sets string_bytes
  */
+void tawcroot_exec_state_init(tawcroot_exec_state_header *h);
 long tawcroot_exec_state_begin(void *buf, size_t cap, size_t *len,
                                const char *path);
 /* argv is the argc strings at [argv_off, argv_off+argv_bytes) and envp
@@ -130,6 +132,17 @@ void tawcroot_exec_state_set_args(void *buf, size_t argv_off,
                                   uint32_t envc, size_t envp_bytes);
 long tawcroot_exec_state_finish(void *buf, size_t cap, size_t *len,
                                 const tawcroot_exec_state_extras *extras);
+
+/* finish for a streaming writer: `emit` appends each extras string
+ * (n bytes, NUL included) at *len, which this advances; the header
+ * is filled in place. Returns 0, emit's error, or finish's checks. */
+typedef long (*tawcroot_exec_state_emit)(void *ctx, const char *s,
+                                         size_t n);
+long tawcroot_exec_state_put_extras(tawcroot_exec_state_header *h,
+                                    size_t *len,
+                                    const tawcroot_exec_state_extras *extras,
+                                    tawcroot_exec_state_emit emit,
+                                    void *ctx);
 
 /* Bytes tawcroot_exec_state_finish appends for `extras`. */
 size_t tawcroot_exec_state_extras_bytes(const tawcroot_exec_state_extras *extras);

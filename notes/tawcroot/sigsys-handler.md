@@ -167,7 +167,7 @@ stack, and a `vfork`/`CLONE_VM` child runs them in its parent's memory.
 Rules:
 
 - **Per-call state is stack-local** or in a per-call slot
-  (`path_scratch.c`, CAS-acquired; exec's per-call mapping).
+  (`path_scratch.c`, CAS-acquired; exec's static slots).
 - **Core view globals** (rootfs fd, rootfs host path, bind table,
   well-known-link memo) are written at supervisor init and otherwise
   only by the `chroot` handler. There is no cached guest cwd:
@@ -311,11 +311,13 @@ below SP, a path-resolving `openat` ~6.2 KiB — ~4.5 KiB kernel
   shebang classification (`classify_loadable`, depth ≤
   `TAWC_SHEBANG_MAX_DEPTH` = 5), whose line buffers live in the exec
   scratch.
-- Larger per-call staging goes in a per-call anonymous mapping, never
-  statics (concurrent handlers, shared `CLONE_VM` memory): exec maps one
-  `struct exec_scratch` per call; argv/envp go straight into the state
-  memfd. Both are unmapped before the re-exec, which a vfork child
-  never returns from (architecture.md §"Re-exec state handoff").
+- Larger per-call staging goes in a CAS-claimed slot, never plain
+  statics (concurrent handlers, shared `CLONE_VM` memory): exec claims
+  one of two static `struct exec_scratch` slots (a per-call mapping when
+  both are busy; static so a guest-lowered `RLIMIT_AS` can't fail it);
+  argv/envp are `pwrite`n into the state memfd. The slot is released
+  before the re-exec, which a vfork child never returns from
+  (architecture.md §"Re-exec state handoff").
 - Code that never runs on a guest stack (supervisor init, filter
   install, the loader before the jump) may opt out with
   `TAWCROOT_FRAME_CAP_EXEMPT`. Never anything reachable from dispatch.
