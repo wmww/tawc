@@ -179,7 +179,9 @@ one.
   /proc anyway, so this leaks nothing. `comm`/`cmdline`/`environ` *are*
   kernel-truthful: the loader rewrites the pre-sized kernel arg region
   in place and sets `PR_SET_NAME` (proctitle.h), so `ps`/`pgrep`/`pkill`
-  see guest names. Cross-process `/proc/<pid>/exe` stays
+  see guest names (an exec within a few bytes of the argv+envp limit
+  keeps its cmdline short by those bytes, since tawcroot's re-exec
+  costs slightly more than the guest's exec). Cross-process `/proc/<pid>/exe` stays
   libtawcroot.so: `PR_SET_MM_EXE_FILE` needs CAP_SYS_RESOURCE, and the
   exec handler re-execs through `/proc/self/exe`.
 - **`security.capability` xattrs cannot be written.** SELinux denies

@@ -75,12 +75,15 @@ struct exec_scratch {
 	int           shm_fd[TAWCROOT_SHM_MAX];
 };
 
-/* A prepared exec: the state memfd (already unmapped) and the guest
- * argv size commit pads the re-exec's arg region to. */
+/* A prepared exec: the state memfd (already unmapped), the guest argv
+ * size commit pads the re-exec's arg region to, and what the re-exec
+ * is charged for besides. */
 struct exec_prep {
 	int     exec_fd;  /* the ELF to load, O_CLOEXEC until commit */
 	int     mfd;
 	size_t  argv_bytes;
+	size_t  envc, envp_bytes;
+	size_t  limit;    /* arg_budget() */
 };
 
 static void *anon_map(size_t len)
@@ -524,6 +527,9 @@ static long prepare(struct exec_scratch *s, const char *path,
 	prep->exec_fd    = fd;
 	prep->mfd        = c.fd;
 	prep->argv_bytes = argv_bytes;
+	prep->envc       = envc;
+	prep->envp_bytes = envp_bytes;
+	prep->limit      = limit;
 	return 0;
 }
 
@@ -595,6 +601,25 @@ static long commit(struct exec_prep *prep, const char *const *envp)
 		? prep->argv_bytes - overhead : 1;
 	size_t smax = max_arg_strlen();
 	size_t npieces = (title + smax - 1) / smax;
+	/* The kernel charges the re-exec its own filename ("/dev/fd/N")
+	 * and argv, which can cost a few bytes more than the guest's exec
+	 * did. Near the limit, shorten the title instead (the cmdline loses
+	 * its tail) and fail only if that can't make room. */
+	char exestr[24];
+	size_t charge = (npieces + 2 + prep->envc) * sizeof(char *) +
+		sizeof "/dev/fd/" +
+		(size_t)tawc_long_to_str(exestr, sizeof exestr, exe_fd) +
+		prep->envp_bytes + overhead + title;
+	if (charge > prep->limit) {
+		size_t over = charge - prep->limit;
+		if (title <= over) {
+			tawc_close((int)exe_fd);
+			prep_release(prep);
+			return TAWC_E2BIG;
+		}
+		title -= over;
+		npieces = (title + smax - 1) / smax;
+	}
 	char *tb = npieces <= TITLE_MAX_PIECES && fdlen > 0
 		? title_buf(title < smax ? title : smax) : (char *)0;
 	if (!tb) {
