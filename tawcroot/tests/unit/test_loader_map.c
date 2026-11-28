@@ -115,6 +115,20 @@ test(map_real_self_exe_dyn)
 	close(fd);
 }
 
+/* An ET_DYN load bias honours the largest p_align, like the kernel's. */
+test(map_dyn_bias_aligned_to_max_p_align)
+{
+	struct tawc_loader_image img;
+	int fd = open_and_parse("/proc/self/exe", &img);
+	test_true(fd >= 0);
+	img.max_align = 1u << 21;
+	struct tawc_loader_placement pl;
+	test_int_eq((int)tawc_loader_map(&img, fd, &pl), 0);
+	test_int_eq((int)(pl.base & ((1u << 21) - 1)), 0);
+	test_int_eq(munmap((void *)pl.base, img.addr_max), 0);
+	close(fd);
+}
+
 test(map_read_interp)
 {
 	struct tawc_loader_image img;

@@ -37,6 +37,7 @@ static void zero_image_tail(struct tawc_loader_image *img)
 	img->phdr_present  = 0;
 	img->phdr_vaddr    = 0;
 	img->phdr_filesz   = 0;
+	img->max_align     = 0;
 	for (unsigned i = 0; i < TAWC_LOADER_MAX_LOADS; i++) {
 		struct tawc_loader_seg z = { 0 };
 		img->loads[i] = z;
@@ -166,6 +167,7 @@ long tawc_loader_parse_phdrs(const void *phdr_buf, size_t phdr_buf_len,
 
 	const uint8_t *base = (const uint8_t *)phdr_buf;
 	unsigned n_loads = 0;
+	uint64_t max_align = page_size;
 
 	for (uint16_t i = 0; i < img->e_phnum; i++) {
 		const tawc_elf64_phdr *ph =
@@ -186,8 +188,10 @@ long tawc_loader_parse_phdrs(const void *phdr_buf, size_t phdr_buf_len,
 			if (ph->p_vaddr + ph->p_memsz >
 			    (uint64_t)-1 - (page_size - 1))
 				return TAWC_EINVAL;
-			if (!is_pow2(ph->p_align) || ph->p_align < page_size)
-				return TAWC_EINVAL;
+			/* p_align only steers ET_DYN placement, as in the
+			 * kernel; the file offset must still be mappable. */
+			if (is_pow2(ph->p_align) && ph->p_align > max_align)
+				max_align = ph->p_align;
 			if ((ph->p_offset & (page_size - 1)) !=
 			    (ph->p_vaddr  & (page_size - 1)))
 				return TAWC_EINVAL;
@@ -279,6 +283,7 @@ long tawc_loader_parse_phdrs(const void *phdr_buf, size_t phdr_buf_len,
 
 	img->addr_min = lo;
 	img->addr_max = hi;
+	img->max_align = max_align;
 	return 0;
 }
 

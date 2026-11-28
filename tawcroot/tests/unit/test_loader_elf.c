@@ -364,24 +364,28 @@ test(phdrs_alignment_mismatch_rejected)
 	test_int_eq(tawc_loader_parse_phdrs(ph, sizeof ph, 4096, &img), -22);
 }
 
-test(phdrs_p_align_too_small_rejected)
+/* The kernel ignores p_align except for ET_DYN placement: any value
+ * loads, and max_align is the largest power of two (at least a page). */
+test(phdrs_p_align_only_sets_max_align)
 {
-	tawc_elf64_phdr ph[1];
-	mk_load(&ph[0], 0x1000, 0x500, 0x500, 0x1000, 0x4);
-	ph[0].p_align = 0x800; /* < page_size */
-	struct tawc_loader_image img;
-	mk_img_phnum(&img, 1);
-	test_int_eq(tawc_loader_parse_phdrs(ph, sizeof ph, 4096, &img), -22);
-}
-
-test(phdrs_p_align_not_pow2_rejected)
-{
-	tawc_elf64_phdr ph[1];
-	mk_load(&ph[0], 0x1000, 0x500, 0x500, 0x1000, 0x4);
-	ph[0].p_align = 0x3000;
-	struct tawc_loader_image img;
-	mk_img_phnum(&img, 1);
-	test_int_eq(tawc_loader_parse_phdrs(ph, sizeof ph, 4096, &img), -22);
+	static const struct { uint64_t a[2], want; } cases[] = {
+		{ { 0, 1 }, 4096 },
+		{ { 0x800, 0x3000 }, 4096 },
+		{ { 0x200000, 0x1000 }, 0x200000 },
+		{ { 0x10000, 0x30000 }, 0x10000 },
+	};
+	for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+		tawc_elf64_phdr ph[2];
+		mk_load(&ph[0], 0x0000, 0x500, 0x500, 0x0000, 0x4);
+		mk_load(&ph[1], 0x2000, 0x500, 0x500, 0x1000, 0x4);
+		ph[0].p_align = cases[i].a[0];
+		ph[1].p_align = cases[i].a[1];
+		struct tawc_loader_image img;
+		mk_img_phnum(&img, 2);
+		img.e_type = TAWC_ET_DYN;
+		test_int_eq(tawc_loader_parse_phdrs(ph, sizeof ph, 4096, &img), 0);
+		test_true(img.max_align == cases[i].want);
+	}
 }
 
 test(phdrs_overlapping_loads_rejected)

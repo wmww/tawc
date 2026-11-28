@@ -205,6 +205,10 @@ struct tawc_loader_image {
 	uintptr_t  addr_min;
 	uintptr_t  addr_max;
 
+	/* Largest power-of-two PT_LOAD p_align, at least the page size:
+	 * the kernel aligns an ET_DYN load bias to it (THP-aligned text). */
+	uint64_t   max_align;
+
 	/* PT_INTERP, if present: byte range within the source ELF that
 	 * holds the (NUL-terminated) interpreter path. The caller (mapper /
 	 * exec orchestrator) reads these bytes from the fd to find ld.so.

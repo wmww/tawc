@@ -14,6 +14,8 @@
 #include "raw_sys.h"
 #include "tawc_string.h"
 
+#define MAX_HONOURED_ALIGN ((uint64_t)1 << 30)
+
 static int loader_prot_to_mmap(unsigned p)
 {
 	int r = 0;
@@ -104,15 +106,28 @@ long tawc_loader_map(const struct tawc_loader_image *img, int fd,
 	const int is_dyn = (img->e_type == TAWC_ET_DYN);
 	uintptr_t base = 0;
 
-	/* Step 1: reservation (ET_DYN only). For ET_EXEC the per-segment
+	/* Step 1: reservation (ET_DYN only), at a base aligned to the
+	 * largest p_align like the kernel's (over-reserve, trim the ends;
+	 * absurd alignments are ignored). For ET_EXEC the per-segment
 	 * MAP_FIXED_NOREPLACE handles overlap detection. */
 	if (is_dyn) {
-		uintptr_t rv = map((void *)0, (size_t)img->addr_max,
-		                   TAWC_MM_PROT_NONE,
+		size_t span = (size_t)img->addr_max;
+		size_t align = img->max_align <= MAX_HONOURED_ALIGN
+			? (size_t)img->max_align : 0;
+		size_t extra = align > 4096 ? align : 0;
+		uintptr_t rv = map((void *)0, span + extra, TAWC_MM_PROT_NONE,
 		                   TAWC_MM_MAP_PRIVATE | TAWC_MM_MAP_ANON, -1, 0);
 		if (tawc_loader_mmap_is_err(rv))
 			return tawc_loader_mmap_errno(rv);
 		base = rv;
+		if (extra) {
+			base = (rv + align - 1) & ~(uintptr_t)(align - 1);
+			if (base > rv) (void)tawc_munmap((void *)rv, base - rv);
+			uintptr_t end = rv + span + extra;
+			if (end > base + span)
+				(void)tawc_munmap((void *)(base + span),
+				                  end - (base + span));
+		}
 	}
 
 	/* Step 2: per-segment mapping. */
