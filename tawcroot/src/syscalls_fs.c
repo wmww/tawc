@@ -7,7 +7,7 @@
  * No openat2/RESOLVE_IN_ROOT: with a bind src as base fd it would re-root
  * absolute symlink targets at the bind, breaking links into another bind
  * (/system/lib64/libc.so → /apex/...; notes/tawcroot/path-translation.md
- * "Cross-bind absolute symlinks"). The translator resolves every
+ * "Translation rules"). The translator resolves every
  * in-view symlink instead. */
 
 #include <stddef.h>

@@ -958,7 +958,8 @@ test(hosted_proc_other_pid_root_contained)
 	test_int_eq(close((int)alias), 0);
 
 	/* Reading the bare link is unchanged — cross-process /proc stays
-	 * kernel-verbatim (notes/tawcroot/status.md "Known gaps"). */
+	 * kernel-verbatim (notes/tawcroot/status.md "Accepted
+	 * syscall-fidelity divergences"). */
 	char link[64], buf[64] = {0};
 	snprintf(link, sizeof link, "/proc/%d/root", (int)child);
 	test_int_eq(th_sys(TAWC_SYS_readlinkat, AT_FDCWD, link,

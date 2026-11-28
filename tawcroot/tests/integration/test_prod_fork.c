@@ -1,29 +1,22 @@
 /* Integration tests for guest-driven fork() under production tawcroot.
  *
- * The rootfs-smoke testhost stress already covers concurrent CLONE_VM |
- * CLONE_THREAD threads (`test_sigsys_block_shadow_multithread`); that
- * exercises the per-tid signal shadow. What it does NOT exercise is a
+ * The rootfs smoke's `threads` case covers CLONE_VM | CLONE_THREAD
+ * threads (the per-tid signal shadow). What it does NOT exercise is a
  * guest creating a SEPARATE PROCESS via clone(SIGCHLD) — the path
  * where the SIGSYS handler runs against a different kernel pid/tid
- * than the supervisor's parent.
- *
- * Past production regressions all flowed through this gap:
+ * than the supervisor's parent. Regressions that went through it:
  *
  *   - process_vm_readv must address the *current* thread's tid;
- *     caching the parent's tid silently broke fork-children's path
- *     translation (notes/tawcroot/phasing.md "More phase-5b bugs"; comment
- *     in usercopy.c:14-22).
+ *     caching the parent's broke fork-children's path translation
+ *     (usercopy.c current_task_id).
  *
  *   - Bash's fork+execve chain depends on every link working in a
  *     fresh process: handle_execve, the exec handler's prepare/commit
- *     memfd handoff, --exec-child re-init, and the SIGSYS-blocked
- *     sigmask unblock in loader_exec_child (notes/tawcroot/phasing.md
- *     "phase-5b").
+ *     memfd handoff, and --exec-child re-init.
  *
- *   - gpgme's pre-exec closefrom() needs reserved fds to survive
- *     the close()/close_range() barrage and remain re-exportable
- *     through bind.src[256] (notes/tawcroot/phasing.md "Phase 5c — full
- *     integration suite").
+ *   - gpgme's pre-exec closefrom() must leave the reserved fds alive
+ *     and the bind table re-exportable (binds carry their host src
+ *     path, not just an fd).
  *
  * Each test below runs production tawcroot in `-r ROOTFS` mode
  * against a static fork fixture, observes a side-effect (marker file
@@ -179,8 +172,7 @@ test(prod_fork_then_execve_with_bind)
 }
 
 /* /proc/self/exe must resolve to the *current* exec target after a
- * fork+execve, not the original guest binary. The Firefox libxul.so
- * regression (notes/tawcroot/phasing.md "Phase 5c"):
+ * fork+execve, not the original guest binary. Firefox regression:
  * descendants saw "/bin/bash" through /proc/self/exe instead of their
  * own exec target, breaking $ORIGIN-relative dlopen.
  *

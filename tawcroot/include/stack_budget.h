@@ -10,8 +10,8 @@
  * handler call chain must fit in what remains.
  *
  * Enforcement: every production object is compiled with
- * -Wframe-larger-than=1024 -Werror (Makefile TAWC_CFLAGS and build.sh
- * COMMON_CFLAGS). Rules for handler-reachable code:
+ * -Wframe-larger-than=1024 -Werror (Makefile TAWC_CFLAGS). Rules for
+ * handler-reachable code:
  *
  *   - Buffers sized by PATH_MAX or by a guest-controlled length come
  *     from path_scratch.h, never the frame.
