@@ -469,6 +469,41 @@ test(hosted_unlinkat_semantics)
 	th_teardown(&v);
 }
 
+/* truncate never opens the target: a reader-less FIFO would block
+ * forever in the masked handler. */
+test(hosted_truncate_kernel_shapes)
+{
+	th_view v;
+	th_setup(&v, "fs-trunc");
+
+	test_int_eq(th_sys(TAWC_SYS_truncate, "/etc/probe", 4, 0, 0, 0, 0), 0);
+	struct stat st;
+	test_int_eq(th_sys(TAWC_SYS_fstatat, AT_FDCWD, "/etc/probe",
+			   &st, 0, 0, 0), 0);
+	test_int_eq((long)st.st_size, 4);
+	/* Leaf symlinks are followed. */
+	test_int_eq(th_sys(TAWC_SYS_truncate, "/lib/probe.so", 1,
+			   0, 0, 0, 0), 0);
+	test_int_eq(th_sys(TAWC_SYS_fstatat, AT_FDCWD, "/usr/lib/probe.so",
+			   &st, 0, 0, 0), 0);
+	test_int_eq((long)st.st_size, 1);
+
+	test_int_eq(th_sys(TAWC_SYS_mknodat, AT_FDCWD, "/run/fifo",
+			   S_IFIFO | 0600, 0, 0, 0), 0);
+	test_int_eq(th_sys(TAWC_SYS_truncate, "/run/fifo", 0, 0, 0, 0, 0),
+		    TAWC_EINVAL);
+	test_int_eq(th_sys(TAWC_SYS_truncate, "/etc/sub", 0, 0, 0, 0, 0),
+		    TAWC_EISDIR);
+	test_int_eq(th_sys(TAWC_SYS_truncate, "/", 0, 0, 0, 0, 0),
+		    TAWC_EISDIR);
+	test_int_eq(th_sys(TAWC_SYS_truncate, "/etc/probe", -1, 0, 0, 0, 0),
+		    TAWC_EINVAL);
+	test_int_eq(th_sys(TAWC_SYS_truncate, "/etc/nope", 0, 0, 0, 0, 0),
+		    TAWC_ENOENT);
+
+	th_teardown(&v);
+}
+
 test(hosted_symlinkat_and_readlinkat)
 {
 	th_view v;

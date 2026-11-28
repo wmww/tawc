@@ -1323,39 +1323,26 @@ static long handle_inotify_add_watch(const tawcroot_syscall_args *args,
 			(long)host_path, mask, 0, 0, 0);
 }
 
-/* truncate(path, length). POSIX says it follows symlinks; there is no
- * truncateat or AT_-variant in the kernel, so we openat(O_WRONLY) and
- * ftruncate. The dance leaks one fd per call into our internal range
- * (which Phase 0.5 will protect from guest close() — we close it
- * ourselves before returning, so the guest can't observe the fd).
- *
- * On x86_64 this is also legacy (number 76). On aarch64, glibc's
- * truncate(2) wrapper goes through this same syscall (number 45).
- * Trap on both arches. */
+/* truncate has no *at form: route through /proc/self/fd/<fd>/<suffix>.
+ * Never open+ftruncate — opening a FIFO blocks, a device open has side
+ * effects; the kernel answers both EINVAL without opening. */
 static long handle_truncate(const tawcroot_syscall_args *args,
 			    ucontext_t *uc)
 {
 	(void)uc;
 	const char *gpath = (const char *)(uintptr_t)args->a;
-	long len          = (long)args->b;
-
 	TAWCROOT_PATH_SCRATCH_AUTO(scratch);
 	struct fs_path t;
 	long e = tawcroot_fs_translate_at(scratch, 0, AT_FDCWD, gpath,
 					  TAWCROOT_PATH_FOLLOW,
 					  TAWCROOT_PATH_INTENT_WRITE, &t);
 	if (e) return e;
-	/* t.fd is a directory in every translation path (rootfs or a
-	 * bind src, both opened O_DIRECTORY at init), so empty t.path means
-	 * the kernel would EISDIR truncate(2) on the dir. */
-	if (t.is_root) return TAWC_EISDIR;
-
-	long fd = tawc_openat(t.fd, t.path,
-			      O_WRONLY | O_CLOEXEC, 0);
-	if (fd < 0) return fd;
-	long rv = TAWC_RAW(TAWC_SYS_ftruncate, (long)fd, len, 0, 0, 0, 0);
-	tawc_close((int)fd);
-	return rv;
+	char *host_path = scratch->buf[2];
+	long bp = tawc_proc_fd_path(host_path, TAWCROOT_PATH_SCRATCH_SIZE,
+				    t.fd, t.path);
+	if (bp < 0) return bp;
+	return TAWC_RAW(TAWC_SYS_truncate, (long)host_path, args->b,
+			0, 0, 0, 0);
 }
 
 /* statfs(path, buf): translate path, then dispatch using a /proc/self/
