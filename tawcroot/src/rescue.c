@@ -1,24 +1,15 @@
 /* See include/rescue.h.
  *
- * Async-signal-safe by construction: raw syscalls, fixed storage, no
- * allocation, no libc. The only shared state is the slot table, whose
- * ownership word is claimed with a CAS and otherwise written by the
- * owning thread alone.
+ * Async-signal-safe: raw syscalls, fixed storage, no allocation. The
+ * only shared state is the slot table, whose ownership word is claimed
+ * with a CAS and otherwise written by the owning thread alone.
  *
- * Slot lifetime. The wrapper claims a slot keyed by the trapping
- * thread's tid, and releases it when the handler returns. Two ways a
- * slot could leak:
- *   - a handler that never returns. `handle_exit` is the one such
- *     handler, so the wrapper skips the claim for it entirely; the
- *     exec commit path calls tawcroot_rescue_restore() and then
- *     replaces the process image (fresh BSS, whole table gone).
- *   - fork. `clone` is not in the trap set, so a fork never happens
- *     *inside* the wrapper; a multi-threaded guest that forks while a
- *     sibling thread is mid-trap leaves that sibling's slot claimed in
- *     the child. Bounded (one per concurrently-trapping sibling per
- *     fork) and self-healing on tid reuse, since a claim first
- *     reclaims any slot already carrying our own tid. A full table
- *     just means no rescue for that call.
+ * A slot is held only while its thread re-runs a handler that came
+ * back EACCES, so nothing leaks when a handler never returns: exit(2)
+ * never fails that way, and exec releases first
+ * (tawcroot_rescue_restore). A fork from a multi-threaded guest can
+ * still copy a sibling's in-flight slot into the child; bounded, and
+ * reclaimed on tid reuse.
  */
 
 #include <stddef.h>
@@ -33,14 +24,18 @@
 #include "raw_sys.h"
 #include "rescue.h"
 #include "sysnr.h"
+#include "tawc_string.h"
 #include "tawc_uapi.h"
 
-/* Concurrently-trapping threads that can be rescued at once. Beyond
- * this the rescue silently switches off (the guest sees the original
- * EACCES), which is the pre-rescue behaviour. */
-#define RESCUE_SLOTS       64
-/* linkat/renameat translate two paths; nothing translates more. */
-#define RESCUE_MAX_ROUTES   2
+/* Threads rescuing at the same moment. Beyond this the guest sees the
+ * original EACCES. */
+#define RESCUE_SLOTS       16
+/* Widen-and-rerun rounds per call. Each can open one more unsearchable
+ * directory on the way (the walk stops at the first one). */
+#define RESCUE_PASSES       4
+/* linkat/renameat translate two paths per run; nothing translates
+ * more. Duplicates are not recorded twice. */
+#define RESCUE_MAX_ROUTES  (2 * (RESCUE_PASSES + 1))
 /* Routes longer than this are not rescued. Distro paths sit far below
  * it; the cap is what keeps the table out of megabyte territory. */
 #define RESCUE_PATH_MAX  1024
@@ -66,7 +61,6 @@ struct rescue_slot {
 	int n_routes;
 	int n_saved;
 	int overflow;   /* something didn't fit — do not rescue this call */
-	int frozen;     /* inside the retry: stop recording routes */
 	struct rescue_route routes[RESCUE_MAX_ROUTES];
 	struct rescue_saved saved[RESCUE_MAX_SAVED];
 };
@@ -103,48 +97,59 @@ static int slot_claim(long tid)
 		g_slots[i].n_routes = 0;
 		g_slots[i].n_saved  = 0;
 		g_slots[i].overflow = 0;
-		g_slots[i].frozen   = 0;
 		return i;
 	}
 	return -1;
 }
 
-static void slot_release(int idx)
+/* Free `idx` if `tid` still owns it. Freeing the slot before dropping
+ * the count keeps g_claimed from flashing to 0 while another thread
+ * still holds one, which would make its slot_find() drop routes. */
+static void slot_release(int idx, long tid)
 {
-	/* Free the slot BEFORE dropping the count. The other order can
-	 * flash g_claimed to 0 while another thread still holds a slot,
-	 * and that thread's slot_find() fast-path would then silently
-	 * drop its route. */
-	__atomic_store_n(&g_slot_tid[idx], 0, __ATOMIC_RELEASE);
-	__atomic_fetch_sub(&g_claimed, 1, __ATOMIC_RELAXED);
+	long expected = tid;
+	if (__atomic_compare_exchange_n(&g_slot_tid[idx], &expected, 0, 0,
+					__ATOMIC_RELEASE, __ATOMIC_RELAXED))
+		__atomic_fetch_sub(&g_claimed, 1, __ATOMIC_RELAXED);
 }
 
-static struct rescue_slot *slot_find(void)
+static int slot_owned(int idx, long tid)
 {
-	if (__atomic_load_n(&g_claimed, __ATOMIC_RELAXED) == 0) return 0;
+	return __atomic_load_n(&g_slot_tid[idx], __ATOMIC_ACQUIRE) == tid;
+}
+
+/* The calling thread's slot, or -1. */
+static int slot_find(void)
+{
+	if (__atomic_load_n(&g_claimed, __ATOMIC_RELAXED) == 0) return -1;
 	long tid = current_tid();
-	if (tid == 0) return 0;
-	for (int i = 0; i < RESCUE_SLOTS; i++) {
-		if (__atomic_load_n(&g_slot_tid[i], __ATOMIC_ACQUIRE) == tid)
-			return &g_slots[i];
-	}
-	return 0;
+	if (tid == 0) return -1;
+	for (int i = 0; i < RESCUE_SLOTS; i++)
+		if (slot_owned(i, tid)) return i;
+	return -1;
 }
 
 void tawcroot_rescue_note(int base_fd, const char *path)
 {
-	struct rescue_slot *s = slot_find();
-	if (!s || s->frozen || s->overflow || !path) return;
+	int idx = slot_find();
+	if (idx < 0 || !path) return;
+	struct rescue_slot *s = &g_slots[idx];
+	if (s->overflow) return;
+
+	size_t n = 0;
+	while (path[n] && n < RESCUE_PATH_MAX - 1) n++;
+	if (path[n]) { s->overflow = 1; return; }
+	for (int i = 0; i < s->n_routes; i++)
+		if (s->routes[i].base_fd == base_fd && s->routes[i].len == n &&
+		    memcmp(s->routes[i].path, path, n) == 0)
+			return;
 	if (s->n_routes >= RESCUE_MAX_ROUTES) { s->overflow = 1; return; }
 
-	struct rescue_route *r = &s->routes[s->n_routes];
-	size_t n = 0;
-	while (path[n] && n < RESCUE_PATH_MAX - 1) { r->path[n] = path[n]; n++; }
-	if (path[n]) { s->overflow = 1; return; }
+	struct rescue_route *r = &s->routes[s->n_routes++];
+	memcpy(r->path, path, n);
 	r->path[n]  = 0;
 	r->len      = n;
 	r->base_fd  = base_fd;
-	s->n_routes++;
 }
 
 /* Syscalls whose kernel implementation touches the LEAF's own
@@ -283,8 +288,10 @@ static void restore_slot(struct rescue_slot *s)
 
 void tawcroot_rescue_restore(void)
 {
-	struct rescue_slot *s = slot_find();
-	if (s) restore_slot(s);
+	int idx = slot_find();
+	if (idx < 0) return;
+	restore_slot(&g_slots[idx]);
+	slot_release(idx, current_tid());
 }
 
 /* Widen every recorded route. Returns 1 when the caller should retry.
@@ -309,63 +316,63 @@ static int rescue_widen(struct rescue_slot *s, int want_leaf)
 	return found && !s->overflow;
 }
 
-static long rescue_retry(struct rescue_slot *s,
-			 const tawcroot_syscall_args *args,
-			 tawcroot_handler_fn fn, ucontext_t *uc, long orig)
+/* `fn` came back EACCES at virtual euid 0: re-run it recording routes,
+ * then widen and re-run while that makes progress. */
+static long rescue_run(tawcroot_handler_fn fn,
+		       const tawcroot_syscall_args *args, ucontext_t *uc,
+		       int want_leaf, long rv)
 {
-	long rv = orig;
-	if (rescue_widen(s, rescue_needs_leaf(args->nr))) {
-		s->frozen = 1;
+	long tid = current_tid();
+	int idx = slot_claim(tid);
+	if (idx < 0) return rv;
+	struct rescue_slot *s = &g_slots[idx];
+
+	rv = fn(args, uc);
+	for (int pass = 0; pass < RESCUE_PASSES && rv == TAWC_EACCES; pass++) {
+		/* An exec handler gives the slot up before it commits. */
+		if (!slot_owned(idx, tid)) return rv;
+		int before = s->n_saved;
+		if (!rescue_widen(s, want_leaf)) break;
+		/* Past the first round, only new widening is worth a run;
+		 * the first retries anyway (see rescue_widen). */
+		if (pass > 0 && s->n_saved == before) break;
 		rv = fn(args, uc);
-		s->frozen = 0;
 	}
+	if (!slot_owned(idx, tid)) return rv;
 	restore_slot(s);
+	slot_release(idx, tid);
 	return rv;
+}
+
+static int rescue_wanted(long rv)
+{
+	return rv == TAWC_EACCES && tawcroot_identity_euid() == 0;
+}
+
+static long open_in_view_fn(const tawcroot_syscall_args *args,
+			    ucontext_t *uc)
+{
+	(void)uc;
+	return tawcroot_open_in_view((const char *)(uintptr_t)args->a);
 }
 
 long tawcroot_rescue_open_in_view(const char *guest_path)
 {
-	/* Already inside a dispatch wrapper (exec_handler's probe opens):
-	 * that wrapper owns the slot and does the retry for the whole
-	 * handler. Claiming here would reset its recorded routes. */
-	if (slot_find()) return tawcroot_open_in_view(guest_path);
-
-	int idx = slot_claim(current_tid());
-	if (idx < 0) return tawcroot_open_in_view(guest_path);
-
 	long rv = tawcroot_open_in_view(guest_path);
-	if (rv == TAWC_EACCES && tawcroot_identity_euid() == 0) {
-		struct rescue_slot *s = &g_slots[idx];
-		if (rescue_widen(s, 1)) {
-			s->frozen = 1;
-			rv = tawcroot_open_in_view(guest_path);
-			s->frozen = 0;
-		}
-		restore_slot(s);
-	}
-	slot_release(idx);
-	return rv;
+	/* Inside a rescue run already: that one drives the retries. */
+	if (!rescue_wanted(rv) || slot_find() >= 0) return rv;
+	tawcroot_syscall_args args = { .a = (long)(uintptr_t)guest_path };
+	return rescue_run(open_in_view_fn, &args, NULL, 1, rv);
 }
 
+/* The virtual euid is read only on the EACCES path: a guest that
+ * dropped privileges gets the real EACCES (same gate as the fchmodat/
+ * fchownat fakes). */
 long tawcroot_dispatch_call(const tawcroot_syscall_args *args, ucontext_t *uc)
 {
 	tawcroot_handler_fn fn = tawcroot_dispatch_get((int)args->nr);
 	if (!fn) return TAWC_ENOSYS;
-
-	/* handle_exit forwards exit(2) and never comes back — claiming a
-	 * slot for it would leak one per guest thread teardown. */
-	if (args->nr == TAWC_SYS_exit) return fn(args, uc);
-
-	int idx = slot_claim(current_tid());
-	if (idx < 0) return fn(args, uc);
-
 	long rv = fn(args, uc);
-	/* Virtual euid is only consulted here, on the cold path: a guest
-	 * that dropped privileges gets the real EACCES (same gate as the
-	 * fchmodat/fchownat fakes), and every other trap avoids the
-	 * identity seqlock read. */
-	if (rv == TAWC_EACCES && tawcroot_identity_euid() == 0)
-		rv = rescue_retry(&g_slots[idx], args, fn, uc, rv);
-	slot_release(idx);
-	return rv;
+	if (!rescue_wanted(rv)) return rv;
+	return rescue_run(fn, args, uc, rescue_needs_leaf(args->nr), rv);
 }

@@ -1,0 +1,87 @@
+/* Hosted coverage for rescue.c's widen-and-retry rounds; the per-case
+ * DAC rules are in test_dac_override.c. Skipped under real uid 0,
+ * where the kernel never refuses. */
+
+#include <cleat/test.h>
+
+#include <fcntl.h>
+#include <stdio.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include "hosted.h"
+#include "../integration/rootfs_helpers.h"
+
+#include "sysnr.h"
+
+#define rescue_test(name) \
+	static void test_##name([[maybe_unused]] TestCtx *test_ctx, \
+				[[maybe_unused]] void const *_null_test_data)
+
+static const char *hp(th_view *v, const char *guest)
+{
+	static char buf[4400];
+	snprintf(buf, sizeof buf, "%s%s", v->root, guest);
+	return buf;
+}
+
+/* The walk stops at the first unsearchable directory, so each one on
+ * the way costs a round; parent-only syscalls never widen the leaf. */
+rescue_test(rescue_two_nested_unsearchable_dirs)
+{
+	th_view v;
+	th_setup(&v, "rescue-nested");
+
+	test_true(rh_mkdir_p(hp(&v, "/run/a/b/c"), 0755));
+	test_true(rh_write_text(hp(&v, "/run/a/b/f"), "deep\n"));
+	test_int_eq(chmod(hp(&v, "/run/a/b"), 0600), 0);
+	test_int_eq(chmod(hp(&v, "/run/a"), 0600), 0);
+
+	struct stat st;
+	test_int_eq(th_sys(TAWC_SYS_fstatat, AT_FDCWD, "/run/a/b/f", &st,
+			   AT_SYMLINK_NOFOLLOW, 0, 0), 0);
+	test_int_eq(th_sys(TAWC_SYS_mkdirat, AT_FDCWD, "/run/a/b/c/d",
+			   0755, 0, 0, 0), 0);
+	test_int_eq(th_sys(TAWC_SYS_unlinkat, AT_FDCWD, "/run/a/b/f",
+			   0, 0, 0, 0), 0);
+	long fd = th_sys(TAWC_SYS_openat, AT_FDCWD, "/run/a/b/c/new",
+			 O_WRONLY | O_CREAT, 0600, 0, 0);
+	test_true(fd >= 0);
+	close((int)fd);
+
+	chmod(hp(&v, "/run/a"), 0755);
+	test_int_eq(lstat(hp(&v, "/run/a/b"), &st), 0);
+	test_int_eq((long)(st.st_mode & 07777), 0600);
+	chmod(hp(&v, "/run/a/b"), 0755);
+	test_int_eq(lstat(hp(&v, "/run/a/b/c/d"), &st), 0);
+	th_teardown(&v);
+}
+
+/* Slots are held only during a rescue: far more rescued calls than
+ * slots, one after another, all succeed. */
+rescue_test(rescue_slots_are_returned)
+{
+	th_view v;
+	th_setup(&v, "rescue-slots");
+
+	test_true(rh_mkdir_p(hp(&v, "/run/ro"), 0755));
+	test_int_eq(chmod(hp(&v, "/run/ro"), 0555), 0);
+	for (int i = 0; i < 100; i++) {
+		char p[64];
+		snprintf(p, sizeof p, "/run/ro/d%d", i);
+		test_int_eq(th_sys(TAWC_SYS_mkdirat, AT_FDCWD, p, 0755,
+				   0, 0, 0), 0);
+	}
+	chmod(hp(&v, "/run/ro"), 0755);
+	th_teardown(&v);
+}
+
+register_dynamic_tests
+{
+	if (geteuid() == 0) return;
+	csview mod = test_module_from_file(__FILE__);
+#define REG(n) register_test(mod, c_sv(#n), test_##n, nullptr, nullptr)
+	REG(rescue_two_nested_unsearchable_dirs);
+	REG(rescue_slots_are_returned);
+#undef REG
+}

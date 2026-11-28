@@ -46,12 +46,10 @@ an unexpected TRAP would make us fragile to those changes.
 is the value programs check to fall back gracefully.
 
 The call goes through `tawcroot_dispatch_call` (`rescue.c`) rather
-than the table directly: it claims a per-thread rescue slot, runs the
-handler, and — only when the handler returns `-EACCES` at virtual euid
-0 — widens the app-owned inodes along the routes the translator
-recorded and re-runs the handler once. See
-notes/tawcroot/path-translation.md §"DAC override"; on every other
-outcome it is the table lookup plus a `gettid` and a CAS.
+than the table directly: when the handler returns `-EACCES` at virtual
+euid 0 it widens the app-owned inodes along the routes the translator
+recorded and re-runs the handler. See notes/tawcroot/path-translation.md
+§"DAC override". Every other outcome is a plain table lookup.
 
 ### Guest memory access
 
@@ -355,6 +353,13 @@ double-buffered state plus an atomic sequence counter), or it must be
 re-derived from kernel state per call. Do not add a plain mutable C
 string/global that handlers read while another thread can update it
 without the bounded-failure analysis the chroot path has.
+
+Per-thread state keyed by tid (rescue slots, the SIGSYS-blocked
+shadow, sigaltstack slots) has a second rule: a `CLONE_VM` child that
+execs (vfork, glibc `posix_spawn`, Python `_posixsubprocess`) never
+runs any cleanup, and its entries stay in the parent's memory. The
+exec path drops them before its commit `execveat`, or the table has to
+tolerate the leak (`tests/integration/test_spawn_cleanup.c`).
 
 ### Guest signal/seccomp control
 

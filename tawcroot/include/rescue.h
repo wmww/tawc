@@ -11,13 +11,14 @@
  *
  * Shape: one wrapper at the dispatch call site
  * (`tawcroot_dispatch_call`, used by the SIGSYS handler and by the
- * hosted tests). The path translator drops each translated route
- * (base fd + suffix) into a per-thread rescue slot the wrapper owns.
- * When the handler returns -EACCES and the virtual euid is 0, the
- * wrapper widens the app-owned inodes along those routes, re-runs the
- * handler once, and restores the old modes in reverse order whatever
- * the result. New path handlers are covered without touching this
- * file; only the leaf-access table below is per-syscall.
+ * hosted tests). When a handler returns -EACCES at virtual euid 0, the
+ * wrapper claims a per-thread slot and re-runs it; the path translator
+ * drops each route it produces (base fd + suffix) into that slot. The
+ * wrapper then widens the app-owned inodes along those routes and
+ * re-runs again, a few rounds while that makes progress, and restores
+ * the old modes in reverse order whatever the result. New path
+ * handlers are covered without touching this file; only the
+ * leaf-access table is per-syscall.
  *
  * See notes/tawcroot/path-translation.md §"DAC override".
  */
@@ -28,20 +29,16 @@
 
 #include "arch.h"
 
-/* Dispatch one trapped syscall through the rescue wrapper. Looks the
- * handler up in the dispatch table, runs it, and retries it once under
- * widened modes if it came back -EACCES at virtual euid 0. Returns
- * -ENOSYS when no handler is registered (same contract the bare
- * dispatch lookup had). */
+/* Dispatch one trapped syscall through the rescue wrapper. Returns
+ * -ENOSYS when no handler is registered. */
 long tawcroot_dispatch_call(const tawcroot_syscall_args *args,
 			    ucontext_t *uc);
 
 /* Record a translated route for the in-flight syscall. Called by the
- * path translator; a no-op when the calling thread holds no rescue
- * slot (supervisor init, --exec-child bootstrap). `path` is the
- * suffix relative to `base_fd`; "" means base_fd itself. Over-long
- * paths and more routes than the fixed cap mark the call unrescuable
- * rather than truncating. */
+ * path translator; a no-op unless the calling thread is being rescued.
+ * `path` is the suffix relative to `base_fd`; "" means base_fd itself.
+ * Over-long paths and more routes than the fixed cap mark the call
+ * unrescuable rather than truncating. */
 void tawcroot_rescue_note(int base_fd, const char *path);
 
 /* tawcroot_open_in_view() with the same lazy DAC override around it,
@@ -53,9 +50,9 @@ void tawcroot_rescue_note(int base_fd, const char *path);
  * holds a slot. */
 long tawcroot_rescue_open_in_view(const char *guest_path);
 
-/* Restore any modes widened for the in-flight syscall, now. Handlers
- * that hand control away without returning to the wrapper must call
- * this first — today that is execve/execveat, whose commit step
- * execveat()s and never comes back. Idempotent; a no-op when nothing
- * was widened. */
+/* Restore any modes widened for the in-flight syscall and give up the
+ * slot. Handlers that hand control away without returning to the
+ * wrapper must call this first — today that is execve/execveat, whose
+ * commit step execveat()s and never comes back (from a vfork child,
+ * into memory the parent keeps). A no-op outside a rescue. */
 void tawcroot_rescue_restore(void);

@@ -2,6 +2,8 @@
  * CLONE_VM child that execs), then checks the parent's per-thread
  * tables did not fill up with the children's tids:
  *
+ *   - the DAC-override rescue still works: mkdir in argv[1], a 0555
+ *     directory, succeeds as fake root;
  *   - a new thread can still block SIGSYS and read it back.
  *
  * Exits 42 on success. `exit0` as argv[1] is the child. */
@@ -62,6 +64,10 @@ int main(int argc, char **argv)
 		}
 	}
 	sigprocmask(SIG_UNBLOCK, &s, NULL);
+
+	char p[4096];
+	snprintf(p, sizeof p, "%s/made", argv[1]);
+	if (mkdir(p, 0755) != 0) return 5;
 
 	pthread_t t;
 	void *blocked = 0;
