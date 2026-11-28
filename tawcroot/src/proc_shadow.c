@@ -9,6 +9,7 @@
 #include "io.h"
 #include "loader_map.h"
 #include "path.h"
+#include "path_scratch.h"
 #include "proc_rewrite.h"
 #include "proc_shadow.h"
 #include "raw_sys.h"
@@ -277,43 +278,53 @@ int tawcroot_proc_self_fd_num(const char *path)
 	return (int)n;
 }
 
-static int is_proc_self_maps(const char *path)
+/* Classify a folded "proc/..." path (no leading '/'). */
+static int shadow_classify_rel(const char *p)
 {
+	if (!tawc_starts_with(p, "proc/")) return TAWCROOT_PROC_SHADOW_NONE;
+	p += 5;
+	static const struct { const char *name; int kind; } files[] = {
+		{ "sys/kernel/overflowuid", TAWCROOT_PROC_SHADOW_OVERFLOWUID },
+		{ "sys/kernel/overflowgid", TAWCROOT_PROC_SHADOW_OVERFLOWGID },
+		/* Only the file: the directory and per-bus subdirs keep the
+		 * kernel's EACCES. */
+		{ "bus/pci/devices",        TAWCROOT_PROC_SHADOW_PCI_DEVICES },
+		{ "stat",                   TAWCROOT_PROC_SHADOW_STAT },
+		{ "version",                TAWCROOT_PROC_SHADOW_VERSION },
+		{ "uptime",                 TAWCROOT_PROC_SHADOW_UPTIME },
+		{ "loadavg",                TAWCROOT_PROC_SHADOW_LOADAVG },
+	};
+	for (size_t i = 0; i < sizeof files / sizeof files[0]; i++)
+		if (tawc_streq(p, files[i].name)) return files[i].kind;
+	/* Last: the only kind that can cost a /proc/<n>/status read. */
 	long tid;
-	const char *tail = strip_proc_pid_prefix(path, &tid);
-	return tail && tawc_streq(tail, "maps") && resolve_mine(tid);
+	const char *tail = strip_pid_prefix_rel(p, &tid);
+	if (tail && tawc_streq(tail, "maps") && resolve_mine(tid))
+		return TAWCROOT_PROC_SHADOW_MAPS;
+	return TAWCROOT_PROC_SHADOW_NONE;
 }
 
-/* The one classifier behind all four surfaces. Every shadowed path is
- * under /proc, so the prefix test fast-outs the overwhelming majority
- * of stats and accesses before any string compare.
- *
- * /proc/bus/pci: only the `devices` file matches. The directory itself
- * and its per-bus subdirs are not shadowed — guests that want to walk
- * them get the kernel's normal -EACCES, same as before. */
+/* The one classifier behind all four surfaces. `//`, `.` and `..`
+ * spellings are folded lexically, as the translator would, so
+ * /proc/./stat can't reach the denied inode; a trailing '/' or '/.'
+ * asks for a directory and never matches a shadowed file. */
 int tawcroot_proc_shadow_classify(const char *path)
 {
 	if (!tawc_starts_with(path, "/proc/"))
 		return TAWCROOT_PROC_SHADOW_NONE;
-	if (tawc_streq(path, "/proc/sys/kernel/overflowuid"))
-		return TAWCROOT_PROC_SHADOW_OVERFLOWUID;
-	if (tawc_streq(path, "/proc/sys/kernel/overflowgid"))
-		return TAWCROOT_PROC_SHADOW_OVERFLOWGID;
-	if (tawc_streq(path, "/proc/bus/pci/devices"))
-		return TAWCROOT_PROC_SHADOW_PCI_DEVICES;
-	if (tawc_streq(path, "/proc/stat"))
-		return TAWCROOT_PROC_SHADOW_STAT;
-	if (tawc_streq(path, "/proc/version"))
-		return TAWCROOT_PROC_SHADOW_VERSION;
-	if (tawc_streq(path, "/proc/uptime"))
-		return TAWCROOT_PROC_SHADOW_UPTIME;
-	if (tawc_streq(path, "/proc/loadavg"))
-		return TAWCROOT_PROC_SHADOW_LOADAVG;
-	/* Last: the only kind whose match can cost a /proc/<n>/status
-	 * read (numeric-pid ownership resolution). */
-	if (is_proc_self_maps(path))
-		return TAWCROOT_PROC_SHADOW_MAPS;
-	return TAWCROOT_PROC_SHADOW_NONE;
+	int fold = 0;
+	size_t n = 0;
+	for (; path[n]; n++)
+		if (path[n] == '/' && (path[n + 1] == '/' || path[n + 1] == '.'))
+			fold = 1;
+	if (!fold) return shadow_classify_rel(path + 1);
+	if (path[n - 1] == '/' || (path[n - 1] == '.' && path[n - 2] == '/'))
+		return TAWCROOT_PROC_SHADOW_NONE;
+	TAWCROOT_PATH_SCRATCH_AUTO(scratch);
+	if (tawcroot_path_fold_absolute(path, scratch->buf[0],
+					TAWCROOT_PATH_SCRATCH_SIZE) < 0)
+		return TAWCROOT_PROC_SHADOW_NONE;
+	return shadow_classify_rel(scratch->buf[0]);
 }
 
 /* /proc/self/maps shadow fd. Read the kernel's maps file in full,

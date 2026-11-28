@@ -129,6 +129,30 @@ static const struct { const char *path; int kind; } shadow_paths[] = {
 };
 #define N_SHADOW_PATHS ((int)(sizeof shadow_paths / sizeof shadow_paths[0]))
 
+/* Un-canonical spellings fold like the translator folds them; trailing
+ * directory markers and other files never match. */
+test(proc_shadow_classify_spellings)
+{
+	static const struct { const char *path; int kind; } T[] = {
+		{ "/proc/./stat",                TAWCROOT_PROC_SHADOW_STAT },
+		{ "/proc//self/maps",            TAWCROOT_PROC_SHADOW_MAPS },
+		{ "/proc/self/../self/maps",     TAWCROOT_PROC_SHADOW_MAPS },
+		{ "/proc/thread-self/maps",      TAWCROOT_PROC_SHADOW_MAPS },
+		{ "/proc/sys/kernel/./overflowuid", TAWCROOT_PROC_SHADOW_OVERFLOWUID },
+		{ "/proc/../proc/version",       TAWCROOT_PROC_SHADOW_VERSION },
+		{ "/proc/stat/",                 TAWCROOT_PROC_SHADOW_NONE },
+		{ "/proc/./stat/",               TAWCROOT_PROC_SHADOW_NONE },
+		{ "/proc/stat/.",                TAWCROOT_PROC_SHADOW_NONE },
+		{ "/proc/../etc/stat",           TAWCROOT_PROC_SHADOW_NONE },
+		{ "/proc/1/maps",                TAWCROOT_PROC_SHADOW_NONE },
+		{ "/proc/self/status",           TAWCROOT_PROC_SHADOW_NONE },
+		{ "/proc/bus/pci",               TAWCROOT_PROC_SHADOW_NONE },
+		{ "/procx/stat",                 TAWCROOT_PROC_SHADOW_NONE },
+	};
+	for (size_t i = 0; i < sizeof T / sizeof T[0]; i++)
+		test_int_eq(tawcroot_proc_shadow_classify(T[i].path), T[i].kind);
+}
+
 test(hosted_proc_shadow_metadata_synthesized)
 {
 	th_view v;
@@ -278,6 +302,10 @@ test(hosted_proc_version_shadow_content)
 	test_true(strncmp(buf, "Linux version ", 14) == 0);
 	test_nonnull(strstr(buf, "(tawcroot@android)"));
 	test_int_eq(buf[strlen(buf) - 1], '\n');
+
+	/* Un-canonical spelling: still the shadow. */
+	read_shadow(test_ctx, "/proc/./version", buf, sizeof buf);
+	test_nonnull(strstr(buf, "(tawcroot@android)"));
 
 	th_teardown(&v);
 }
