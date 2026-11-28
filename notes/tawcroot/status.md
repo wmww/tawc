@@ -33,6 +33,22 @@ Real gaps, not deliberate choices. The bigger ones have issue files:
   nothing. A `shm_open` that would need a slot also gets `-ENOSPC`; a
   shm memfd inherited across an exec that misses one is left
   unprotected against guest `close`.
+- **Guest-lowered rlimits vs. tawcroot's own needs** (none of
+  `setrlimit`/`prlimit64` is trapped):
+  - `RLIMIT_AS`: an exec needs no room before the re-exec, like native
+    (the `glycin_as*` cases). The new incarnation carries ~6.7 MiB of
+    tawcroot `.bss` (4 MiB sigalt slab, 2 MiB path scratch, exec slots,
+    title buffer), so a static exec needs ~7 MiB where native needs
+    ~0.15, a dynamic one ~12 vs ~3 (x86_64 host); short of that the
+    loader exits (70: stack) instead of execve failing. Handler-side
+    mappings degrade: rtnl scratch `-ENOBUFS`, `/proc` maps shadow
+    `-ENOMEM`, seqlock wipe page falls back to the plain counter.
+  - `RLIMIT_NOFILE`: a rootfs-mode re-exec re-reserves its fds at
+    ≥ 1000 (`fdtab.h`); below a soft limit of ~1001 it dies with exit
+    91, where native exec works even at 0.
+  - `RLIMIT_FSIZE`: the exec state memfd is a file, so a limit below its
+    size (path + argv + envp + extras, usually a few KiB) kills the
+    exec with `SIGXFSZ`.
 - **Fork during a seqlock write can hang the child on pre-4.14
   kernels.** Identity, the guest SIGSYS action and the root view
   (path.c) are seqlocks (`include/seqlock.h`); a fork while another
