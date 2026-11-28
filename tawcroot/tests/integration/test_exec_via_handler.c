@@ -163,7 +163,7 @@ test(exec_via_handler_failures_return_kernel_errno)
 		int         err;
 	} cases[] = {
 		{ "/this/path/does/not/exist/promise", NULL, 0, 0, ENOENT },
-		{ "/etc", NULL, 0, 0, EISDIR },
+		{ "/etc", NULL, 0, 0, EACCES },
 		{ "noexec", script, sizeof script - 1, 0644, EACCES },
 		{ "text", text, sizeof text - 1, 0755, ENOEXEC },
 		{ "xarch", xarch, xarch_n, 0755, ENOEXEC },

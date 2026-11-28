@@ -83,6 +83,7 @@ test(exec_limits_match_kernel)
 		"shebang_over_budget: E2BIG",
 		"missing_over_budget: ENOENT",
 		"path_4095: ENOENT", "path_4096: ENAMETOOLONG",
+		"exec_dir: EACCES",
 		"argv_bad_ptr: EFAULT", "argv_bad_array: EFAULT",
 		"small_exec_tight_as: ok",
 		"sigmask_kept: ok", "sigmask_sigsys_kept: ok",

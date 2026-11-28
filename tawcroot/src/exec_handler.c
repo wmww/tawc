@@ -102,7 +102,15 @@ static size_t arg_budget(void)
 	return limit < KERNEL_ARG_MAX ? KERNEL_ARG_MAX : limit;
 }
 
-/* execve(2)'s file checks: directories are EISDIR, non-regular files
+/* Open an exec target in the view. A view or bind root comes back
+ * EISDIR, which execve reports as EACCES like any directory. */
+static long exec_open(const char *path)
+{
+	long fd = tawcroot_open_in_view(path);
+	return fd == TAWC_EISDIR ? TAWC_EACCES : fd;
+}
+
+/* execve(2)'s file checks: non-regular files (directories included)
  * and files with no execute bit at all are EACCES. */
 static long probe_check_executable(int fd)
 {
@@ -110,7 +118,6 @@ static long probe_check_executable(int fd)
 	long sr = tawc_statx(fd, "", AT_EMPTY_PATH, STATX_TYPE | STATX_MODE,
 	                     &stx);
 	if (sr < 0) return sr;
-	if (S_ISDIR(stx.stx_mode)) return TAWC_EISDIR;
 	if (!S_ISREG(stx.stx_mode)) return TAWC_EACCES;
 	if ((stx.stx_mode & (S_IXUSR | S_IXGRP | S_IXOTH)) == 0)
 		return TAWC_EACCES;
@@ -176,7 +183,7 @@ static long classify_loadable(struct exec_scratch *s, int fd, int depth,
 
 	/* The kernel opens "" as the cwd: a directory, so EACCES. */
 	if (!*interp) return TAWC_EACCES;
-	long ifd = tawcroot_open_in_view(interp);
+	long ifd = exec_open(interp);
 	if (ifd < 0) return ifd;
 	long ck = probe_check_executable((int)ifd);
 	if (ck == 0) ck = classify_loadable(s, (int)ifd, depth + 1, a);
@@ -280,7 +287,7 @@ static long prepare(struct exec_scratch *s, const char *path,
 
 	/* (1) Like the kernel, lookup and permission errors win over
 	 * E2BIG. */
-	long probe = tawcroot_open_in_view(path);
+	long probe = exec_open(path);
 	if (probe < 0) return probe;
 	long r = probe_check_executable((int)probe);
 	if (r < 0) { tawc_close((int)probe); return r; }

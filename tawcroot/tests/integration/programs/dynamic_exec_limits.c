@@ -246,6 +246,7 @@ static void report(void)
 	memcpy(p_ok + 4095 - 4, "nope", 4);
 	try_exec("path_4095", p_ok, plain, noenv, 8 * MiB, 0);
 	try_exec("path_4096", p_big, plain, noenv, 8 * MiB, 0);
+	try_exec("exec_dir", "/", plain, noenv, 8 * MiB, 0);
 
 	/* Bad pointers. */
 	char *bad[] = { "x", (char *)8, NULL };
