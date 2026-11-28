@@ -187,11 +187,13 @@ static long sigaction_strip_sigsys(int sig, const void *act, void *oldact,
 
 	long r = TAWC_RAW(TAWC_SYS_rt_sigaction, sig,
 			  act ? (long)buf : 0, (long)oldact, 8, 0, 0);
-	if (r < 0) return r;
+	/* `act` is our copy, so an EFAULT is the oldact write, which the
+	 * kernel does after installing the new action. */
+	if (r < 0 && r != TAWC_EFAULT) return r;
 
 	uint64_t prev = __atomic_load_n(&sa_mask_sigsys_shadow,
 					__ATOMIC_RELAXED);
-	if (oldact && (prev & sigbit)) {
+	if (r == 0 && oldact && (prev & sigbit)) {
 		uint64_t old_mask;
 		void *old_mask_p = (unsigned char *)oldact +
 				   TAWC_KERN_SIGACTION_SIZE - 8;

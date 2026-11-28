@@ -206,6 +206,15 @@ test(hosted_rt_sigaction_strips_sigsys_from_sa_mask)
 			   0, 0), 0);
 	test_int_eq(old.mask, 0);
 
+	/* A faulting oldact still installs (the kernel writes it after),
+	 * and the readback follows the installed action. */
+	act.mask = ~0ULL;
+	test_int_eq(th_sys(TAWC_SYS_rt_sigaction, SIGUSR1, &act, (void *)8,
+			   8, 0, 0), TAWC_EFAULT);
+	test_int_eq(th_sys(TAWC_SYS_rt_sigaction, SIGUSR1, NULL, &old, 8,
+			   0, 0), 0);
+	test_int_eq((old.mask & sigsys_bit) != 0, 1);
+
 	/* Bad act pointer EFAULTs like the kernel. */
 	test_int_eq(th_sys(TAWC_SYS_rt_sigaction, SIGUSR1, (void *)8, NULL,
 			   8, 0, 0), TAWC_EFAULT);
