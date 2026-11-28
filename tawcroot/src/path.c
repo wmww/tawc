@@ -34,7 +34,6 @@
 #include "io.h"
 #include "linkstore.h"
 #include "path.h"
-#include "path_oracle.h"
 #include "path_orchestrate.h"
 #include "path_resolve.h"
 #include "path_scratch.h"
@@ -226,14 +225,14 @@ long tawcroot_fd_to_guest_abs(int fd, char *out, size_t out_cap)
  * tests can supply their own table. */
 #define MEMO_MAX 16
 
-static struct tawcroot_symlink_memo g_memo[MEMO_MAX];
-static size_t                       g_n_memo = 0;
+struct tawcroot_symlink_memo tawcroot_memos[MEMO_MAX];
+size_t                       tawcroot_n_memos = 0;
 
 static void memo_one(const char *prefix)
 {
-	if (g_n_memo >= MEMO_MAX) return;
+	if (tawcroot_n_memos >= MEMO_MAX) return;
 	size_t plen = tawc_strlen(prefix);
-	if (plen + 1 > sizeof g_memo[0].src) return;
+	if (plen + 1 > sizeof tawcroot_memos[0].src) return;
 
 	char buf[256];
 	long n = TAWC_RAW(TAWC_SYS_readlinkat, tawcroot_rootfs_fd,
@@ -243,7 +242,7 @@ static void memo_one(const char *prefix)
 	if ((size_t)n == sizeof buf) return;  /* truncated — skip memo */
 	buf[n] = 0;
 
-	struct tawcroot_symlink_memo *m = &g_memo[g_n_memo++];
+	struct tawcroot_symlink_memo *m = &tawcroot_memos[tawcroot_n_memos++];
 	for (size_t i = 0; i < plen; i++) m->src[i] = prefix[i];
 	m->src[plen] = 0;
 	m->src_len = plen;
@@ -264,7 +263,7 @@ static void memo_one(const char *prefix)
 		while (parent_len > 0 && prefix[parent_len - 1] != '/')
 			parent_len--;
 		if (parent_len + tlen + 1 > sizeof m->target) {
-			g_n_memo--;
+			tawcroot_n_memos--;
 			return;
 		}
 		for (size_t i = 0; i < parent_len; i++)
@@ -272,7 +271,7 @@ static void memo_one(const char *prefix)
 		off = parent_len;
 	}
 	if (off + tlen + 1 > sizeof m->target) {
-		g_n_memo--;
+		tawcroot_n_memos--;
 		return;
 	}
 	for (size_t i = 0; i < tlen; i++) m->target[off + i] = t[i];
@@ -282,7 +281,7 @@ static void memo_one(const char *prefix)
 
 void tawcroot_path_memoize_well_known(void)
 {
-	g_n_memo = 0;
+	tawcroot_n_memos = 0;
 	memo_one("lib");
 	memo_one("lib64");
 	memo_one("usr/lib64");
@@ -379,47 +378,6 @@ long tawcroot_open_in_view(const char *guest_path)
 	return tawc_openat(r.base_fd, suffix, O_RDONLY | O_CLOEXEC, 0);
 }
 
-/* ---------------------------------------------------------------- */
-/* Production oracle + cwd source for the orchestration.             */
-
-/* Production oracle: readlink against tawcroot_rootfs_fd via raw
- * syscall. The empty-suffix case (rootfs root itself) is handled
- * locally — readlinkat would return -EINVAL too, but skipping the
- * syscall is cheaper and clearer. */
-static long prod_readlink(void *ctx, const char *suffix,
-			  char *out, size_t out_cap)
-{
-	(void)ctx;
-	if (!suffix || suffix[0] == 0) return TAWC_EINVAL;
-	if (tawcroot_rootfs_fd < 0)    return TAWC_EBADF;
-	long n = TAWC_RAW(TAWC_SYS_readlinkat, tawcroot_rootfs_fd,
-			  (long)suffix, (long)out, (long)out_cap, 0, 0);
-	return n;
-}
-
-/* Hardlink emulation: readlink a link object by token (only consulted
- * on token hits — a hardlinked SYMLINK's target must continue the
- * guest-side walk instead of terminating in the store). A missing
- * store fd here means a token was met while LATENT: upgrade in place
- * (cold — token hits only) so the symlink-object splice, and the
- * orchestrator's rebase after us, both see the live store. */
-static long prod_readlink_store(void *ctx, const char *token,
-				char *out, size_t out_cap)
-{
-	(void)ctx;
-	int fd = tawcroot_store_link_fd;
-	if (fd < 0) fd = tawcroot_linkstore_latent_upgrade();
-	if (fd < 0) return TAWC_ENOENT;
-	return TAWC_RAW(TAWC_SYS_readlinkat, fd,
-			(long)token, (long)out, (long)out_cap, 0, 0);
-}
-
-static const struct tawcroot_path_oracle prod_oracle = {
-	.ctx            = 0,
-	.readlink       = prod_readlink,
-	.readlink_store = prod_readlink_store,
-};
-
 /* Kernel-cwd-to-guest-absolute resolver: read the kernel cwd via raw
  * `getcwd` and reverse-translate through the shared longest-prefix
  * walk (rootfs AND bind srcs — a `cd` into a bind dst leaves the
@@ -450,20 +408,9 @@ long tawcroot_cwd_to_guest_abs(char *out, size_t out_cap)
 	return tawcroot_host_path_to_guest_abs(cwd, cwd_len, out, out_cap);
 }
 
-static long prod_cwd_to_guest_abs(void *ctx, char *out, size_t out_cap)
-{
-	(void)ctx;
-	return tawcroot_cwd_to_guest_abs(out, out_cap);
-}
-
 /* ---------------------------------------------------------------- */
-/* Read-only binds: impure companions to the orchestrator's central   */
-/* check. Both run in tawcroot_path_translate below — the wrapper     */
-/* every production translation passes through (handlers via          */
-/* translate_local, sockets, chroot, exec/loader) — so a future call  */
-/* site can't forget them. They stay out of the pure                  */
-/* tawcroot_path_translate_with_ctx: each needs kernel ground truth   */
-/* (a readlink / a stat) the ctx-driven unit tests don't model.       */
+/* /proc magic-link policy and RO companions, applied by              */
+/* tawcroot_path_translate on top of tawcroot_path_walk.              */
 
 /* Fast gate: any RO surface in the current view at all? Skips the
  * per-call kernel probes for the (universal today) all-RW
@@ -548,10 +495,8 @@ static int magic_link_traversed(tawcroot_path_mode mode, const char *suffix,
 }
 
 /* Stage 2, containment: a /proc magic link is resolved by the KERNEL,
- * which knows nothing about the guest's view. The bind lookup takes the
- * early return in tawcroot_path_translate_with_ctx ("Bind first … skip
- * memo and resolver"), so the suffix reaches the kernel with no symlink
- * resolution at all — and `/proc/self/root` is the real HOST root
+ * which knows nothing about the guest's view. A path routed into the
+ * /proc bind reaches the kernel with no symlink resolution of ours — and `/proc/self/root` is the real HOST root
  * (tawcroot never chroots). `cat /proc/1/root/etc/hostname` then reads
  * the host's, and a write through the same shape lands on the host fs.
  * No exploit, no resolver bug: an ordinary open through a supported
@@ -656,26 +601,6 @@ tawcroot_path_result tawcroot_path_translate(const char *guest_path,
 		return r;
 	}
 
-	/* No lazy-reopen needed: handle_close fake-succeeds for reserved
-	 * fds, so the guest cannot kill rootfs_fd or bind src_fds. The
-	 * globals read below are written post-init only by the chroot(2)
-	 * handler (chroot.c). A concurrent multi-threaded chroot races
-	 * against the snapshot we take here — see notes/tawcroot/path-translation.md
-	 * §"chroot emulation" for the bounded-failure analysis. */
-
-	struct tawcroot_path_translate_ctx ctx = {
-		.rootfs_base_fd   = tawcroot_rootfs_fd,
-		.rootfs_ro        = tawcroot_root_ro,
-		.binds            = tawcroot_binds,
-		.n_binds          = tawcroot_n_binds,
-		.memos            = g_memo,
-		.n_memos          = g_n_memo,
-		.store_link_fd    = tawcroot_store_link_fd,
-		.store_upgrade    = tawcroot_linkstore_latent_upgrade,
-		.oracle           = &prod_oracle,
-		.cwd_to_guest_abs = prod_cwd_to_guest_abs,
-		.cwd_ctx          = 0,
-	};
 	/* Own-root rewrite. `/proc/self/root/X` means `/X` to a chroot'd
 	 * process; we never chroot, so the kernel would hand the guest the
 	 * HOST root. Re-drive translation on the remainder against the
@@ -690,8 +615,7 @@ tawcroot_path_result tawcroot_path_translate(const char *guest_path,
 	const char *path = guest_path;
 	int proc_bind = 0;
 	for (int hop = 0; ; hop++) {
-		r = tawcroot_path_translate_with_ctx(
-			&ctx, path, out_suffix, out_cap, mode, intent);
+		r = tawcroot_path_walk(path, out_suffix, out_cap, mode, intent);
 		if (r.err) break;
 		proc_bind = fd_is_proc_bind(r.base_fd);
 		if (!proc_bind) break;

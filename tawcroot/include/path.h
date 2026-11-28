@@ -92,7 +92,7 @@ typedef enum {
 } tawcroot_path_mode;
 
 /* Caller-declared access intent, enforced against read-only binds at
- * the single point in tawcroot_path_translate_with_ctx (after the
+ * the single point in tawcroot_path_walk (after the
  * final bind route is known). Deliberately zero-defaulting to WRITE:
  * a forgotten/zero-initialized intent in future code degrades to a
  * visible -EROFS on RO binds — a testable functional break — never a

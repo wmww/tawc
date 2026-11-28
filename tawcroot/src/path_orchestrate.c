@@ -1,36 +1,15 @@
-/* Path-translation orchestration — pure with respect to the OS.
- *
- * Lives in PROD_C_FOR_TESTS so the cleat test orchestrator can call
- * `tawcroot_path_translate_with_ctx` directly (no fork + exec into
- * tawcroot-testhost). The production wrapper in path.c builds a ctx
- * from globals + raw_sys helpers and forwards the rest of the work
- * here.
- *
- * Stage order (review findings B5, D3):
- *
- *   fold → bind → (if no bind) memo → resolver → bind
- *
- * Why bind comes first: the user-supplied bind table is an
- * authoritative replacement for a subtree of the guest view. A
- * rootfs-side symlink memo (e.g. /lib → usr/lib) must not silently
- * defeat a bind on /lib. If the early bind matches, we skip both memo
- * and the rootfs-fd-based resolver — both are properties of the rootfs
- * view, not the bind src.
- *
- * Why bind comes again at the end: a memo may surface a bind that
- * didn't match the literal input. Example: bind on /usr/lib + memo
- * /lib → usr/lib. Input /lib/x doesn't match the bind directly, but
- * after memo it becomes usr/lib/x and the bind on /usr/lib applies on
- * the second pass.
- */
+/* One translation pass: fold → bind → memo → bind → resolver → bind,
+ * then the central RO check. Binds come first: they replace a subtree
+ * of the guest view, so neither a rootfs-side memo nor the rootfs
+ * resolver may steer a path that a bind owns. */
 
 #include <stddef.h>
 #include <stdint.h>
 
 #include "errno_neg.h"
 #include "io.h"
+#include "linkstore.h"
 #include "path.h"
-#include "path_oracle.h"
 #include "path_orchestrate.h"
 #include "path_resolve.h"
 #include "path_scratch.h"
@@ -103,13 +82,12 @@ static int apply_memo(char *suf, size_t cap, tawcroot_path_mode mode,
  * bind with dst "system" (would be misrouted). Returns the matched
  * bind (for the RO check at the end of the orchestration), or NULL. */
 static const struct tawcroot_bind *route_through_binds(
-				tawcroot_path_result *r, char *suf,
-				const struct tawcroot_bind *binds, size_t n_binds)
+				tawcroot_path_result *r, char *suf)
 {
 	size_t suf_len = tawc_strlen(suf);
 	const struct tawcroot_bind *best = 0;
-	for (size_t i = 0; i < n_binds; i++) {
-		const struct tawcroot_bind *b = &binds[i];
+	for (size_t i = 0; i < tawcroot_n_binds; i++) {
+		const struct tawcroot_bind *b = &tawcroot_binds[i];
 		if (!b->active) continue;
 		if (b->dst_len > suf_len) continue;
 		if (memcmp(suf, b->dst, b->dst_len) != 0) continue;
@@ -215,39 +193,21 @@ void tawcroot_path_binds_reanchor(struct tawcroot_bind *binds, size_t n_binds,
 	}
 }
 
-tawcroot_path_result tawcroot_path_translate_with_ctx(
-	const struct tawcroot_path_translate_ctx *ctx,
-	const char *guest_path, char *out_suffix, size_t out_cap,
-	tawcroot_path_mode mode, tawcroot_path_intent intent)
+tawcroot_path_result tawcroot_path_walk(const char *guest_path,
+				       char *out_suffix, size_t out_cap,
+				       tawcroot_path_mode mode,
+				       tawcroot_path_intent intent)
 {
-	tawcroot_path_result r;
-	r.err     = 0;
-	r.base_fd = -1;
-	r.ro      = 0;
+	tawcroot_path_result r = { .base_fd = tawcroot_rootfs_fd };
+	const int root_fd = r.base_fd;
 
-	/* Final bind route, for the RO check at `done`. Only the LAST
-	 * route_through_binds outcome matters — a memo/symlink walk may
-	 * route into and back out of a bind; each early match `goto done`s
-	 * immediately, so a plain overwrite per pass is the final route. */
-	const struct tawcroot_bind *matched = 0;
-
-	if (!ctx || !guest_path || !out_suffix || out_cap == 0) {
-		r.err = TAWC_EFAULT;
-		return r;
-	}
-	/* Kernel semantics: an empty pathname fails ENOENT on every path
-	 * syscall (AT_EMPTY_PATH callers never reach the translator).
-	 * Without this check "" would take the relative branch and
-	 * translate to the cwd. */
+	/* An empty pathname is ENOENT on every path syscall (AT_EMPTY_PATH
+	 * callers never get here); it must not resolve to the cwd. */
 	if (guest_path[0] == 0) {
 		r.err = TAWC_ENOENT;
 		return r;
 	}
-	r.base_fd = ctx->rootfs_base_fd;
 
-	/* See has_trailing_dir_marker: the marker upgrades NOFOLLOW's leaf
-	 * handling to FOLLOW (memo + resolver) and re-appends a '/' to the
-	 * final suffix. PARENT modes stay verbatim. */
 	int dir_marker = has_trailing_dir_marker(guest_path);
 	tawcroot_path_mode walk_mode =
 		(dir_marker && mode == TAWCROOT_PATH_NOFOLLOW)
@@ -255,113 +215,66 @@ tawcroot_path_result tawcroot_path_translate_with_ctx(
 
 	TAWCROOT_PATH_SCRATCH_AUTO(scratch);
 
+	long e;
 	if (guest_path[0] != '/') {
-		if (!ctx->cwd_to_guest_abs) { r.err = TAWC_ENOENT; return r; }
 		char *cwd_abs = scratch->buf[0];
-		long cr = ctx->cwd_to_guest_abs(ctx->cwd_ctx, cwd_abs,
-						TAWCROOT_PATH_SCRATCH_SIZE);
-		if (cr < 0) { r.err = cr; return r; }
-		if (cwd_abs[0] != '/') { r.err = TAWC_ENOENT; return r; }
-
-		char *joined = scratch->buf[1];
-		long jr = join_cwd_rel(cwd_abs, guest_path, joined,
-				       TAWCROOT_PATH_SCRATCH_SIZE);
-		if (jr < 0) { r.err = jr; return r; }
-		long fr = tawcroot_path_fold_absolute(joined, out_suffix, out_cap);
-		if (fr < 0) { r.err = fr; return r; }
+		e = tawcroot_cwd_to_guest_abs(cwd_abs, TAWCROOT_PATH_SCRATCH_SIZE);
+		if (e >= 0)
+			e = join_cwd_rel(cwd_abs, guest_path, scratch->buf[1],
+					 TAWCROOT_PATH_SCRATCH_SIZE);
+		if (e >= 0)
+			e = tawcroot_path_fold_absolute(scratch->buf[1],
+							out_suffix, out_cap);
 	} else {
-		long fr = tawcroot_path_fold_absolute(guest_path, out_suffix, out_cap);
-		if (fr < 0) { r.err = fr; return r; }
+		e = tawcroot_path_fold_absolute(guest_path, out_suffix, out_cap);
 	}
+	if (e < 0) { r.err = e; return r; }
 
-	/* Bind first. If matched, the bind src takes over — skip memo
-	 * and resolver, both of which are rootfs-view-only. */
-	matched = route_through_binds(&r, out_suffix, ctx->binds, ctx->n_binds);
-	if (r.base_fd != ctx->rootfs_base_fd) goto done;
-
-	/* Well-known-symlink rewrite. If the rewrite kicks in, the suffix
-	 * may now contain `..`/`.` from the target, so re-fold. Bound
-	 * iterations to avoid pathological loops. */
-	for (int hop = 0; hop < 8; hop++) {
-		if (!apply_memo(out_suffix, out_cap, walk_mode,
-				ctx->memos, ctx->n_memos)) break;
-		char *tmp = scratch->buf[2];
-		size_t i = 0;
-		long je = tawc_str_append(tmp, TAWCROOT_PATH_SCRATCH_SIZE,
-					  &i, "/");
-		if (!je) je = tawc_str_append(tmp, TAWCROOT_PATH_SCRATCH_SIZE,
-					      &i, out_suffix);
-		if (je) {
-			/* Suffix doesn't fit the re-fold scratch — error out
-			 * rather than silently truncating to a wrong path. */
-			r.err = je;
-			return r;
+	const struct tawcroot_bind *matched = route_through_binds(&r, out_suffix);
+	if (!matched) {
+		for (int hop = 0; hop < 8; hop++) {
+			if (!apply_memo(out_suffix, out_cap, walk_mode,
+					tawcroot_memos, tawcroot_n_memos)) break;
+			char *tmp = scratch->buf[2];
+			size_t i = 0;
+			e = tawc_str_append(tmp, TAWCROOT_PATH_SCRATCH_SIZE,
+					    &i, "/");
+			if (!e) e = tawc_str_append(tmp, TAWCROOT_PATH_SCRATCH_SIZE,
+						    &i, out_suffix);
+			if (!e) e = tawcroot_path_fold_absolute(tmp, out_suffix,
+								out_cap);
+			if (e < 0) { r.err = e; return r; }
 		}
-		long rf = tawcroot_path_fold_absolute(tmp, out_suffix, out_cap);
-		if (rf < 0) { r.err = rf; return r; }
+		matched = route_through_binds(&r, out_suffix);
 	}
-
-	/* A memo rewrite may have landed the path inside bind territory
-	 * (bind on /usr/lib, memo lib → usr/lib, input /lib/x). Route now,
-	 * BEFORE the resolver — otherwise the resolver walks the ROOTFS
-	 * oracle for a suffix that belongs to the bind src, and the
-	 * rootfs's own shadow of that subtree (conflicting symlinks, or a
-	 * file where the bind has a dir) drives resolution against the
-	 * wrong tree. */
-	matched = route_through_binds(&r, out_suffix, ctx->binds, ctx->n_binds);
-	if (r.base_fd != ctx->rootfs_base_fd) goto done;
-
-	/* Manual symlink resolver. See path_resolve.h banner. Token
-	 * detection is enabled only when a store is open — without one,
-	 * a hit surfaces as ENOENT (dangling), and with token_hit == NULL
-	 * the resolver treats the literal as an ordinary relative target
-	 * (pre-store behavior, kept for zero-initialized test ctxs). */
-	if (ctx->oracle) {
+	if (!matched) {
 		int token_hit = 0;
-		long er = tawcroot_path_resolve_symlinks_tok(
-			out_suffix, out_cap, walk_mode, ctx->oracle,
-			&token_hit);
-		if (er < 0) { r.err = er; return r; }
+		e = tawcroot_path_resolve_symlinks(root_fd, out_suffix, out_cap,
+						   walk_mode, &token_hit);
+		if (e < 0) { r.err = e; return r; }
 		if (token_hit) {
-			int sfd = ctx->store_link_fd;
-			if (sfd <= 0 && ctx->store_upgrade)
-				sfd = ctx->store_upgrade();
-			if (sfd > 0) {
-				r.base_fd = sfd;
-				goto done;
-			}
-			r.err = TAWC_ENOENT;
-			return r;
+			int sfd = tawcroot_store_link_fd;
+			if (sfd < 0) sfd = tawcroot_linkstore_latent_upgrade();
+			if (sfd < 0) { r.err = TAWC_ENOENT; return r; }
+			r.base_fd = sfd;
+		} else {
+			matched = route_through_binds(&r, out_suffix);
 		}
 	}
 
-	/* Final bind pass — memo may have surfaced a match. */
-	matched = route_through_binds(&r, out_suffix, ctx->binds, ctx->n_binds);
-done:
-	/* THE read-only enforcement point. Every path-bearing syscall
-	 * funnels through here; handlers only declare intent, they never
-	 * implement the refusal. Runs after the final bind route is known
-	 * (a symlink walk may route into and back out of a bind; only the
-	 * final base matters). A store rebase (token hit) is neither a
-	 * bind nor the rootfs → never RO. The mutating modes force write
-	 * intent regardless of the declaration — see tawcroot_path_intent. */
-	{
-		int ro = matched ? matched->read_only
-		                 : (r.base_fd == ctx->rootfs_base_fd &&
-		                    ctx->rootfs_ro);
-		int effective_write =
-			intent != TAWCROOT_PATH_INTENT_READ ||
-			mode == TAWCROOT_PATH_PARENT_CREATE ||
-			mode == TAWCROOT_PATH_PARENT_REMOVE;
-		if (ro && effective_write) {
-			r.err = TAWC_EROFS;
-			return r;
-		}
-		r.ro = ro;
+	/* THE read-only enforcement point: handlers only declare intent.
+	 * Only the final route counts; a store rebase is never RO. The
+	 * mutating modes force write intent whatever was declared. */
+	int ro = matched ? matched->read_only
+			 : (r.base_fd == root_fd && tawcroot_root_ro);
+	int write = intent != TAWCROOT_PATH_INTENT_READ ||
+		    mode == TAWCROOT_PATH_PARENT_CREATE ||
+		    mode == TAWCROOT_PATH_PARENT_REMOVE;
+	if (ro && write) {
+		r.err = TAWC_EROFS;
+		return r;
 	}
-	if (dir_marker) {
-		long ae = append_dir_slash(out_suffix, out_cap);
-		if (ae < 0) r.err = ae;
-	}
+	r.ro = ro;
+	if (dir_marker) r.err = append_dir_slash(out_suffix, out_cap);
 	return r;
 }
