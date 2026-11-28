@@ -81,7 +81,11 @@ form and keep behaving as plain symlinks; no migration.
   emulated name) is deliberately intent-free; sidecar writes are single
   fixed-width pwrites so lock-free readers and SIGKILL can't tear them.
 - Missing/garbled sidecar: report `st_nlink` 2, never delete the
-  object (degraded, data-safe).
+  object (degraded, data-safe). A sidecar that cannot be *read*
+  (EMFILE, EIO) is not "missing": ADD fails the link; NEW fails unless
+  its count write lands. At zero the sidecar is unlinked before the
+  object, so a crash can leave a sidecar-less object (leak) but never a
+  stale sidecar for a recycled inode.
 - Kill-matrix coverage: `tests/hosted/test_linkstore_kill.c` kills every
   mutation before every k-th syscall, re-runs recovery (also killed at
   every j), and interleaves lock-free guest renames.

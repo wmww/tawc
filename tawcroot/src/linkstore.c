@@ -167,24 +167,31 @@ long tawcroot_link_leaf_token(int dirfd, const char *suffix,
  * can die mid-update with nothing to repair it). */
 #define CNT_BYTES 11
 
-static unsigned long cnt_read(const char *tok)
+/* 0 with *out = the count, or CNT_UNKNOWN when the sidecar is absent or
+ * garbled; -errno (and CNT_UNKNOWN) when it could not be read at all
+ * (EMFILE, ENOMEM, EIO...). Callers that only ever decrement may treat
+ * both as unknown (overcount); ADD must not. */
+static long cnt_read(const char *tok, unsigned long *out)
 {
+	*out = CNT_UNKNOWN;
 	char name[TAWCROOT_LINK_TOKEN_MAX + 8];
-	if (tok_name(name, sizeof name, tok, ".cnt")) return CNT_UNKNOWN;
+	if (tok_name(name, sizeof name, tok, ".cnt")) return 0;
 	long fd = tawc_openat(tawcroot_store_link_fd, name,
 			      O_RDONLY | O_CLOEXEC, 0);
-	if (fd < 0) return CNT_UNKNOWN;
+	if (fd == TAWC_ENOENT) return 0;
+	if (fd < 0) return fd;
 	char buf[CNT_BYTES + 1];
 	long n = tawc_read((int)fd, buf, CNT_BYTES);
 	tawc_close((int)fd);
-	if (n != CNT_BYTES || buf[CNT_BYTES - 1] != '\n') return CNT_UNKNOWN;
+	if (n < 0) return n;
+	if (n != CNT_BYTES || buf[CNT_BYTES - 1] != '\n') return 0;
 	unsigned long v = 0;
 	for (int i = 0; i < CNT_BYTES - 1; i++) {
-		if (buf[i] < '0' || buf[i] > '9') return CNT_UNKNOWN;
+		if (buf[i] < '0' || buf[i] > '9') return 0;
 		v = v * 10 + (unsigned long)(buf[i] - '0');
 	}
-	if (v == 0) return CNT_UNKNOWN;  /* count 0 with a live sidecar is torn state */
-	return v;
+	if (v) *out = v;  /* count 0 with a live sidecar is torn state */
+	return 0;
 }
 
 static long cnt_write(const char *tok, unsigned long v)
@@ -215,11 +222,27 @@ static void cnt_unlink(const char *tok)
 		(void)xunlinkat(tawcroot_store_link_fd, name);
 }
 
+/* One reference to `tok` is gone; `n` is the count before. At zero the
+ * sidecar goes BEFORE the object: a crash in between leaves a
+ * sidecar-less object (reports 2, never deleted), never a stale sidecar
+ * a future NEW of a recycled inode could inherit. */
+static void cnt_drop(const char *tok, unsigned long n)
+{
+	if (n == CNT_UNKNOWN) return;
+	if (n > 1) {
+		(void)cnt_write(tok, n - 1);
+		return;
+	}
+	cnt_unlink(tok);
+	(void)xunlinkat(tawcroot_store_link_fd, tok);
+}
+
 unsigned long tawcroot_link_count_for_stat(const char *tok)
 {
 	if (tawcroot_store_link_fd < 0) return 2;
-	unsigned long v = cnt_read(tok);
-	return (v == CNT_UNKNOWN || v < 1) ? 2 : v;
+	unsigned long v;
+	(void)cnt_read(tok, &v);
+	return v == CNT_UNKNOWN ? 2 : v;
 }
 
 /* Shared matcher for "<store><sub><name>" host paths; `sub` is
@@ -468,16 +491,7 @@ static void recover_locked(void)
 			if (entry_matches_token(g_work_fd, wname, tok)) {
 				/* Roll forward: the name is gone from the
 				 * guest tree; finish the decrement. */
-				if (n != CNT_UNKNOWN) {
-					if (n <= 1) {
-						(void)xunlinkat(
-							tawcroot_store_link_fd,
-							tok);
-						cnt_unlink(tok);
-					} else {
-						(void)cnt_write(tok, n - 1);
-					}
-				}
+				cnt_drop(tok, n);
 			} else if (n != CNT_UNKNOWN) {
 				/* Parked entry isn't a reference to this
 				 * cluster (racing rename swapped the name
@@ -875,7 +889,12 @@ long tawcroot_link_add(const char *tok, int dfd, const char *dsuf)
 		return TAWC_ENAMETOOLONG;
 	}
 
-	unsigned long n = cnt_read(tok);
+	/* An unreadable (not just absent) sidecar must fail the link: the
+	 * increment below would be skipped and the new name published
+	 * uncounted. */
+	unsigned long n;
+	rv = cnt_read(tok, &n);
+	if (rv < 0) { store_unlock(); return rv; }
 
 	{
 		TAWCROOT_PATH_SCRATCH_AUTO(scratch);
@@ -946,7 +965,8 @@ long tawcroot_link_del(const char *tok, int dfd, const char *dsuf)
 		return TAWC_ENAMETOOLONG;
 	}
 
-	unsigned long n = cnt_read(tok);
+	unsigned long n;
+	(void)cnt_read(tok, &n);  /* unreadable → unknown: overcount */
 
 	{
 		TAWCROOT_PATH_SCRATCH_AUTO(scratch);
@@ -979,14 +999,7 @@ long tawcroot_link_del(const char *tok, int dfd, const char *dsuf)
 	 * work/ — a content-safe strand, same class as NEW's parked
 	 * entries; still EISDIR). */
 	if (entry_matches_token(g_work_fd, wname, tok)) {
-		if (n != CNT_UNKNOWN) {
-			if (n <= 1) {
-				(void)xunlinkat(tawcroot_store_link_fd, tok);
-				cnt_unlink(tok);
-			} else {
-				(void)cnt_write(tok, n - 1);
-			}
-		}
+		cnt_drop(tok, n);
 	} else {
 		struct stat pst;
 		if (TAWC_RAW(TAWC_SYS_fstatat, g_work_fd, (long)wname,
@@ -1087,12 +1100,14 @@ long tawcroot_link_new(int sfd, const char *ssuf, int dfd, const char *dsuf)
 
 	/* First link creates/overwrites the sidecar, never trusts a
 	 * stale one (host-copied distros bake stale .cnt files against
-	 * renumbered inodes). */
-	(void)cnt_write(tok, 2);
+	 * renumbered inodes). It must land: a stale 1 left in place would
+	 * delete the object under the surviving name. */
+	rv = cnt_write(tok, 2);
 
 	/* The point of no return. */
-	rv = xrename(sfd, ssuf, tawcroot_store_link_fd, tok,
-		     RENAME_NOREPLACE);
+	if (rv == 0)
+		rv = xrename(sfd, ssuf, tawcroot_store_link_fd, tok,
+			     RENAME_NOREPLACE);
 	if (rv < 0) {
 		/* Live-path abort under the lock: delete staged src,
 		 * verified-match-delete the published dst, drop the
@@ -1137,7 +1152,8 @@ long tawcroot_link_clobber(int ofd, const char *osuf,
 		return xrename(ofd, osuf, nfd, nsuf, rflags);
 	}
 
-	unsigned long n = cnt_read(cur);
+	unsigned long n;
+	(void)cnt_read(cur, &n);
 	rv = xrename(ofd, osuf, nfd, nsuf, rflags);
 	if (rv < 0) {
 		store_unlock();
@@ -1147,14 +1163,7 @@ long tawcroot_link_clobber(int ofd, const char *osuf,
 	 * linkstore.h; crash windows here are +1 overcount or a count-0
 	 * orphan object, both leak-safe, and CLOBBER can't be store-keyed
 	 * without breaking rename's atomic-replace guarantee. */
-	if (n != CNT_UNKNOWN) {
-		if (n <= 1) {
-			(void)xunlinkat(tawcroot_store_link_fd, cur);
-			cnt_unlink(cur);
-		} else {
-			(void)cnt_write(cur, n - 1);
-		}
-	}
+	cnt_drop(cur, n);
 	store_unlock();
 	return 0;
 }

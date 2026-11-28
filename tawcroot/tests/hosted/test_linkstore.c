@@ -1295,15 +1295,17 @@ test(linkstore_bind_operands_degrade)
 	th_teardown(&v);
 }
 
-/* Fail the sidecar WRITE-side open (EMFILE) while letting reads pass. */
-static bool emfile_cnt_write_hook(long nr, const long args[6], long *ret)
+/* EPERM host linkat; EMFILE every sidecar open with accmode
+ * `g_cnt_fail_acc`. */
+static int g_cnt_fail_acc;
+static bool emfile_cnt_hook(long nr, const long args[6], long *ret)
 {
 	if (nr == TAWC_SYS_linkat) { *ret = TAWC_EPERM; return true; }
 	if (nr == TAWC_SYS_openat) {
 		const char *p = (const char *)args[1];
 		size_t l = p ? strlen(p) : 0;
 		if (l > 4 && strcmp(p + l - 4, ".cnt") == 0 &&
-		    (args[2] & O_ACCMODE) == O_WRONLY) {
+		    (args[2] & O_ACCMODE) == g_cnt_fail_acc) {
 			*ret = TAWC_EMFILE;
 			return true;
 		}
@@ -1311,32 +1313,80 @@ static bool emfile_cnt_write_hook(long nr, const long args[6], long *ret)
 	return false;
 }
 
+/* ADD that cannot read or write the count must FAIL, not publish:
+ * count 2 with 3 live names deletes the object under a live name two
+ * unlinks later. */
 test(linkstore_add_fails_when_count_cannot_land)
 {
+	static const int acc[] = { O_RDONLY, O_WRONLY };
+	for (int i = 0; i < 2; i++) {
+		th_view v;
+		th_setup(&v, "ls-cntfail");
+		store_setup(&v);
+
+		write_file(test_ctx, "/run/f", "cf\n");
+		make_pair(test_ctx, "/run/f", "/run/l1");
+
+		g_cnt_fail_acc = acc[i];
+		tawcroot_test_raw_hook = emfile_cnt_hook;
+		test_int_eq(th_sys(TAWC_SYS_linkat, AT_FDCWD, "/run/f",
+				   AT_FDCWD, "/run/l3", 0, 0), TAWC_EMFILE);
+		tawcroot_test_raw_hook = NULL;
+
+		struct stat st;
+		test_int_eq(lstat_guest("/run/l3", &st), TAWC_ENOENT);
+		test_int_eq(lstat_guest("/run/f", &st), 0);
+		test_int_eq((long)st.st_nlink, 2);
+
+		/* Store healthy afterwards: the same ADD succeeds. */
+		make_pair(test_ctx, "/run/f", "/run/l3");
+		test_int_eq(lstat_guest("/run/l3", &st), 0);
+		test_int_eq((long)st.st_nlink, 3);
+
+		store_teardown();
+		th_teardown(&v);
+	}
+}
+
+/* NEW over a stale sidecar (recycled inode) whose count write fails
+ * must roll back: the stale 1 would delete the object on the first
+ * unlink. */
+test(linkstore_new_fails_when_count_cannot_land)
+{
 	th_view v;
-	th_setup(&v, "ls-cntfail");
+	th_setup(&v, "ls-newcnt");
 	store_setup(&v);
 
-	write_file(test_ctx, "/run/f", "cf\n");
-	make_pair(test_ctx, "/run/f", "/run/l1");
+	write_file(test_ctx, "/run/g", "g\n");
+	make_pair(test_ctx, "/run/g", "/run/g2");  /* creates the store */
 
-	/* ADD whose count increment cannot be written must FAIL, not
-	 * publish: count 2 with 3 live names is the undercount that
-	 * deletes objects under live names two unlinks later. */
-	tawcroot_test_raw_hook = emfile_cnt_write_hook;
+	write_file(test_ctx, "/run/f", "nc\n");
+	char host[4400];
+	snprintf(host, sizeof host, "%s/run/f", v.root);
+	struct stat hst;
+	test_int_eq(stat(host, &hst), 0);
+	char cnt[4700];
+	snprintf(cnt, sizeof cnt, "%s/link/%lu.cnt", g_store,
+		 (unsigned long)hst.st_ino);
+	test_true(rh_write_text(cnt, "0000000001\n"));
+
+	g_cnt_fail_acc = O_WRONLY;
+	tawcroot_test_raw_hook = emfile_cnt_hook;
 	test_int_eq(th_sys(TAWC_SYS_linkat, AT_FDCWD, "/run/f",
-			   AT_FDCWD, "/run/l3", 0, 0), TAWC_EMFILE);
+			   AT_FDCWD, "/run/l1", 0, 0), TAWC_EMFILE);
 	tawcroot_test_raw_hook = NULL;
 
 	struct stat st;
-	test_int_eq(lstat_guest("/run/l3", &st), TAWC_ENOENT);
-	test_int_eq(lstat_guest("/run/f", &st), 0);
-	test_int_eq((long)st.st_nlink, 2);
+	test_int_eq(lstat_guest("/run/l1", &st), TAWC_ENOENT);
+	test_int_eq(lstat(host, &st), 0);
+	test_true(S_ISREG(st.st_mode));
+	check_content(test_ctx, "/run/f", "nc\n");
 
-	/* Store healthy afterwards: the same ADD succeeds. */
-	make_pair(test_ctx, "/run/f", "/run/l3");
-	test_int_eq(lstat_guest("/run/l3", &st), 0);
-	test_int_eq((long)st.st_nlink, 3);
+	/* Healthy retry: count 2, one unlink keeps the data. */
+	make_pair(test_ctx, "/run/f", "/run/l1");
+	test_int_eq(th_sys(TAWC_SYS_unlinkat, AT_FDCWD, "/run/l1",
+			   0, 0, 0, 0), 0);
+	check_content(test_ctx, "/run/f", "nc\n");
 
 	store_teardown();
 	th_teardown(&v);

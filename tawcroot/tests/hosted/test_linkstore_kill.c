@@ -115,6 +115,21 @@ static void assert_invariants_ex(TestCtx *test_ctx, th_view *v,
 	snprintf(p, sizeof p, "%s/intent", g_store);
 	test_int_eq(access(p, F_OK), -1);
 
+	/* No sidecar outlives its object: a recycled inode's NEW would
+	 * inherit the stale count. */
+	snprintf(p, sizeof p, "%s/link", g_store);
+	DIR *d = opendir(p);
+	for (struct dirent *e; d && (e = readdir(d));) {
+		size_t l = strlen(e->d_name);
+		if (l < 5 || strcmp(e->d_name + l - 4, ".cnt") != 0) continue;
+		char op[4600];
+		snprintf(op, sizeof op, "%s/link/%.*s", g_store,
+			 (int)(l - 4), e->d_name);
+		struct stat ost;
+		test_int_eq(lstat(op, &ost), 0);
+	}
+	if (d) closedir(d);
+
 	for (int i = 0; i < n_names; i++) {
 		snprintf(p, sizeof p, "%s%s", v->root, names[i]);
 		char tok[64];
@@ -464,6 +479,35 @@ test(linkstore_kill_matrix_clobber)
 		if (rc == 0) return;
 	}
 	test_true(0 && "CLOBBER never completed");
+}
+
+test(linkstore_kill_matrix_clobber_last_name)
+{
+	/* CLOBBER of the LAST name exercises the object-unlink branch. */
+	static const char *names[] = { "/run/l1" };
+	for (int k = 1; k < 300; k++) {
+		th_view v;
+		th_setup(&v, "lsk-clobl");
+		store_setup(&v);
+		write_guest(test_ctx, "/run/f", "gone\n");
+		make_pair(test_ctx, "/run/f", "/run/l1");
+		test_int_eq(sys(TAWC_SYS_unlinkat, AT_FDCWD, (long)"/run/f",
+				0, 0, 0, 0), 0);
+		write_guest(test_ctx, "/run/incoming", "incoming\n");
+
+		struct two_names tn = { "/run/incoming", "/run/l1" };
+		int rc = run_killed(test_ctx, k, op_rename, &tn);
+		test_true(rc == 0 || rc == 9);
+
+		recover_through_kills(test_ctx);
+		reopen_store();
+		assert_invariants(test_ctx, &v, "gone\n", names, 1);
+
+		store_teardown();
+		th_teardown(&v);
+		if (rc == 0) return;
+	}
+	test_true(0 && "CLOBBER-last never completed");
 }
 
 test(linkstore_kill_then_guest_rename_interleaving)
