@@ -314,7 +314,8 @@ below SP, a path-resolving `openat` ~6.2 KiB — ~4.5 KiB kernel
 - Larger per-call staging goes in a per-call anonymous mapping, never
   statics (concurrent handlers, shared `CLONE_VM` memory): exec maps one
   `struct exec_scratch` per call; argv/envp go straight into the state
-  memfd.
+  memfd. Both are unmapped before the re-exec, which a vfork child
+  never returns from (architecture.md §"Re-exec state handoff").
 - Code that never runs on a guest stack (supervisor init, filter
   install, the loader before the jump) may opt out with
   `TAWCROOT_FRAME_CAP_EXEMPT`. Never anything reachable from dispatch.

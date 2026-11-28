@@ -27,24 +27,26 @@ _Static_assert(sizeof(tawc_identity) % sizeof(uint32_t) == 0,
 	       "identity must be word-copyable");
 #define IDENT_WORDS (sizeof(tawc_identity) / sizeof(uint32_t))
 
-static uint32_t      g_ident_seq;
-static tawc_identity g_ident;
+static tawc_identity g_ident, g_ident_stage;
+static struct tawc_seqlock g_ident_lock = {
+	.data  = (uint32_t *)&g_ident,
+	.stage = (uint32_t *)&g_ident_stage,
+	.n     = IDENT_WORDS,
+};
 
 void tawcroot_identity_get(tawc_identity *out)
 {
-	tawc_seq_read(&g_ident_seq, (uint32_t *)out,
-		      (const uint32_t *)&g_ident, IDENT_WORDS);
+	tawc_seq_read(&g_ident_lock, (uint32_t *)out);
 }
 
 static uint32_t ident_writer_acquire(void)
 {
-	return tawc_seq_write_begin(&g_ident_seq);
+	return tawc_seq_write_begin(&g_ident_lock);
 }
 
 static void ident_writer_release(uint32_t s, const tawc_identity *next)
 {
-	tawc_seq_write_end(&g_ident_seq, s, (uint32_t *)&g_ident,
-			   (const uint32_t *)next, IDENT_WORDS);
+	tawc_seq_write_end(&g_ident_lock, s, (const uint32_t *)next);
 }
 
 /* (uid_t)-1: "keep" in the setre*id/setres*id families, invalid in

@@ -108,22 +108,34 @@ This is a correctness requirement: a shell that runs
 translated `openat`.
 
 **Re-exec state handoff.** The exec handler writes the request into a
-non-CLOEXEC memfd (`include/exec_state.h`): a fixed versioned header,
+memfd (`include/exec_state.h`): a fixed versioned header,
 then a string pool with the exec path, the final argv and envp back to
 back (regions, so nothing caps argc/envc), and the extras — rootfs and
 store host paths, every bind (src, dst, ro), the `/dev/shm` table, the
 virtual identity, the probed ELF fd, and the guest's signal mask with
 SIGSYS as a shadow bit. Writer and reader are the same binary, so there
-is no back-compat; bump the version on any change.
+is no back-compat; bump the version on any change. The memfd and the probed
+ELF fd stay CLOEXEC until just before the `execveat`, so a sibling
+thread's fork child does not carry them into its own exec. They are not
+reserved fds: a sibling that closes or `dup2`s onto one in that window
+still breaks the exec.
 
 The re-exec argv is `[t0, "--exec-child", "<fd>", t1, t2, ...]`: the
 title pieces `tN` size the kernel arg region to exactly the guest's
 NUL-joined argv, so the loader can overwrite it in place before the jump
 and `/proc/<pid>/cmdline` (and `comm`, via `PR_SET_NAME`) are
 kernel-truthful (`include/proctitle.h`). `classify_entry` only reads
-`argv[1]`/`argv[2]`. The re-exec envp is the guest's envp (pointers into
-the state), so `/proc/<pid>/environ` shows the guest environment; the
-state copy is what the loader puts on the guest stack.
+`argv[1]`/`argv[2]`. The re-exec envp is the guest's own envp array, so
+`/proc/<pid>/environ` shows the guest environment; the state copy is
+what the loader puts on the guest stack.
+
+**Nothing per exec outlives a successful `execveat`.** A `CLONE_VM`
+child (vfork, posix_spawn) execs in its parent's memory and never runs
+again there, so the exec scratch and the state mapping are unmapped
+before the re-exec (the child reads the memfd, not the mapping), the
+argv pointer array is on the handler stack, and every title piece points
+into one per-process buffer of spaces. `dynamic_spawn_cleanup` checks
+that 400 spawns leave `/proc/self/maps` unchanged.
 
 **Environment rule.** tawcroot never reads its own configuration from
 `environ`. Internal state travels through the initial CLI or the

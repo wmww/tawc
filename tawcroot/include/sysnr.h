@@ -93,6 +93,7 @@
 #define TAWC_SYS_lseek               __NR_lseek
 #define TAWC_SYS_lsetxattr           __NR_lsetxattr
 #define TAWC_SYS_lstat               __NR_lstat
+#define TAWC_SYS_madvise             __NR_madvise
 #define TAWC_SYS_memfd_create        __NR_memfd_create
 #define TAWC_SYS_mkdir               __NR_mkdir
 #define TAWC_SYS_mkdirat             __NR_mkdirat
@@ -149,6 +150,7 @@
 #define TAWC_SYS_setsockopt          __NR_setsockopt
 #define TAWC_SYS_setuid              __NR_setuid
 #define TAWC_SYS_setxattr            __NR_setxattr
+#define TAWC_SYS_shutdown            __NR_shutdown
 #define TAWC_SYS_sigaltstack         __NR_sigaltstack
 #define TAWC_SYS_signalfd            __NR_signalfd
 #define TAWC_SYS_signalfd4           __NR_signalfd4

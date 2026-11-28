@@ -30,13 +30,19 @@ int tawc_sigshadow_blocked_get(int tid)
 void tawc_sigshadow_blocked_set(int tid, int blocked)
 {
 	if (tid <= 0) return;
-	int k = blocked_find(tid);
 	if (!blocked) {
+		int k = blocked_find(tid);
 		if (k >= 0) __atomic_store_n(&g_blocked[k], 0, __ATOMIC_RELAXED);
 		return;
 	}
-	if (k >= 0) return;
+	/* One pass: already there, else the first free slot onward. */
+	int k, first_free = TAWC_SIGSHADOW_TIDS;
 	for (k = 0; k < TAWC_SIGSHADOW_TIDS; k++) {
+		int v = __atomic_load_n(&g_blocked[k], __ATOMIC_RELAXED);
+		if (v == tid) return;
+		if (!v && first_free == TAWC_SIGSHADOW_TIDS) first_free = k;
+	}
+	for (k = first_free; k < TAWC_SIGSHADOW_TIDS; k++) {
 		int free_tid = 0;
 		if (__atomic_compare_exchange_n(&g_blocked[k], &free_tid, tid,
 						0, __ATOMIC_RELAXED,
@@ -48,13 +54,15 @@ void tawc_sigshadow_blocked_set(int tid, int blocked)
 
 #define ACTION_WORDS (TAWC_KERN_SIGACTION_SIZE / sizeof(uint32_t))
 
-static uint32_t g_action_seq;
-static uint32_t g_action[ACTION_WORDS];
+static uint32_t g_action[ACTION_WORDS], g_action_stage[ACTION_WORDS];
+static struct tawc_seqlock g_action_lock = {
+	.data = g_action, .stage = g_action_stage, .n = ACTION_WORDS,
+};
 
 void tawc_sigshadow_action_get(void *out)
 {
 	uint32_t w[ACTION_WORDS];
-	tawc_seq_read(&g_action_seq, w, g_action, ACTION_WORDS);
+	tawc_seq_read(&g_action_lock, w);
 	memcpy(out, w, sizeof w);
 }
 
@@ -62,8 +70,8 @@ void tawc_sigshadow_action_set(const void *in)
 {
 	uint32_t w[ACTION_WORDS];
 	memcpy(w, in, sizeof w);
-	uint32_t s = tawc_seq_write_begin(&g_action_seq);
-	tawc_seq_write_end(&g_action_seq, s, g_action, w, ACTION_WORDS);
+	uint32_t s = tawc_seq_write_begin(&g_action_lock);
+	tawc_seq_write_end(&g_action_lock, s, w);
 }
 
 void tawc_sigshadow_reset(void)

@@ -35,9 +35,7 @@
 #include "dispatch.h"
 #include "errno_neg.h"
 #include "exec_handler.h"
-#include "filter.h"
 #include "io.h"
-#include "linkstore.h"
 #include "loader_exec.h"
 #include "path.h"
 #include "proctitle.h"
@@ -125,146 +123,6 @@ static __attribute__((noreturn)) void usage(int code)
 	__builtin_unreachable();
 }
 
-#ifndef TAWCROOT_TESTHOST
-/* Parse "src:dst[:ro]" into a NUL-terminated `src_buf`, a NUL-
- * terminated `dst_buf`, and the read-only flag. A third colon-field
- * must be exactly "ro" (else the malformed-spec -EINVAL → exit 84).
- * Unambiguous by construction on the app path: ExternalBind rejects
- * ':' in bind paths because they travel as `-b src:dst`. Returns
- * 0 / -EINVAL. Exported for the cleat unit table (tawcroot.h). */
-long tawcroot_parse_bind_spec(const char *spec, char *src_buf, size_t src_cap,
-                              char *dst_buf, size_t dst_cap, int *ro_out)
-{
-	size_t i = 0;
-	while (spec[i] && spec[i] != ':' && i + 1 < src_cap) {
-		src_buf[i] = spec[i];
-		i++;
-	}
-	if (spec[i] != ':') return -22;
-	src_buf[i] = 0;
-
-	const char *dst = spec + i + 1;
-	size_t j = 0;
-	while (dst[j] && dst[j] != ':' && j + 1 < dst_cap) {
-		dst_buf[j] = dst[j];
-		j++;
-	}
-	if (j == 0) return -22;
-	dst_buf[j] = 0;
-
-	*ro_out = 0;
-	if (dst[j] == ':') {
-		if (!tawc_streq(dst + j + 1, "ro")) return -22;
-		*ro_out = 1;
-	} else if (dst[j] != 0) {
-		return -22;  /* dst overran dst_cap */
-	}
-	return 0;
-}
-
-/* The top-level entry's part of the bootstrap: parse -r/-b, run
- * tawcroot_supervisor_init, then no_new_privs and the seccomp filter
- * (both carry over execve). Exit codes: 80 (-r not absolute), 84 (bad
- * -b), 86 (no_new_privs), 88 (filter install), 89 (too many traps);
- * supervisor.h has 90..95. */
-static void prod_rootfs_init(const char *rootfs,
-                             const char *const *bind_specs, size_t n_binds)
-{
-	if (!rootfs || rootfs[0] != '/') {
-		tawc_io_str("tawcroot: -r ROOTFS must be an absolute path\n");
-		tawc_exit_group(80);
-	}
-
-	/* Static: the bind table keeps these pointers. */
-	static char          bind_src_buf[TAWCROOT_MAX_BINDS][1024];
-	static char          bind_dst_buf[TAWCROOT_MAX_BINDS][1024];
-	static const char   *bind_src[TAWCROOT_MAX_BINDS];
-	static const char   *bind_dst[TAWCROOT_MAX_BINDS];
-	static unsigned char bind_ro[TAWCROOT_MAX_BINDS];
-	for (size_t i = 0; i < n_binds; i++) {
-		int ro = 0;
-		if (tawcroot_parse_bind_spec(bind_specs[i], bind_src_buf[i],
-		                             sizeof bind_src_buf[i],
-		                             bind_dst_buf[i],
-		                             sizeof bind_dst_buf[i], &ro) < 0) {
-			tawc_io_str("tawcroot: malformed -b spec: ");
-			tawc_io_str(bind_specs[i]);
-			tawc_io_str("\n");
-			tawc_exit_group(84);
-		}
-		bind_src[i] = bind_src_buf[i];
-		bind_dst[i] = bind_dst_buf[i];
-		bind_ro[i]  = (unsigned char)ro;
-	}
-
-	/* Hardlink-emulation store: `tawcroot` next to the rootfs
-	 * (distros/<id>/{rootfs,tawcroot}). Off for an overlong path;
-	 * links then fall back to symlink emulation. */
-	static char store_path[4096];
-	const char *store = 0;
-	{
-		long n = tawc_str_copy(store_path, sizeof store_path, rootfs);
-		if (n > 0) {
-			/* Strip trailing '/', truncate to the parent dir
-			 * (keeping its '/'), append the store name. */
-			size_t parent = (size_t)n;
-			while (parent > 1 && store_path[parent - 1] == '/')
-				parent--;
-			while (parent > 0 && store_path[parent - 1] != '/')
-				parent--;
-			store_path[parent] = 0;
-			size_t pos = parent;
-			if (parent > 0 &&
-			    tawc_str_append(store_path, sizeof store_path,
-					    &pos, "tawcroot") == 0)
-				store = store_path;
-		}
-	}
-
-	struct tawcroot_supervisor_args sa = {
-		.rootfs_host_path = rootfs,
-		.bind_src         = bind_src,
-		.bind_dst         = bind_dst,
-		.bind_ro          = bind_ro,
-		.n_binds          = n_binds,
-		.store_host_path  = store,
-		/* No inherited shm at top-level entry. */
-		.shm_names        = 0,
-		.shm_fds          = 0,
-		.n_shm            = 0,
-	};
-	tawcroot_supervisor_init(&sa);
-
-	/* Age-gated stray-temp sweep — top-level entry only (--exec-child
-	 * runs per guest exec, and guests from OTHER sessions may still
-	 * hold live temps; see linkstore.h). */
-	tawcroot_linkstore_tmp_sweep();
-
-	/* PR_SET_NO_NEW_PRIVS is sticky: set once, inherited by every
-	 * fork+execve descendant including the --exec-child re-exec.
-	 * Filter install needs it. */
-	long nnp = tawcroot_set_no_new_privs();
-	if (nnp != 0) tawc_exit_group(86);
-
-	/* Feed the filter generator from the dispatch table — single
-	 * source of truth for the trap set. */
-	int trap_nrs[256];
-	const size_t trap_cap = sizeof trap_nrs / sizeof trap_nrs[0];
-	size_t n_traps = tawcroot_dispatch_trap_list(trap_nrs, trap_cap);
-	/* trap_list returns the *true* count even when the buffer was
-	 * truncated. Passing that uncapped count to install_filter would
-	 * be an OOB read; abort instead so growth past trap_cap is
-	 * surfaced loudly rather than silently corrupting the filter. */
-	if (n_traps > trap_cap) {
-		tawc_io_str("tawcroot: too many trapped syscalls (");
-		tawc_io_dec((long)n_traps);
-		tawc_io_str("); bump trap_nrs[]\n");
-		tawc_exit_group(89);
-	}
-	long flt = tawcroot_install_filter(trap_nrs, n_traps);
-	if (flt != 0) tawc_exit_group(88);
-}
-#endif  /* !TAWCROOT_TESTHOST */
 
 /* The entry shapes sharing `_start`. */
 enum tawcroot_entry {
@@ -346,7 +204,7 @@ __attribute__((noreturn)) static void prod_main(int argc, char **argv)
 	 * us orphaned). EPERM (already a session leader) is fine. */
 	if (new_session) (void)tawc_setsid();
 
-	prod_rootfs_init(rootfs, bind_specs, n_binds);
+	tawcroot_rootfs_init(rootfs, bind_specs, n_binds);
 
 	/* CMD runs like any guest execve: same checks, same loader. */
 	long rc = tawcroot_exec_handler_perform(

@@ -19,6 +19,7 @@
 #include <cleat/test.h>
 
 #include <errno.h>
+#include <fcntl.h>
 #include <linux/netlink.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -420,6 +421,20 @@ test(hosted_accept_fault_closes_connection)
 	test_int_eq(bind(lfd, (struct sockaddr *)&sa, sl), 0);
 	test_int_eq(listen(lfd, 4), 0);
 
+	/* A good accept keeps the guest's CLOEXEC choice. */
+	for (int fl = 0; fl < 2; fl++) {
+		int c = socket(AF_UNIX, SOCK_STREAM, 0);
+		test_int_eq(connect(c, (struct sockaddr *)&sa, sl), 0);
+		struct sockaddr_un peer;
+		unsigned int len = sizeof peer;
+		long r = th_sys(TAWC_SYS_accept4, lfd, &peer, &len,
+				fl ? SOCK_CLOEXEC : 0, 0, 0);
+		test_true(r >= 0);
+		test_int_eq(!!(fcntl((int)r, F_GETFD) & FD_CLOEXEC), fl);
+		close((int)r);
+		close(c);
+	}
+
 	unsigned int *ro = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
 				MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 	test_true(ro != MAP_FAILED);
@@ -458,6 +473,24 @@ test(hosted_unix_addr_too_long_is_einval)
 	test_int_eq(th_sys(TAWC_SYS_connect, fd, buf, 112, 0, 0, 0), -EINVAL);
 	test_int_eq(th_sys(TAWC_SYS_sendto, fd, "x", 1, 0, buf, 128), -EINVAL);
 	test_int_eq(th_sys(TAWC_SYS_bind, fd, buf, 111, 0, 0, 0), -EINVAL);
+	close(fd);
+	th_teardown(&v);
+}
+
+/* The kernel takes addrlen as an int: junk in the register's high half
+ * is ignored, so the address is still translated (here: no such
+ * socket in the view, ENOENT). */
+test(hosted_unix_addrlen_high_bits_ignored)
+{
+	th_view v;
+	th_setup(&v, "sock-hibits");
+	struct sockaddr_un sa;
+	mk_sockaddr(&sa, "/no-such.sock");
+	long len = (long)(offsetof(struct sockaddr_un, sun_path) +
+			  sizeof "/no-such.sock") | (1L << 32);
+	int fd = socket(AF_UNIX, SOCK_DGRAM, 0);
+	test_int_eq(th_sys(TAWC_SYS_connect, fd, &sa, len, 0, 0, 0), -ENOENT);
+	test_int_eq(th_sys(TAWC_SYS_sendto, fd, "x", 1, 0, &sa, len), -ENOENT);
 	close(fd);
 	th_teardown(&v);
 }

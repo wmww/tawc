@@ -14,8 +14,10 @@
 #include "errno_neg.h"
 #include "fdtab.h"
 #include "identity.h"
+#include "ioctl_cmds.h"
 #include "io.h"
 #include "raw_sys.h"
+#include "seqlock.h"
 #include "syscalls_control.h"
 #include "exec_handler.h"
 #include "syscalls_fs.h"
@@ -24,7 +26,7 @@
 
 static tawcroot_handler_fn g_dispatch[TAWCROOT_DISPATCH_MAX];
 
-#define MAX_PREDS 16
+#define MAX_PREDS 24
 static struct {
 	int                nr;
 	tawcroot_trap_pred p;
@@ -99,6 +101,7 @@ tawcroot_handler_fn tawcroot_dispatch_get(int nr)
 
 void tawcroot_dispatch_init(void)
 {
+	tawc_seq_init();
 	tawcroot_identity_register();
 	tawcroot_fs_register();
 	tawcroot_fd_register();
@@ -114,6 +117,13 @@ void tawcroot_dispatch_init(void)
 	 * from the forwarded close). */
 	tawcroot_dispatch_trap_if(TAWC_SYS_close, TAWC_TRAP_ARG_GE, 0,
 				  TAWCROOT_RESERVED_FD_BASE);
+
+	/* ioctl only for the commands its handler acts on: GPU, binder
+	 * and tty ioctls are hot and would otherwise each pay a trap. */
+	static const uint32_t ioctl_cmds[] = { TAWC_IOCTL_TRAPPED_CMDS };
+	for (size_t i = 0; i < sizeof ioctl_cmds / sizeof ioctl_cmds[0]; i++)
+		tawcroot_dispatch_trap_if(TAWC_SYS_ioctl, TAWC_TRAP_ARG_EQ, 1,
+					  ioctl_cmds[i]);
 }
 
 size_t tawcroot_dispatch_trap_list(int *out, size_t out_cap)

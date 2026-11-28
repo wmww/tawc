@@ -19,7 +19,6 @@
 #include "proc_shadow.h"
 #include "raw_sys.h"
 #include "rescue.h"
-#include "seqlock.h"
 #include "sysnr.h"
 #include "tawc_string.h"
 #include "tawc_uapi.h"
@@ -153,7 +152,16 @@ static uint32_t g_view_write_s;
 
 void tawcroot_view_write_begin(void)
 {
-	g_view_write_s = tawc_seq_write_begin(&g_view_seq);
+	for (;;) {
+		uint32_t s = __atomic_load_n(&g_view_seq, __ATOMIC_RELAXED);
+		if (!(s & 1) &&
+		    __atomic_compare_exchange_n(&g_view_seq, &s, s + 1, 0,
+						__ATOMIC_SEQ_CST,
+						__ATOMIC_RELAXED)) {
+			g_view_write_s = s;
+			return;
+		}
+	}
 }
 
 void tawcroot_view_write_end(void)

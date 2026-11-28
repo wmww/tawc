@@ -90,18 +90,10 @@ TESTHOST_CFLAGS := $(TAWC_CFLAGS) -DTAWCROOT_TESTHOST=1 -I$(TS)/testhost/include
 
 # --- sources ---
 
-# Prod link order decides the shipped bytes (reproducible builds), so it is
-# pinned here; files not listed are appended in sorted order.
-PROD_ORDER := main io strings filter filter_build handler dispatch rescue path \
-    path_scratch path_walk \
-    proc_shadow identity syscalls_fs syscalls_legacy_x86 syscalls_link \
-    syscalls_stat syscalls_xattr syscalls_fd linkstore dirent_filter \
-    syscalls_control chroot shm signal_shadow sigalt syscalls_socket rtnl_emu \
-    usercopy loader_elf loader_map loader_stack loader_exec \
-    proctitle exec_state exec_handler supervisor
-SRC_C   := $(sort $(wildcard $(T)/src/*.c))
-PROD_C  := $(filter $(SRC_C),$(PROD_ORDER:%=$(T)/src/%.c)) \
-           $(filter-out $(PROD_ORDER:%=$(T)/src/%.c),$(SRC_C))
+# Sorted, so the link order (and the shipped bytes) depend only on the
+# file names. _start may land anywhere: link_tawc only wants the entry
+# within 1 MiB of BASE.
+PROD_C  := $(sort $(wildcard $(T)/src/*.c))
 ARCH_S  := $(T)/src/arch/$(ARCH)_stub.S $(T)/src/arch/$(ARCH)_loader_jump.S
 TESTHOST_C := $(sort $(wildcard $(TS)/testhost/src/*.c))
 CLEAT_C := $(sort $(wildcard $(CLEAT)/stc/src/*.c $(CLEAT)/src/*.c))

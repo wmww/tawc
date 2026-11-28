@@ -14,6 +14,7 @@
 #include "exec_state.h"
 #include "exec_state_write.h"
 #include "path.h"
+#include "supervisor.h"
 #include "syscalls_fs.h"
 #include "tawcroot.h"
 

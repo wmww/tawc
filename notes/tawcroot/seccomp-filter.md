@@ -3,7 +3,7 @@
 ## Seccomp filter
 
 Generated cBPF (`filter_build.c`). The list of trapped syscalls is the
-runtime dispatch table: `prod_rootfs_init` walks it via
+runtime dispatch table: `tawcroot_rootfs_init` walks it via
 `tawcroot_dispatch_trap_list`, `filter.c` adds each number's argument
 predicates (`tawcroot_dispatch_trap_if`) and installs the program. The
 dispatch table is the single source of truth shared between handler
@@ -32,8 +32,15 @@ large the set grows.
 
 Predicates today: `close` traps only for fds at or above
 `TAWCROOT_RESERVED_FD_BASE` (the closefrom loops of fork+exec callers
-stay off the handler; fds reserved after install are covered too), and
-`getsockopt` traps only for option 17 (`SO_PEERCRED`, any level).
+stay off the handler; fds reserved after install are covered too),
+`getsockopt` traps only for option 17 (`SO_PEERCRED`, any level), and
+`ioctl` only for the commands `handle_ioctl` acts on
+(`include/ioctl_cmds.h`: the four termios2 ones and seven netdevice
+gets, compared on the low word like the kernel's `unsigned int cmd`).
+Every other ioctl (GPU, binder, tty) runs natively: on the host an
+`ioctl(FIONREAD)` went from 620 ns to 65 ns (50 native), and blocking
+ioctls answer signals again. `hosted_ioctl_unlisted_cmds_pass_through`
+fails if the handler starts acting on a command the list lacks.
 
 x32 numbers share x86_64's audit arch, so without the explicit refusal
 they would match no trap and run untranslated on x32-enabled kernels.
@@ -81,7 +88,7 @@ Key interactions with Android's filter:
 `CAP_SYS_ADMIN`, and no SELinux hook in the path (confirmed from
 `untrusted_app`). The top-level entry sets it and installs the filter
 once, after `tawcroot_supervisor_init` has the handler up
-(`prod_rootfs_init` in `main.c`). Both are kernel state inherited across
+(`tawcroot_rootfs_init` in `supervisor.c`). Both are kernel state inherited across
 `fork` and `execve`, so every guest descendant is filtered.
 `--exec-child` never installs another filter: the inherited one is
 still correct because the stub's address is a link-time constant

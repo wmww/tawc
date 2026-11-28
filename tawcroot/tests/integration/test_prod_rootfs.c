@@ -163,7 +163,7 @@ test(prod_rootfs_missing_r_is_usage)
 
 test(prod_rootfs_relative_rootfs_is_usage)
 {
-	/* prod_rootfs_init insists -r be absolute (review B4). */
+	/* tawcroot_rootfs_init insists -r be absolute (review B4). */
 	const char *args[] = {
 		"-r", "tmp/relative", "--", "/bin/x", NULL
 	};

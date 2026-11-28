@@ -36,6 +36,7 @@ static char tmpdir[1024];
 static size_t max_strlen;       /* MAX_ARG_STRLEN incl. NUL */
 static sigset_t pre_block;      /* blocked (and SIGUSR1 raised) pre-exec */
 static int pre_drop_ids;        /* drop to uid/gid 4321 pre-exec */
+static const char *pre_chdir;   /* chdir here pre-exec */
 
 static size_t budget(rlim_t stack)
 {
@@ -87,6 +88,7 @@ static void try_exec(const char *name, const char *path, char **argv,
 		if (pre_drop_ids && (setresgid(4321, 4321, 4321) != 0 ||
 		                     setresuid(4321, 4321, 4321) != 0))
 			_exit(0);
+		if (pre_chdir && chdir(pre_chdir) != 0) _exit(126);
 		if (sigismember(&pre_block, SIGUSR1)) {
 			sigprocmask(SIG_BLOCK, &pre_block, NULL);
 			raise(SIGUSR1);
@@ -266,6 +268,23 @@ static void report(void)
 		try_exec(name, self, budget_argv(self, "ok", lim, 1), noenv,
 		         stacks[i], 0);
 	}
+
+	/* A one-letter relative path at the exact budget: tawcroot's own
+	 * re-exec (path /dev/fd/N, its protocol argv) must still fit. */
+	char sdir[1200], slink[1300];
+	snprintf(sdir, sizeof sdir, "%s/exec-limits-%d-short", tmpdir,
+	         (int)getpid());
+	snprintf(slink, sizeof slink, "%s/x", sdir);
+	if (mkdir(sdir, 0755) != 0 || symlink(self, slink) != 0) {
+		perror("short");
+		exit(1);
+	}
+	pre_chdir = sdir;
+	try_exec("budget_short_path_exact", "x",
+	         budget_argv("x", "ok", budget(8 * MiB), 0), noenv, 8 * MiB, 0);
+	pre_chdir = NULL;
+	unlink(slink);
+	rmdir(sdir);
 
 	/* 100k short arguments. */
 	enum { N = 100000 };

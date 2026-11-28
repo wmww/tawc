@@ -345,3 +345,33 @@ test(sigalt_retired_slot_freed_by_owner_only)
 	commit_ok(&cur[0], &small, TID);
 	test_true(cur[0].ss_sp == slot0);
 }
+
+/* A slot another thread is still claiming is not yet anyone's lost
+ * fallback, even when its stale tag still names the thread looking. */
+static stack_t g_probe;
+static long probe_apply(const stack_t *ss)
+{
+	g_probe = DISABLED;
+	tawc_sigalt_ensure(&g_probe, fake_apply);
+	return fake_apply(ss);
+}
+
+test(sigalt_claim_unseen_until_published)
+{
+	reset();
+	int tid = gettid();
+	/* This thread's fallback, lost in an SS_AUTODISARM handler, then
+	 * freed by its exit: the slot keeps the stale tag. */
+	stack_t in_handler = DISABLED;
+	tawc_sigalt_ensure(&in_handler, fake_apply);
+	void *slot = in_handler.ss_sp;
+	stack_t guest = mk(g_buf, 0, TAWC_SIGALT_MIN);
+	thread_exit(&guest, tid);
+
+	stack_t cur = DISABLED;
+	stack_t small = mk(g_buf, 0, TAWC_SIGALT_KERN_MIN);
+	test_int_eq(tawc_sigalt_commit(&cur, &small, tid + 1, probe_apply), 0);
+	test_true(cur.ss_sp == slot);
+	test_true(tawc_sigalt_is_slab(g_probe.ss_sp));
+	test_true(g_probe.ss_sp != slot);
+}

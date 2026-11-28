@@ -1,14 +1,15 @@
 /* See include/sigalt.h.
  *
- * Slot state is one byte: free, live (CAS-claimed from free), or
- * retired. A slot's recorded guest values are only ever touched by the
- * thread whose altstack it is, so they need no synchronization. A live
- * slot's owner is found from the kernel's view (ss_sp inside the slab),
- * never from a tid: a fork child keeps working with its new tid, and
- * tid reuse can't alias.
+ * Slot state is one byte: free, claiming (CAS-claimed from free), live
+ * (published once its tid and guest values are stored), or retired. A
+ * slot's recorded guest values are only ever written by the thread
+ * whose altstack it is. A live slot's owner is normally found from the
+ * kernel's view (ss_sp inside the slab), which survives a fork child's
+ * new tid.
  *
  * Every slot is tagged with the tid that claimed or retired it, for
- * two cases where the kernel's view loses the slot:
+ * two cases where the kernel's view loses the slot (and the tid is the
+ * only way back to it):
  *   - Retired: the thread swapped away from the slot while its handler
  *     frame still sat on it. Freed at the thread's next commit or
  *     exit(2), when it is off the slot.
@@ -46,7 +47,7 @@ static unsigned char g_slab[TAWC_SIGALT_SLOTS][TAWC_SIGALT_SLOT]
 	__attribute__((aligned(16)));
 /* SLOT_FREE is 0 so that zeroing the byte frees the slot — the exit
  * path hands it to tawcroot_raw_syscall_off_stack to do just that. */
-enum { SLOT_FREE, SLOT_LIVE, SLOT_RETIRED };
+enum { SLOT_FREE, SLOT_LIVE, SLOT_RETIRED, SLOT_CLAIMING };
 static uint8_t g_busy[TAWC_SIGALT_SLOTS];
 static int g_tid[TAWC_SIGALT_SLOTS];   /* claimer, or retirer */
 static struct { void *sp; size_t size; } g_guest[TAWC_SIGALT_SLOTS];
@@ -110,17 +111,26 @@ long tawc_sigalt_check(const stack_t *cur, uintptr_t guest_sp,
 	return 0;
 }
 
-static int slot_claim(void)
+/* Claimed but not yet LIVE: no other thread's tid lookup can see it
+ * until slot_publish, after its tid and guest values are stored. */
+static int slot_claim(int tid)
 {
 	for (int k = 0; k < TAWC_SIGALT_SLOTS; k++) {
 		uint8_t expected = SLOT_FREE;
 		if (__atomic_compare_exchange_n(&g_busy[k], &expected,
-						SLOT_LIVE, 0,
+						SLOT_CLAIMING, 0,
 						__ATOMIC_ACQ_REL,
-						__ATOMIC_RELAXED))
+						__ATOMIC_RELAXED)) {
+			__atomic_store_n(&g_tid[k], tid, __ATOMIC_RELAXED);
 			return k;
+		}
 	}
 	return -1;
+}
+
+static void slot_publish(int k)
+{
+	__atomic_store_n(&g_busy[k], SLOT_LIVE, __ATOMIC_RELEASE);
 }
 
 static void slot_release(int k)
@@ -146,11 +156,13 @@ static void reclaim_retired(int tid)
 		if (tagged(k, SLOT_RETIRED, tid)) slot_release(k);
 }
 
-/* A live fallback `tid` claimed but the kernel no longer names. */
+/* A live fallback `tid` claimed but the kernel no longer names. Only
+ * `tid` changes a slot tagged LIVE with it, so its guest values are
+ * stable once tagged() holds. */
 static int lost_fallback(int tid, int except)
 {
 	for (int k = 0; k < TAWC_SIGALT_SLOTS; k++)
-		if (k != except && is_fallback(k) && tagged(k, SLOT_LIVE, tid))
+		if (k != except && tagged(k, SLOT_LIVE, tid) && is_fallback(k))
 			return k;
 	return -1;
 }
@@ -171,9 +183,7 @@ static long install(stack_t *cur, const stack_t *new_ss, int tid,
 	stack_t next = *new_ss;
 
 	if (disable || new_ss->ss_size < TAWC_SIGALT_MIN) {
-		k_new = k_old >= 0 ? k_old : slot_claim();
-		if (k_new >= 0 && k_new != k_old)
-			__atomic_store_n(&g_tid[k_new], tid, __ATOMIC_RELAXED);
+		k_new = k_old >= 0 ? k_old : slot_claim(tid);
 		if (k_new >= 0) {
 			next.ss_sp    = g_slab[k_new];
 			next.ss_size  = TAWC_SIGALT_SLOT;
@@ -192,6 +202,7 @@ static long install(stack_t *cur, const stack_t *new_ss, int tid,
 	if (k_new >= 0) {
 		g_guest[k_new].sp   = disable ? NULL : new_ss->ss_sp;
 		g_guest[k_new].size = disable ? 0 : new_ss->ss_size;
+		if (k_new != k_old) slot_publish(k_new);
 	}
 	*cur = next;
 	if (k_old >= 0 && k_old != k_new)

@@ -365,8 +365,9 @@ static long do_translate_unix_addr(int nr, const tawcroot_syscall_args *args)
 	struct tawc_sockaddr_un un_out;
 	long new_addrlen;
 	int close_fd;
+	/* addrlen is an int to the kernel. */
 	long t = translate_unix_sockaddr(
-		(const void *)(uintptr_t)args->b, (long)args->c,
+		(const void *)(uintptr_t)args->b, (long)(int)args->c,
 		&un_out, &new_addrlen, nr == TAWC_SYS_bind, &close_fd);
 	if (t < 0) return t;
 	if (t == 0)
@@ -514,13 +515,16 @@ static long handle_connect(const tawcroot_syscall_args *args, ucontext_t *uc)
 	return rv;
 }
 
-/* A send on an rtnl stub fails natively (ENOTCONN without an address,
- * EINVAL with a sockaddr_nl); rtnl_emu answers it instead. Only failed
- * sends get here, so the hot path pays nothing. */
+/* A send on an rtnl stub fails natively: EINVAL with a sockaddr_nl;
+ * without an address ENOTCONN, EPIPE once connected to rtnl_emu's
+ * writer (SHUT_RD), ECONNREFUSED if that writer is gone. rtnl_emu
+ * answers it instead. Only failed sends get here, so the hot path pays
+ * nothing. */
 static long rtnl_send_fallback(int fd, long rv,
 			       const struct tawc_rtnl_iov *iov, size_t n)
 {
-	if ((rv != TAWC_ENOTCONN && rv != TAWC_EINVAL) ||
+	if ((rv != TAWC_ENOTCONN && rv != TAWC_EINVAL && rv != TAWC_EPIPE &&
+	     rv != TAWC_ECONNREFUSED) ||
 	    !tawcroot_stub_fd_is(TAWC_STUB_RTNL, fd))
 		return rv;
 	return tawcroot_rtnl_send(fd, iov, n);
@@ -535,7 +539,7 @@ static long rtnl_send_fallback(int fd, long rv,
 static long sendto_native(const tawcroot_syscall_args *args)
 {
 	const void *dest = (const void *)(uintptr_t)args->e;
-	long addrlen = (long)args->f;
+	long addrlen = (long)(int)args->f;  /* an int to the kernel */
 	if (!dest || addrlen <= 0) {
 		return TAWC_RAW(TAWC_SYS_sendto, args->a, args->b, args->c,
 				args->d, args->e, args->f);
@@ -602,7 +606,7 @@ static long sendmsg_native(const tawcroot_syscall_args *args)
 	long new_addrlen;
 	int close_fd;
 	long t = translate_unix_sockaddr(
-		(const void *)(uintptr_t)mh.msg_name, (long)mh.msg_namelen,
+		(const void *)(uintptr_t)mh.msg_name, (long)(int)mh.msg_namelen,
 		&un_out, &new_addrlen, 0, &close_fd);
 	if (t < 0) return t;
 	if (t == 0) {
@@ -672,7 +676,12 @@ static long getname_with_reverse(int nr, long a, long guest_addr_l,
 	_Static_assert(sizeof kbuf >= sizeof(struct tawc_sockaddr_un),
 		       "kernel sockaddr buffer must hold a full sockaddr_un");
 	uint32_t klen = sizeof kbuf;
-	long rv = TAWC_RAW(nr, a, (long)&kbuf, (long)&klen, d, 0, 0);
+	/* An accepted fd stays CLOEXEC until its address is out, so one
+	 * we have to drop never reaches a sibling's fork+exec child. A
+	 * sibling closing and reusing the number first is not covered:
+	 * the kernel copies out before it installs the fd; we can't. */
+	long kd = nr == TAWC_SYS_accept4 ? d | O_CLOEXEC : d;
+	long rv = TAWC_RAW(nr, a, (long)&kbuf, (long)&klen, kd, 0, 0);
 	if (rv < 0) return rv;
 
 	long kern_len = (long)klen;
@@ -682,12 +691,17 @@ static long getname_with_reverse(int nr, long a, long guest_addr_l,
 	 * fails the whole monitor if the call errors. Report the address
 	 * an autobound netlink socket would have (port id = pid, no
 	 * multicast groups). */
-	if (nr == TAWC_SYS_getsockname &&
-	    tawcroot_stub_name_is(0, &kbuf.un, kern_len)) {
+	int nl_shape = nr == TAWC_SYS_getsockname &&
+		       tawcroot_stub_name_is(0, &kbuf.un, kern_len);
+	/* An rtnl stub's peer is rtnl_emu's writer; a netlink socket's
+	 * is the kernel, port 0. */
+	int nl_peer = nr == TAWC_SYS_getpeername &&
+		      tawcroot_stub_fd_is(TAWC_STUB_RTNL, (int)a);
+	if (nl_shape || nl_peer) {
 		struct tawc_sockaddr_nl nl;
 		memset(&nl, 0, sizeof nl);
 		nl.nl_family = AF_NETLINK_FAMILY;
-		nl.nl_pid = tawcroot_rtnl_port_id();
+		if (nl_shape) nl.nl_pid = tawcroot_rtnl_port_id();
 		memcpy(&kbuf, &nl, sizeof nl);
 		kern_len = (long)sizeof nl;
 	} else {
@@ -706,7 +720,11 @@ static long getname_with_reverse(int nr, long a, long guest_addr_l,
 	else if ((copy && tawc_copy_to_guest(guest_addr, &kbuf, copy) < 0) ||
 		 tawc_copy_to_guest(guest_lenp, &report, sizeof report) < 0)
 		e2 = TAWC_EFAULT;
-	if (e2 == 0) return rv;
+	if (e2 == 0) {
+		if (nr == TAWC_SYS_accept4 && !(d & O_CLOEXEC))
+			TAWC_RAW(TAWC_SYS_fcntl, rv, F_SETFD, 0, 0, 0, 0);
+		return rv;
+	}
 	/* Like the kernel: an accepted connection whose address can't be
 	 * returned is dropped, not left open under an fd nobody knows. */
 	if (nr == TAWC_SYS_accept4) tawc_close((int)rv);

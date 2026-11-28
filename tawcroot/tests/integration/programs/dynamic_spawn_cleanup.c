@@ -4,7 +4,9 @@
  *
  *   - the DAC-override rescue still works: mkdir in argv[1], a 0555
  *     directory, succeeds as fake root;
- *   - a new thread can still block SIGSYS and read it back.
+ *   - a new thread can still block SIGSYS and read it back;
+ *   - nothing the children's exec mapped stayed in the shared memory
+ *     (/proc/self/maps does not grow).
  *
  * Exits 42 on success. `exit0` as argv[1] is the child. */
 
@@ -19,6 +21,16 @@
 #include <unistd.h>
 
 extern char **environ;
+
+static int maps_lines(void)
+{
+	FILE *f = fopen("/proc/self/maps", "r");
+	if (!f) return -1;
+	int n = 0, c;
+	while ((c = fgetc(f)) != EOF) n += c == '\n';
+	fclose(f);
+	return n;
+}
 
 static void *block_sigsys(void *arg)
 {
@@ -44,7 +56,10 @@ int main(int argc, char **argv)
 	sigprocmask(SIG_BLOCK, &s, NULL);
 
 	char *cargv[] = { argv[0], "exit0", NULL };
+	int maps0 = 0;
 	for (int i = 0; i < 400; i++) {
+		/* After warm-up: lazy one-time mappings are in place. */
+		if (i == 20) maps0 = maps_lines();
 		pid_t pid;
 		if (i % 4 == 3) {
 			pid = vfork();
@@ -64,6 +79,11 @@ int main(int argc, char **argv)
 		}
 	}
 	sigprocmask(SIG_UNBLOCK, &s, NULL);
+	int maps1 = maps_lines();
+	if (maps0 <= 0 || maps1 > maps0) {
+		fprintf(stderr, "maps grew %d -> %d\n", maps0, maps1);
+		return 7;
+	}
 
 	char p[4096];
 	snprintf(p, sizeof p, "%s/made", argv[1]);

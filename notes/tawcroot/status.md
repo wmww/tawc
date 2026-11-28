@@ -20,9 +20,6 @@ Real gaps, not deliberate choices. The bigger ones have issue files:
   `/dev/shm` fidelity gaps are listed in
   [bootstrap-and-modules.md](bootstrap-and-modules.md) §"`/dev/shm`
   emulation".
-- **Exec mappings leak into the parent of a vfork/posix_spawn child**
-  ([issue](../../issues/tawcroot-exec-mappings-leak-in-vfork-parent.md)):
-  about 2× argv+envp bytes per successful spawn.
 - **cwd-relative `/proc` spellings miss the shadows.** The classifier
   matches absolute guest paths (after a lexical fold) and dirfd-relative
   ones it can compose, so `cd /proc; cat version` still reaches the
@@ -33,15 +30,17 @@ Real gaps, not deliberate choices. The bigger ones have issue files:
   slot back only when the process has one thread (another may be
   mid-translation on it), so a multithreaded process that chroots into
   many distinct dirs eventually gets `-ENOSPC`; `chroot("/")` costs
-  nothing. A shm memfd that misses a slot is left unprotected against
-  guest `close`.
-- **Fork during a seqlock write can hang the child.** Identity and the
-  guest SIGSYS action share one seqlock (`include/seqlock.h`), and the
-  root view has its own (path.c); a fork while another thread is
-  mid-write (a `set*id`, `rt_sigaction(SIGSYS)` or `chroot`) leaves the
-  child's sequence odd, so its readers spin forever. Needs a
-  multithreaded guest racing those calls against fork; not seen in the
-  field.
+  nothing. A `shm_open` that would need a slot also gets `-ENOSPC`; a
+  shm memfd inherited across an exec that misses one is left
+  unprotected against guest `close`.
+- **Fork during a seqlock write can hang the child on pre-4.14
+  kernels.** Identity, the guest SIGSYS action and the root view
+  (path.c) are seqlocks (`include/seqlock.h`); a fork while another
+  thread is mid-write leaves the child's sequence odd. The child repairs
+  it, but only where `MADV_WIPEONFORK` (4.14) lets it tell an inherited
+  write from a live one. The root view's own sequence (path.c, written
+  by `chroot`) has no repair: a fork racing a `chroot` on another thread
+  still hangs the child.
 - **Pre-4.11 kernels (Android 11 on 4.9) are untested.** `statx` is
   emulated from `newfstatat` there (wmww/tawc#30, covered by the
   `androidfilter_nostatx` smoke and `test_prod_no_statx`); every other
@@ -99,10 +98,16 @@ one.
   private real netlink socket; only a refused `RTM_GETLINK` is
   synthesized (from SIOCGIFNAME/FLAGS/MTU; no MAC). Replies are queued
   before the send returns, repacked into page-sized datagrams, and come
-  from a peer whose name reads back as a kernel `sockaddr_nl`; only
-  `nl_family` reads AF_UNIX. Gaps: no multicast (`ip monitor` fails),
-  SOL_NETLINK setsockopts fail EOPNOTSUPP, write()/writev() on the stub
-  are untrapped. Tests: hosted `test_rtnl_emu`,
+  from a per-process writer whose name reads back as a kernel
+  `sockaddr_nl`; only `nl_family` reads AF_UNIX. The stub is connected
+  to that writer, which lifts the receiver's `max_dgram_qlen` limit (10
+  on pre-6.5 kernels), so a reply is bounded by the writer's send
+  buffer. The writer is an unreserved socket fd in the guest's table,
+  one of only 255 writer names per network namespace; an exec (or the
+  guest closing it) makes the stub reconnect, which drops unread
+  replies. Gaps: no multicast (`ip monitor` fails), SOL_NETLINK
+  setsockopts fail EOPNOTSUPP, write()/writev() on the stub are
+  untrapped (EPIPE). Tests: hosted `test_rtnl_emu`,
   `test_prodenv_rtnl_interface_enumeration`.
 - **Netdevice "get" ioctls retry on an inet socket.** Android allows
   SIOCGIF* only on inet sockets and glibc's `if_indextoname()` uses an
@@ -168,7 +173,9 @@ one.
   /proc anyway, so this leaks nothing. `comm`/`cmdline`/`environ` *are*
   kernel-truthful: the loader rewrites the pre-sized kernel arg region
   in place and sets `PR_SET_NAME` (proctitle.h), so `ps`/`pgrep`/`pkill`
-  see guest names. Cross-process `/proc/<pid>/exe` stays
+  see guest names (an exec within a few bytes of the argv+envp limit
+  keeps its cmdline short by those bytes, since tawcroot's re-exec
+  costs slightly more than the guest's exec). Cross-process `/proc/<pid>/exe` stays
   libtawcroot.so: `PR_SET_MM_EXE_FILE` needs CAP_SYS_RESOURCE, and the
   exec handler re-execs through `/proc/self/exe`.
 - **`security.capability` xattrs cannot be written.** SELinux denies

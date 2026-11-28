@@ -50,8 +50,10 @@ _Static_assert(TAWCROOT_EXEC_STATE_MAX_SHM == TAWCROOT_SHM_MAX,
 
 /* Everything prepare() stages, in one anonymous mapping per exec.
  * Nothing may be static: handlers run concurrently on several threads
- * and a CLONE_VM child shares our memory. Unmapped before commit so a
- * vfork child leaves nothing behind in its parent. */
+ * and a CLONE_VM child shares our memory. A vfork child's successful
+ * execveat never returns to clean up in the memory it shares with its
+ * parent, so this and the state mapping are unmapped before commit,
+ * and commit maps nothing (title_buf aside, which is per process). */
 struct exec_scratch {
 	char path[EXEC_PATH_MAX];
 	char resolved[RESOLVED_MAX];
@@ -73,13 +75,15 @@ struct exec_scratch {
 	int           shm_fd[TAWCROOT_SHM_MAX];
 };
 
-/* A prepared exec: the state memfd and prepare's mapping of it. */
+/* A prepared exec: the state memfd (already unmapped), the guest argv
+ * size commit pads the re-exec's arg region to, and what the re-exec
+ * is charged for besides. */
 struct exec_prep {
 	int     exec_fd;  /* the ELF to load, O_CLOEXEC until commit */
 	int     mfd;
-	void   *map;      /* MAP_SHARED, map_cap bytes */
-	size_t  map_cap;
-	size_t  len;      /* state bytes (= memfd size) */
+	size_t  argv_bytes;
+	size_t  envc, envp_bytes;
+	size_t  limit;    /* arg_budget() */
 };
 
 static void *anon_map(size_t len)
@@ -128,11 +132,6 @@ static long check_regular(int fd, int need_x)
 	if (need_x && (stx.stx_mode & (S_IXUSR | S_IXGRP | S_IXOTH)) == 0)
 		return TAWC_EACCES;
 	return 0;
-}
-
-static long probe_check_executable(int fd)
-{
-	return check_regular(fd, 1);
 }
 
 /* A noexec mount is EACCES (path_noexec), not a PROT_EXEC mmap
@@ -234,7 +233,7 @@ static long classify_loadable(struct exec_scratch *s, int *fdp,
 		if (ifd < 0) return ifd;
 		tawc_close(*fdp);
 		*fdp = (int)ifd;
-		long ck = probe_check_executable(*fdp);
+		long ck = check_regular(*fdp, 1);
 		if (ck < 0) return ck;
 	}
 }
@@ -394,7 +393,7 @@ static long prepare(struct exec_scratch *s, const char *path,
 		path = s->path;
 	}
 	if (probe < 0) return probe;
-	long r = probe_check_executable((int)probe);
+	long r = check_regular((int)probe, 1);
 	if (r < 0) { tawc_close((int)probe); return r; }
 
 	/* (2) Count, then check the pointer budget (bprm_stack_limits). */
@@ -416,11 +415,11 @@ static long prepare(struct exec_scratch *s, const char *path,
 	}
 	size_t left = limit - ptrs - charged;
 
-	/* (3) Collect into a non-CLOEXEC memfd (it must survive the
-	 * execveat into our own re-exec), growing it on demand so a small
-	 * exec never maps megabytes. */
+	/* (3) Collect into a memfd, growing it on demand so a small exec
+	 * never maps megabytes. CLOEXEC until commit, like exec_fd: a
+	 * sibling thread's fork child must not inherit it. */
 	struct collect c = { .fd = -1 };
-	long mfd = tawc_memfd_create("tawcroot-exec-state", 0);
+	long mfd = tawc_memfd_create("tawcroot-exec-state", MFD_CLOEXEC);
 	if (mfd < 0) { tawc_close((int)probe); return mfd; }
 	c.fd = (int)mfd;
 	c.soft_max = sizeof(tawcroot_exec_state_header) + limit + 64 * 1024;
@@ -514,30 +513,61 @@ static long prepare(struct exec_scratch *s, const char *path,
 	                                           &extras);
 	/* Trim the memfd to the state; the child sizes it with lseek. */
 	if (r == 0) r = tawc_ftruncate(c.fd, (long)c.len);
+	if (c.base) (void)tawc_munmap(c.base, c.cap);
 	if (r < 0) {
-		if (c.base) (void)tawc_munmap(c.base, c.cap);
 		tawc_close(c.fd);
 		tawc_close(fd);
 		return r;
 	}
-	prep->exec_fd = fd;
-	prep->mfd     = c.fd;
-	prep->map     = c.base;
-	prep->map_cap = c.cap;
-	prep->len     = c.len;
+	prep->exec_fd    = fd;
+	prep->mfd        = c.fd;
+	prep->argv_bytes = argv_bytes;
+	prep->envc       = envc;
+	prep->envp_bytes = envp_bytes;
+	prep->limit      = limit;
 	return 0;
 }
 
 static void prep_release(struct exec_prep *prep)
 {
-	(void)tawc_munmap(prep->map, prep->map_cap);
 	tawc_close(prep->mfd);
 	tawc_close(prep->exec_fd);
 }
 
-/* execveat self as `--exec-child <mfd>`. Returns only on failure, with
- * `prep` released. */
-static long commit(struct exec_prep *prep)
+/* The re-exec's argv is at most this many title pieces: one per
+ * MAX_ARG_STRLEN (>= 128 KiB) of a budget capped at 6 MiB. */
+#define TITLE_MAX_PIECES 48
+
+/* Spaces ending in one NUL, max_arg_strlen() bytes: every title piece
+ * of n bytes is its last n. Mapped once per process and only ever
+ * written with the same bytes, so threads and CLONE_VM children share
+ * it, and nothing per exec is left mapped. */
+static char *g_title_buf;
+
+static char *title_buf(size_t n)
+{
+	size_t len = max_arg_strlen();
+	char *b = __atomic_load_n(&g_title_buf, __ATOMIC_ACQUIRE);
+	if (!b) {
+		char *m = anon_map(len);
+		if (!m) return (char *)0;
+		if (__atomic_compare_exchange_n(&g_title_buf, &b, m, 0,
+		                                __ATOMIC_ACQ_REL,
+		                                __ATOMIC_ACQUIRE))
+			b = m;
+		else
+			(void)tawc_munmap(m, len);
+	}
+	volatile char *v = b;
+	for (size_t i = len - n; i + 1 < len; i++) v[i] = ' ';
+	v[len - 1] = 0;
+	return b + len - n;
+}
+
+/* execveat self as `--exec-child <mfd>`, with the guest's own envp
+ * (still mapped: this is the guest thread). Returns only on failure,
+ * with `prep` released. */
+static long commit(struct exec_prep *prep, const char *const *envp)
 {
 	/* /proc/self/exe always names the running binary, however
 	 * tawcroot was invoked. */
@@ -550,15 +580,6 @@ static long commit(struct exec_prep *prep)
 
 	char fdstr[24];
 	int fdlen = tawc_long_to_str(fdstr, sizeof fdstr, prep->mfd);
-	if (fdlen <= 0) {
-		tawc_close((int)exe_fd);
-		prep_release(prep);
-		return TAWC_EFAULT;
-	}
-
-	const tawcroot_exec_state_header *h =
-		(const tawcroot_exec_state_header *)prep->map;
-	const char *strings = (const char *)prep->map + sizeof *h;
 
 	/* argv for the re-exec: [t0, "--exec-child", fd, t1, t2, ...].
 	 *
@@ -567,61 +588,63 @@ static long commit(struct exec_prep *prep)
 	 * argv's bytes, so the loader can overwrite it in place with the
 	 * NUL-joined argv (proctitle.h). One kernel string is capped at
 	 * MAX_ARG_STRLEN, so a long cmdline spans several pieces. The
-	 * protocol args stay in slots 1-2 for classify_entry. Content is
-	 * visible only until the loader's rewrite: the guest argv
-	 * space-joined, then space padding. Cmdlines shorter than the
+	 * protocol args stay in slots 1-2 for classify_entry. Until the
+	 * loader's rewrite the title is spaces. Cmdlines shorter than the
 	 * protocol args keep a few trailing NULs. */
 	size_t overhead = sizeof "--exec-child" + (size_t)fdlen + 1;
-	size_t title = h->argv_bytes > overhead + 1
-		? h->argv_bytes - overhead : 1;
+	size_t title = prep->argv_bytes > overhead + 1
+		? prep->argv_bytes - overhead : 1;
 	size_t smax = max_arg_strlen();
 	size_t npieces = (title + smax - 1) / smax;
-	size_t argv_len = (npieces + 3) * sizeof(char *);
-	size_t envp_len = ((size_t)h->envc + 1) * sizeof(char *);
-	size_t scratch_len = argv_len + envp_len + title;
-	uint8_t *scratch = anon_map(scratch_len);
-	if (!scratch) {
+	/* The kernel charges the re-exec its own filename ("/dev/fd/N")
+	 * and argv, which can cost a few bytes more than the guest's exec
+	 * did. Near the limit, shorten the title instead (the cmdline loses
+	 * its tail) and fail only if that can't make room. */
+	char exestr[24];
+	size_t charge = (npieces + 2 + prep->envc) * sizeof(char *) +
+		sizeof "/dev/fd/" +
+		(size_t)tawc_long_to_str(exestr, sizeof exestr, exe_fd) +
+		prep->envp_bytes + overhead + title;
+	if (charge > prep->limit) {
+		size_t over = charge - prep->limit;
+		if (title <= over) {
+			tawc_close((int)exe_fd);
+			prep_release(prep);
+			return TAWC_E2BIG;
+		}
+		title -= over;
+		npieces = (title + smax - 1) / smax;
+	}
+	char *tb = npieces <= TITLE_MAX_PIECES && fdlen > 0
+		? title_buf(title < smax ? title : smax) : (char *)0;
+	if (!tb) {
 		tawc_close((int)exe_fd);
 		prep_release(prep);
 		return TAWC_ENOMEM;
 	}
-	char **new_argv = (char **)scratch;
-	char **new_envp = (char **)(scratch + argv_len);
-	char *tbuf = (char *)(scratch + argv_len + envp_len);
-
-	const char *src = strings + h->argv_off;
-	size_t src_left = h->argv_bytes;
+	char *new_argv[TITLE_MAX_PIECES + 3];
 	size_t pos = 0;
 	for (size_t i = 0; i < npieces; i++) {
 		size_t n = title - pos < smax ? title - pos : smax;
-		char *piece = tbuf + pos;
-		for (size_t k = 0; k + 1 < n; k++) {
-			char ch = ' ';
-			if (src_left > 0) { ch = *src ? *src : ' '; src++; src_left--; }
-			piece[k] = ch;
-		}
-		piece[n - 1] = 0;
 		pos += n;
-		size_t slot = i == 0 ? 0 : i + 2;
-		new_argv[slot] = piece;
+		/* tb is the tail of the title buffer for the longest piece. */
+		new_argv[i == 0 ? 0 : i + 2] =
+			tb + (title < smax ? title : smax) - n;
 	}
 	new_argv[1] = (char *)"--exec-child";
 	new_argv[2] = fdstr;
 	new_argv[npieces + 2] = (char *)0;
 
-	/* envp for the re-exec: the guest's, so the kernel's env region
-	 * (/proc/<pid>/environ, ps e) matches the guest's own envp. The
-	 * new tawcroot never reads config from its environ. */
-	tawcroot_exec_state_split(strings + h->envp_off, h->envc,
-	                          (const char **)new_envp);
-
 	/* The child loads from the probed fd: no re-open by path, so no
-	 * window for the file to change. */
+	 * window for the file to change. Both fds lose CLOEXEC only here,
+	 * so a sibling's fork can catch them only in this window. The
+	 * guest's envp makes the kernel's env region (/proc/<pid>/environ,
+	 * ps e) the guest's; the new tawcroot reads the copy in the state. */
 	long er = tawc_fcntl(prep->exec_fd, F_SETFD, 0);
+	if (er == 0) er = tawc_fcntl(prep->mfd, F_SETFD, 0);
 	if (er == 0)
-		er = tawc_execveat((int)exe_fd, "", new_argv, new_envp,
-		                   AT_EMPTY_PATH);
-	(void)tawc_munmap(scratch, scratch_len);
+		er = tawc_execveat((int)exe_fd, "", new_argv,
+		                   (char *const *)envp, AT_EMPTY_PATH);
 	tawc_close((int)exe_fd);
 	prep_release(prep);
 	return er;
@@ -644,7 +667,7 @@ static long exec_run(struct exec_scratch *s, const char *path,
 	 * memory it shares with the parent. */
 	int tid = (int)TAWC_RAW(TAWC_SYS_gettid, 0, 0, 0, 0, 0, 0);
 	if (sigmask & SIGSYS_BIT) tawc_sigshadow_blocked_set(tid, 0);
-	r = commit(&prep);
+	r = commit(&prep, envp);
 	if (sigmask & SIGSYS_BIT) tawc_sigshadow_blocked_set(tid, 1);
 	return r;
 }

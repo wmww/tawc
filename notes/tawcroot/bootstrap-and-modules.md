@@ -116,8 +116,9 @@ Known low-value fidelity gaps vs. real `/dev/shm`:
 Flat, by subsystem. Headers in `include/` pair with `src/` by name
 unless noted.
 
-- **Entry and bootstrap:** `main.c` (CLI, entry dispatch,
-  `prod_rootfs_init`), `supervisor` (shared per-process init),
+- **Entry and bootstrap:** `main.c` (CLI, entry dispatch),
+  `supervisor` (shared per-process init, and `tawcroot_rootfs_init`, the
+  top-level bootstrap the testhost rootfs smoke also runs),
   `tawcroot.h` (entry contract), `arch/<arch>_stub.S` (`_start` and the raw
   syscall stub).
 - **Trap core:** `filter` + `filter_build` (seccomp program), `handler`

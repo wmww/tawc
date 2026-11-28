@@ -4,6 +4,7 @@
 
 #include <cleat/test.h>
 
+#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <sys/inotify.h>
@@ -116,6 +117,53 @@ rescue_test(rescue_mknod_placeholder_unwritable_dir)
 	th_teardown(&v);
 }
 
+/* `depth` nested 0600 directories over /run/n/f, then fstatat of f:
+ * each directory costs one widen round, and there are four. Whatever
+ * the outcome, every mode is back afterwards. */
+static long nested_fstatat(TestCtx *test_ctx, th_view *v, int depth)
+{
+	char dirs[8][256];
+	snprintf(dirs[0], sizeof dirs[0], "/run/n/d0");
+	for (int i = 1; i < depth; i++)
+		snprintf(dirs[i], sizeof dirs[i], "%s/d%d", dirs[i - 1], i);
+	char f[300];
+	snprintf(f, sizeof f, "%s/f", dirs[depth - 1]);
+	test_true(rh_mkdir_p(hp(v, dirs[depth - 1]), 0755));
+	test_true(rh_write_text(hp(v, f), "x\n"));
+	for (int i = depth - 1; i >= 0; i--)
+		test_int_eq(chmod(hp(v, dirs[i]), 0600), 0);
+
+	struct stat st;
+	long r = th_sys(TAWC_SYS_fstatat, AT_FDCWD, f, &st,
+			AT_SYMLINK_NOFOLLOW, 0, 0);
+
+	/* Outside in: each directory still 0600, then opened to look in
+	 * the next one. */
+	for (int i = 0; i < depth; i++) {
+		test_int_eq(lstat(hp(v, dirs[i]), &st), 0);
+		test_int_eq((long)(st.st_mode & 07777), 0600);
+		chmod(hp(v, dirs[i]), 0755);
+	}
+	return r;
+}
+
+rescue_test(rescue_four_rounds_restore_modes)
+{
+	th_view v;
+	th_setup(&v, "rescue-four");
+	test_int_eq(nested_fstatat(test_ctx, &v, 4), 0);
+	th_teardown(&v);
+}
+
+/* Round four still leaves it EACCES: nothing stays widened. */
+rescue_test(rescue_failed_after_last_round_restores_modes)
+{
+	th_view v;
+	th_setup(&v, "rescue-five");
+	test_int_eq(nested_fstatat(test_ctx, &v, 5), -EACCES);
+	th_teardown(&v);
+}
+
 register_dynamic_tests
 {
 	if (geteuid() == 0) return;
@@ -125,5 +173,7 @@ register_dynamic_tests
 	REG(rescue_slots_are_returned);
 	REG(rescue_inotify_watch_unreadable_file);
 	REG(rescue_mknod_placeholder_unwritable_dir);
+	REG(rescue_four_rounds_restore_modes);
+	REG(rescue_failed_after_last_round_restores_modes);
 #undef REG
 }

@@ -14,6 +14,7 @@
 
 #include "dispatch.h"
 #include "filter_build.h"
+#include "ioctl_cmds.h"
 #include "sysnr.h"
 
 #define BPF_BAD 0xfffffffeu
@@ -177,7 +178,7 @@ test(filter_untrapped_numbers_are_constant_allow)
 	printf("    %zu traps, %ld insns; worst path untrapped %d, trapped %d\n",
 	       n, len, max_untrapped, max_trapped);
 	test_true(max_untrapped <= 24);
-	test_true(max_trapped <= 40);
+	test_true(max_trapped <= 64);
 }
 
 /* Spot-check the registered predicates themselves. */
@@ -294,4 +295,80 @@ test(filter_builder_rejects_bad_input)
 	static struct tawcroot_trap many[3000];
 	for (int i = 0; i < 3000; i++) many[i] = (struct tawcroot_trap){ .nr = i };
 	test_int_eq(build(many, 3000, AUDIT_ARCH_X86_64), -7);
+}
+
+/* ioctl traps exactly for the handler's commands (low word only, like
+ * the kernel's unsigned int cmd), and narrowing it changed nothing
+ * for any other syscall: same verdicts as with ioctl unconditional. */
+test(filter_ioctl_traps_only_handled_cmds)
+{
+	static struct tawcroot_trap t[TAWCROOT_DISPATCH_MAX];
+	static struct tawcroot_trap old[TAWCROOT_DISPATCH_MAX];
+	static struct sock_filter old_prog[BPF_MAXINSNS];
+	size_t n = real_traps(t, TAWCROOT_DISPATCH_MAX);
+	memcpy(old, t, sizeof t);
+	for (size_t i = 0; i < n; i++)
+		if (old[i].nr == TAWC_SYS_ioctl) old[i].n_preds = 0;
+	static const uint32_t cmds[] = { TAWC_IOCTL_TRAPPED_CMDS };
+	size_t nc = sizeof cmds / sizeof cmds[0];
+
+	const uint32_t arches[] = { AUDIT_ARCH_X86_64, AUDIT_ARCH_AARCH64 };
+	for (size_t a = 0; a < 2; a++) {
+		long len = build(t, n, arches[a]);
+		long olen = tawcroot_build_filter(old_prog, BPF_MAXINSNS, old,
+						  n, STUB, arches[a]);
+		test_true(len > 0 && olen > 0);
+		struct seccomp_data d = { .arch = arches[a],
+					  .instruction_pointer = STUB + 2 };
+
+		/* The cmd table, with junk in the high word. */
+		d.nr = TAWC_SYS_ioctl;
+		long hits = 0;
+		for (uint64_t hi = 0; hi < 2; hi++)
+		for (uint32_t c = 0x5400; c < 0x8a00; c++) {
+			d.args[1] = hi << 32 | c;
+			int listed = 0;
+			for (size_t k = 0; k < nc; k++) listed |= cmds[k] == c;
+			uint32_t r = run(g_prog, (size_t)len, &d, 0, 0);
+			uint32_t want = listed ? SECCOMP_RET_TRAP
+					       : SECCOMP_RET_ALLOW;
+			test_int_eq(r, want);
+			hits += listed;
+		}
+		for (size_t k = 0; k < nc; k++) {
+			d.args[1] = cmds[k];
+			test_int_eq(run(g_prog, (size_t)len, &d, 0, 0),
+				    SECCOMP_RET_TRAP);
+			int next_listed = 0;
+			for (size_t j = 0; j < nc; j++)
+				next_listed |= cmds[j] == cmds[k] + 1;
+			if (next_listed) continue;
+			d.args[1] = (uint64_t)cmds[k] + 1;
+			test_int_eq(run(g_prog, (size_t)len, &d, 0, 0),
+				    SECCOMP_RET_ALLOW);
+		}
+		/* Every listed cmd below 0x8a00 was seen, high word 0 and 1. */
+		test_int_eq(hits, 2 * 7);
+		d.instruction_pointer = STUB;
+		d.args[1] = cmds[0];
+		test_int_eq(run(g_prog, (size_t)len, &d, 0, 0),
+			    SECCOMP_RET_ALLOW);
+
+		long diff = 0;
+		for (int nr = -2; nr < TAWCROOT_DISPATCH_MAX; nr++) {
+			if (nr == TAWC_SYS_ioctl) continue;
+			for (size_t ip = 0; ip < sizeof IPS / 8; ip++)
+			for (size_t g = 0; g < sizeof ARGS / 8; g++)
+			for (int k = 0; k < 6; k++) {
+				struct seccomp_data e = {
+					.nr = nr, .arch = arches[a],
+					.instruction_pointer = IPS[ip],
+				};
+				e.args[k] = ARGS[g];
+				diff += run(g_prog, (size_t)len, &e, 0, 0) !=
+					run(old_prog, (size_t)olen, &e, 0, 0);
+			}
+		}
+		test_int_eq(diff, 0);
+	}
 }
