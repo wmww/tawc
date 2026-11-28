@@ -44,6 +44,18 @@ int tawcroot_proc_shadow_classify(const char *path);
  * answers -EINVAL. */
 long tawcroot_proc_shadow_open(int kind);
 
+/* The maps shadow's rewriter, line by line: the path field (everything
+ * after the inode column) goes through tawcroot_host_path_to_guest_abs
+ * when it is in view, and emitted verbatim otherwise (bracketed pseudo-paths,
+ * anonymous mappings, host paths outside the view). A " (deleted)" tag
+ * is re-attached after the translated path. A final line without '\n'
+ * is rewritten like any other.
+ *
+ * Returns the bytes written, or -ENOSPC if `out` is too small. The
+ * output is not NUL-terminated. */
+long tawcroot_proc_maps_rewrite(const char *in, size_t in_len,
+				char *out, size_t out_cap);
+
 /* Metadata surfaces for a classified kind. `stat`/`statx` describe a
  * procfs regular file (0444, root-owned, size 0) WITHOUT building the
  * memfd — synthesizing content on every stat would re-read and rewrite

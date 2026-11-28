@@ -9,7 +9,7 @@
 
 #include "errno_neg.h"
 #include "path.h"
-#include "proc_rewrite.h"
+#include "proc_shadow.h"
 
 static void mk_bind(struct tawcroot_bind *b, int fd, const char *dst)
 {

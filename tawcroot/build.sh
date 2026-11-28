@@ -176,7 +176,6 @@ SRC_C_PROD=(
     "$TAWCROOT_DIR/src/path.c"
     "$TAWCROOT_DIR/src/path_scratch.c"
     "$TAWCROOT_DIR/src/path_walk.c"
-    "$TAWCROOT_DIR/src/proc_rewrite.c"
     "$TAWCROOT_DIR/src/proc_shadow.c"
     "$TAWCROOT_DIR/src/identity.c"
     "$TAWCROOT_DIR/src/syscalls_fs.c"
