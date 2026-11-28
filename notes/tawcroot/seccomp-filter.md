@@ -32,8 +32,15 @@ large the set grows.
 
 Predicates today: `close` traps only for fds at or above
 `TAWCROOT_RESERVED_FD_BASE` (the closefrom loops of fork+exec callers
-stay off the handler; fds reserved after install are covered too), and
-`getsockopt` traps only for option 17 (`SO_PEERCRED`, any level).
+stay off the handler; fds reserved after install are covered too),
+`getsockopt` traps only for option 17 (`SO_PEERCRED`, any level), and
+`ioctl` only for the commands `handle_ioctl` acts on
+(`include/ioctl_cmds.h`: the four termios2 ones and seven netdevice
+gets, compared on the low word like the kernel's `unsigned int cmd`).
+Every other ioctl (GPU, binder, tty) runs natively: on the host an
+`ioctl(FIONREAD)` went from 620 ns to 65 ns (50 native), and blocking
+ioctls answer signals again. `hosted_ioctl_unlisted_cmds_pass_through`
+fails if the handler starts acting on a command the list lacks.
 
 x32 numbers share x86_64's audit arch, so without the explicit refusal
 they would match no trap and run untranslated on x32-enabled kernels.

@@ -56,6 +56,9 @@ static size_t emit(struct bld *b, uint16_t code, uint32_t k, uint8_t jt,
 /* Low word of args[i] (both arches are little-endian). */
 #define ARG_LO(i)    (offsetof(struct seccomp_data, args) + 8 * (i))
 
+/* The JEQ on nr skips every predicate with an 8-bit jf. */
+_Static_assert(3 * TAWCROOT_TRAP_PREDS + 1 <= 255, "predicates per nr");
+
 static void emit_match(struct bld *b, const struct tawcroot_trap *t)
 {
 	if (t->n_preds == 0) {

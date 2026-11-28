@@ -6,7 +6,7 @@ mask that blocks SIGSYS. Resolves
 [issues/tawcroot-blocking-syscalls-and-signals.md](../issues/tawcroot-blocking-syscalls-and-signals.md)
 and upstream [#27](https://github.com/wmww/tawc/issues/27).
 
-**Status: plan, not started.**
+**Status: plan; only the `ioctl` narrowing (rung 1) is done.**
 
 ## Problem
 
@@ -58,11 +58,10 @@ definition, and removes work from hot paths.
 - `fcntl`: trap only `fd >= reserved_fd_floor` or
   `cmd ∈ {F_ADD_SEALS, F_GET_SEALS}` (the two things `handle_fcntl`
   does). `F_SETLKW`/`F_OFD_SETLKW` then wait natively.
-- `ioctl`: trap only `cmd ∈ {TCGETS2, TCSETS2, TCSETSW2, TCSETSF2}` and
-  the netdev-get set in `is_netdev_get_ioctl`. Everything else, binder
-  and sync-fence waits included, goes to the kernel directly. The
-  reserved-fd `EBADF` guard is not applied to `ioctl` today, so nothing
-  is lost.
+- `ioctl`: **done.** The filter traps only `cmd ∈ {TCGETS2, TCSETS2,
+  TCSETSW2, TCSETSF2}` and the netdev-get set (`include/ioctl_cmds.h`,
+  an `EQ` predicate each). Everything else, binder and sync-fence waits
+  included, goes to the kernel directly.
 - `accept4` and x86 `accept`: stop trapping. The only in-handler work
   is reverse-translating a pathname-bound stream client's `sun_path`,
   which `recvfrom`/`recvmsg` already don't do. `getpeername` keeps
@@ -172,7 +171,7 @@ only the rung-3 set, where cancellation while blocked is rare.
 | Call | Blocks on | Rung | Notes |
 |---|---|---|---|
 | `fcntl(F_SETLKW, F_OFD_SETLKW)` | lock holder | 1 | filter: fd ≥ floor or seal cmds |
-| `ioctl` (binder, fences, drains, anything) | device | 1 | filter: termios2 + netdev-get cmds only |
+| `ioctl` (binder, fences, drains, anything) | device | 1 | done: filter traps termios2 + netdev-get cmds only |
 | `accept4`, x86 `accept` | peer | 1 | untrap; drop accept's reverse translation |
 | `ppoll`, `epoll_pwait`, `epoll_pwait2`, `rt_sigsuspend` | wait | 2 | mask pointer → table |
 | `pselect6`, `io_pgetevents` | wait | 2 | pack pointer → table `hdr` |
@@ -226,7 +225,7 @@ Each phase lands on its own with tests.
    on the generated program. PC-rewind helper per arch with a smoke
    test: trap, rewind with an in-table pointer, prove the guest
    re-executes once and the filter admits it. The audit table.
-2. **Rung 1.** Narrow `fcntl`, `ioctl`; untrap `accept4`/`accept`;
+2. **Rung 1.** Narrow `fcntl` (`ioctl` is done); untrap `accept4`/`accept`;
    delete `handle_accept4`/`handle_accept`. Tests: `F_SETLKW` and
    `accept` get `EINTR` and `SIGTERM` default action; unknown `ioctl`
    doesn't trap; termios2 and netdev paths still work under the
