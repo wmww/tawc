@@ -109,6 +109,22 @@ test(hosted_proc_overflowuid_shadow_content)
 	test_str_eq(buf, "65534\n");
 	test_int_eq(close((int)gfd), 0);
 
+	/* fd-relative off a raw /proc dirfd reaches the shadow too; O_PATH
+	 * never does. */
+	int pfd = open("/proc", O_PATH | O_DIRECTORY | O_CLOEXEC);
+	test_true(pfd >= 0);
+	for (int opath = 0; opath < 2; opath++) {
+		long f = th_sys(TAWC_SYS_openat, pfd, "sys/kernel/overflowuid",
+				opath ? O_PATH : O_RDONLY, 0, 0, 0);
+		char lp[64], link[128] = {0};
+		snprintf(lp, sizeof lp, "/proc/self/fd/%ld", f);
+		bool shadow = f >= 0 && readlink(lp, link, sizeof link - 1) > 0 &&
+			strncmp(link, "/memfd:tawcroot-overflowuid", 27) == 0;
+		test_int_eq(shadow, !opath);
+		if (f >= 0) test_int_eq(close((int)f), 0);
+	}
+	test_int_eq(close(pfd), 0);
+
 	th_teardown(&v);
 }
 
@@ -147,6 +163,8 @@ test(proc_shadow_classify_spellings)
 		{ "/proc/1/maps",                TAWCROOT_PROC_SHADOW_NONE },
 		{ "/proc/self/status",           TAWCROOT_PROC_SHADOW_NONE },
 		{ "/proc/bus/pci",               TAWCROOT_PROC_SHADOW_NONE },
+		{ "/proc/bus/pci/devices-evil",  TAWCROOT_PROC_SHADOW_NONE },
+		{ "/proc/sys/kernel/overflowuid-evil", TAWCROOT_PROC_SHADOW_NONE },
 		{ "/procx/stat",                 TAWCROOT_PROC_SHADOW_NONE },
 	};
 	for (size_t i = 0; i < sizeof T / sizeof T[0]; i++)
