@@ -144,6 +144,13 @@ long tawcroot_proc_fd_to_host_path(int fd, char *out, size_t out_cap);
 long tawcroot_host_path_to_guest_abs(const char *host, size_t n,
 				     char *out, size_t out_cap);
 
+/* The same, preferring the part of the view a translation routed
+ * through (`route_fd`: the rootfs fd or a bind src fd) when `host` lies
+ * under it: two binds of one src, or a bind src inside the rootfs, name
+ * one host path twice. */
+long tawcroot_host_path_to_guest_abs_via(int route_fd, const char *host,
+					 size_t n, char *out, size_t out_cap);
+
 /* The same for an fd, and for the kernel cwd. */
 long tawcroot_fd_to_guest_abs(int fd, char *out, size_t out_cap);
 long tawcroot_cwd_to_guest_abs(char *out, size_t out_cap);

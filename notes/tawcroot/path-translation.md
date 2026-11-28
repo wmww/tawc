@@ -527,7 +527,10 @@ every scriptlet and hook, so `src/chroot.c` swaps the root view:
 - `tawcroot_rootfs_host_path` becomes the new root's kernel-canonical
   path.
 - Binds re-anchor in **guest** coordinates (they are mount points):
-  the new root's guest path `G` in the old view, then
+  the new root's guest path `G` in the old view (reverse-translated
+  through the bind or rootfs the target routed through, so a host dir
+  bound twice or a bind src inside the rootfs keeps the name the guest
+  used), then
   `tawcroot_path_binds_reanchor` keeps binds strictly under `G` with
   their tail as the new dst and deactivates the rest. So chroot into a
   bind dst keeps binds nested under it; a root with no guest name drops

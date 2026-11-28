@@ -20,7 +20,8 @@
 /* Open the chroot target O_PATH (not yet reserved). Chroot is a read
  * and is allowed into an RO bind, like the kernel; *ro_out reports it
  * so the whole new view becomes read-only. */
-static long open_chroot_target(const char *guest_path, int *ro_out)
+static long open_chroot_target(const char *guest_path, int *ro_out,
+			       int *route_out)
 {
 	TAWCROOT_PATH_SCRATCH_AUTO(scratch);
 	char *path_buf = scratch->buf[0];
@@ -34,6 +35,7 @@ static long open_chroot_target(const char *guest_path, int *ro_out)
 		TAWCROOT_PATH_FOLLOW, TAWCROOT_PATH_INTENT_READ);
 	if (r.err) return r.err;
 	*ro_out = r.ro;
+	*route_out = r.base_fd;
 	/* "" (the base dir itself) needs AT_EMPTY_PATH, which O_PATH
 	 * openat only honours on newer kernels; "." works everywhere. */
 	return tawc_openat(r.base_fd, suffix[0] ? suffix : ".",
@@ -46,8 +48,8 @@ static long handle_chroot(const tawcroot_syscall_args *args, ucontext_t *uc)
 	const char *gpath = (const char *)(uintptr_t)args->a;
 	if (!gpath) return TAWC_EFAULT;
 
-	int ro = 0;
-	long fd = open_chroot_target(gpath, &ro);
+	int ro = 0, route = -1;
+	long fd = open_chroot_target(gpath, &ro, &route);
 	if (fd < 0) return fd;
 
 	TAWCROOT_PATH_SCRATCH_AUTO(scratch);
@@ -58,12 +60,13 @@ static long handle_chroot(const tawcroot_syscall_args *args, ucontext_t *uc)
 		tawc_close((int)fd);
 		return hn;
 	}
-	/* The new root's guest path in the OLD view: binds are mount
-	 * points, so they re-anchor in guest coordinates. Unnameable (out
-	 * of view) drops every bind. */
+	/* The new root's guest path in the OLD view, by the bind (or
+	 * rootfs) the target routed through: binds are mount points, so
+	 * they re-anchor in guest coordinates. Unnameable (out of view)
+	 * drops every bind. */
 	char *guest = scratch->buf[1];
-	long gn = tawcroot_host_path_to_guest_abs(
-		host, (size_t)hn, guest, TAWCROOT_PATH_SCRATCH_SIZE);
+	long gn = tawcroot_host_path_to_guest_abs_via(
+		route, host, (size_t)hn, guest, TAWCROOT_PATH_SCRATCH_SIZE);
 
 	long resv = tawcroot_fd_reserve((int)fd);
 	if (resv < 0) {

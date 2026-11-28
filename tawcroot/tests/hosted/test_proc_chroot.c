@@ -1422,6 +1422,45 @@ test(hosted_chroot_into_bind_keeps_nested_bind)
 	th_teardown(&v);
 }
 
+/* A host dir named twice (two binds of one src, a bind src inside the
+ * rootfs): the new root's guest name is the one the path took. */
+test(hosted_chroot_reanchors_by_route_not_reverse_map)
+{
+	th_view v;
+	th_setup(&v, "chroot-route");
+	char src[4300], p[4400];
+	snprintf(src, sizeof src, "%s-shared", v.root);
+	snprintf(p, sizeof p, "%s/sub", src);
+	test_true(rh_mkdir_p(p, 0755));
+	test_int_eq(tawcroot_path_add_bind(src, "/a", 0), 0);
+	test_int_eq(tawcroot_path_add_bind(src, "/b", 0), 0);
+	const char *in = th_add_bind(&v, "/b/sub/in");
+	(void)in;
+
+	test_int_eq(th_sys(TAWC_SYS_chroot, "/b/sub", 0, 0, 0, 0, 0), 0);
+	test_int_eq(tawcroot_binds[2].active, 1);
+	test_str_eq(tawcroot_binds[2].dst, "in");
+	long fd = th_sys(TAWC_SYS_openat, AT_FDCWD, "/in/probe.txt", O_RDONLY,
+			 0, 0, 0);
+	test_true(fd >= 0);
+	test_int_eq(close((int)fd), 0);
+	th_teardown(&v);
+	rh_rmrf(src);
+
+	/* A bind src inside the rootfs, chrooted into by its rootfs name. */
+	th_setup(&v, "chroot-route2");
+	snprintf(p, sizeof p, "%s/x/sub", v.root);
+	test_true(rh_mkdir_p(p, 0755));
+	snprintf(src, sizeof src, "%s/x", v.root);
+	test_int_eq(tawcroot_path_add_bind(src, "/y", 0), 0);
+	th_add_bind(&v, "/x/sub/in");
+	test_int_eq(th_sys(TAWC_SYS_chroot, "/x/sub", 0, 0, 0, 0, 0), 0);
+	test_int_eq(tawcroot_binds[0].active, 0);
+	test_int_eq(tawcroot_binds[1].active, 1);
+	test_str_eq(tawcroot_binds[1].dst, "in");
+	th_teardown(&v);
+}
+
 test(hosted_chroot_bind_outside_new_root_deactivated)
 {
 	th_view v;

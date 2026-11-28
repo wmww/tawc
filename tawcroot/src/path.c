@@ -128,15 +128,12 @@ static size_t view_match(const char *host, size_t n,
 	return best;
 }
 
-long tawcroot_host_path_to_guest_abs(const char *host, size_t n,
-				     char *out, size_t out_cap)
+/* host[pl..n) under `dst` (NULL: the root) as "/<dst>/<rest>". */
+static long guest_abs_from(const char *host, size_t n, size_t pl,
+			   const struct tawcroot_bind *b, char *out,
+			   size_t out_cap)
 {
-	if (!host || !out) return TAWC_EFAULT;
-	const struct tawcroot_bind *b;
-	size_t pl = view_match(host, n, &b);
-	if (pl == 0) return TAWC_ENOENT;
 	while (pl < n && host[pl] == '/') pl++;
-
 	const char *dst = b ? b->dst : "";
 	size_t dl = b ? b->dst_len : 0;
 	size_t rl = n - pl;
@@ -150,6 +147,35 @@ long tawcroot_host_path_to_guest_abs(const char *host, size_t n,
 	for (size_t i = pl; i < n; i++) out[off++] = host[i];
 	out[off] = 0;
 	return (long)off;
+}
+
+long tawcroot_host_path_to_guest_abs(const char *host, size_t n,
+				     char *out, size_t out_cap)
+{
+	if (!host || !out) return TAWC_EFAULT;
+	const struct tawcroot_bind *b;
+	size_t pl = view_match(host, n, &b);
+	if (pl == 0) return TAWC_ENOENT;
+	return guest_abs_from(host, n, pl, b, out, out_cap);
+}
+
+long tawcroot_host_path_to_guest_abs_via(int route_fd, const char *host,
+					 size_t n, char *out, size_t out_cap)
+{
+	if (!host || !out) return TAWC_EFAULT;
+	if (route_fd == tawcroot_rootfs_fd &&
+	    tawcroot_host_path_under(host, n, tawcroot_rootfs_host_path,
+				     tawcroot_rootfs_host_path_len))
+		return guest_abs_from(host, n, tawcroot_rootfs_host_path_len,
+				      0, out, out_cap);
+	for (size_t i = 0; i < tawcroot_n_binds; i++) {
+		const struct tawcroot_bind *b = &tawcroot_binds[i];
+		if (b->active && b->src_fd == route_fd &&
+		    tawcroot_host_path_under(host, n, b->src, b->src_len))
+			return guest_abs_from(host, n, b->src_len, b, out,
+					      out_cap);
+	}
+	return tawcroot_host_path_to_guest_abs(host, n, out, out_cap);
 }
 
 int tawcroot_host_path_in_ro_bind(const char *host, size_t n)
