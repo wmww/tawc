@@ -16,13 +16,8 @@ against those baselines and append significant runs there.
 
 ## Quick start
 
-Build host tawcroot if needed:
-
-```sh
-tawcroot/build.sh --abi=host
-```
-
-Run the available backends:
+Run the available backends (builds an uninstrumented host tawcroot into
+`build/tawcroot-perf/host/` unless `--tawcroot` is given):
 
 ```sh
 tawcroot/perf/run-perf.sh --rootfs /path/to/rootfs
@@ -85,8 +80,9 @@ unless you specifically want to compare against that old build.
 - A Linux rootfs matching the machine architecture.
 - A static C compiler path, usually `musl-gcc` or a host `cc` with
   static libc available. Alternatively pass `--bench-bin PATH`.
-- `build/tawcroot-host/tawcroot` for the `tawcroot` backend, or pass
-  `--tawcroot PATH`.
+- `make` and a host C compiler for the default `tawcroot` backend binary,
+  or pass `--tawcroot PATH`. Don't pass `build/tawcroot-host/tawcroot`: it
+  is UBSan-instrumented.
 - Optional: `proot` for the `proot` backend.
 - Optional: `runsc` for the `gvisor` backend.
 - Optional: root, or `--sudo-chroot`, for the `chroot` backend.

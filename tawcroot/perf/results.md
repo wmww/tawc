@@ -12,7 +12,8 @@ Medians are the number to compare; see README.md "Reading results".
 - Host: AMD Ryzen AI 9 HX 370, dev laptop.
 - Config: `--iterations 50000 --rounds 20 --interleave`, minimal
   rootfs (empty dir + `tmp/`), static musl bench binary.
-- tawcroot: host build @ git 164f80b (+ working tree).
+- tawcroot: host build @ git 164f80b (+ working tree), UBSan-instrumented
+  (the old default), so pessimistic for tawcroot.
 - proot v5.3.1-99a84175 (seccomp accelerator on), runsc
   release-20260520.0 rootless, both from `build/tawcroot-perf/tools/`.
 - chroot mode skipped (no root).
