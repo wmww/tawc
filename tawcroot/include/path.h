@@ -260,24 +260,20 @@ long tawcroot_fd_to_guest_abs(int fd, char *out, size_t out_cap);
 
 /* Reverse-translate a host path `host[0..n)` into a guest-absolute path
  * by longest-prefix match against the rootfs host path and the active
- * bind srcs. Output starts with "/" and is NUL-terminated; returns the
- * written length, -ENOENT when the host path is outside the view,
- * -ENAMETOOLONG on overflow. Shared by fd reverse-translation (dirfds),
- * getcwd, and relative-path cwd resolution so all three agree on what
- * "inside the view" means — getcwd previously matched only the rootfs
- * prefix, so a chdir into a bind dst broke every relative path. */
+ * bind srcs (ties: rootfs, then the earlier bind) — the inverse of
+ * forward translation. Every host→guest conversion goes through here:
+ * dirfd lifts, getcwd, relative-path cwd resolution, fd readlinks and
+ * the maps shadow. Output starts with "/" and is NUL-terminated;
+ * returns the written length, -ENOENT when outside the view,
+ * -ENAMETOOLONG on overflow. */
 long tawcroot_host_path_to_guest_abs(const char *host, size_t n,
 				     char *out, size_t out_cap);
 
-/* True iff the HOST path `host[0..n)` lies (by longest-prefix match
- * against the rootfs host path and active bind srcs) in a read-only
- * part of the view: an RO bind src, or the rootfs itself while
- * tawcroot_root_ro is set. Nested RW-under-RO wins by longest prefix,
- * same as translation. Outside-view paths are 0 (not ours to police).
- * Stateless ground truth for the fd-based metadata residue (stage 2):
- * callers feed it the /proc/self/fd readlink of the fd in question —
- * no taint table, nothing to propagate, works for inherited and
- * SCM_RIGHTS-passed fds. */
+/* True iff `host[0..n)` lies, by the same longest-prefix match, in a
+ * read-only part of the view: an RO bind src, or the rootfs while
+ * tawcroot_root_ro is set. Outside-view paths are 0. Stateless ground
+ * truth for the fd-based RO checks: callers feed it the /proc/self/fd
+ * readlink of the fd in question. */
 int tawcroot_host_path_in_ro_bind(const char *host, size_t n);
 
 /* Fast gate for the stage-2 RO checks: any RO surface in the current

@@ -143,90 +143,57 @@ long tawcroot_proc_fd_to_host_path(int fd, char *out, size_t out_cap)
 	return n;
 }
 
-/* Helper: copy `host[start..n)` into `out` as a guest-absolute path
- * with leading '/' (preserving / collapsing internal '/' runs). Used by
- * both the rootfs-prefix and bind-src branches of tawcroot_fd_to_guest_abs.
- * Returns the written length, or -ENAMETOOLONG. */
-static long write_guest_abs_suffix(char *out, size_t out_cap,
-                                   const char *host, size_t start, size_t n,
-                                   const char *bind_dst, size_t bind_dst_len)
+/* Longest-prefix owner of host[0..n): the rootfs (*bind = NULL) or an
+ * active bind src. Ties go to the rootfs, then to the earlier bind.
+ * Returns the matched prefix length, 0 when outside the view. */
+static size_t view_match(const char *host, size_t n,
+			 const struct tawcroot_bind **bind)
 {
-	size_t off = 0;
-	if (off + 1 >= out_cap) return TAWC_ENAMETOOLONG;
-	out[off++] = '/';
-	for (size_t i = 0; i < bind_dst_len; i++) {
-		if (off + 1 >= out_cap) return TAWC_ENAMETOOLONG;
-		out[off++] = bind_dst[i];
+	*bind = 0;
+	size_t best = 0;
+	if (tawcroot_host_path_under(host, n, tawcroot_rootfs_host_path,
+				     tawcroot_rootfs_host_path_len))
+		best = tawcroot_rootfs_host_path_len;
+	for (size_t i = 0; i < tawcroot_n_binds; i++) {
+		const struct tawcroot_bind *b = &tawcroot_binds[i];
+		if (b->active && b->src_len > best &&
+		    tawcroot_host_path_under(host, n, b->src, b->src_len)) {
+			*bind = b;
+			best = b->src_len;
+		}
 	}
-	for (size_t i = start; i < n; i++) {
-		if (host[i] == '/' && off > 0 && out[off - 1] == '/') continue;
-		if (off + 1 >= out_cap) return TAWC_ENAMETOOLONG;
-		out[off++] = host[i];
-	}
-	out[off] = 0;
-	return (long)off;
+	return best;
 }
 
 long tawcroot_host_path_to_guest_abs(const char *host, size_t n,
 				     char *out, size_t out_cap)
 {
 	if (!host || !out) return TAWC_EFAULT;
-	if (out_cap < 2)   return TAWC_ENAMETOOLONG;
+	const struct tawcroot_bind *b;
+	size_t pl = view_match(host, n, &b);
+	if (pl == 0) return TAWC_ENOENT;
+	while (pl < n && host[pl] == '/') pl++;
 
-	const struct tawcroot_bind *best_bind = 0;
-	size_t best_pl = 0;
-
-	if (tawcroot_host_path_under(host, n, tawcroot_rootfs_host_path,
-	                      tawcroot_rootfs_host_path_len))
-		best_pl = tawcroot_rootfs_host_path_len;
-
-	for (size_t bi = 0; bi < tawcroot_n_binds; bi++) {
-		const struct tawcroot_bind *b = &tawcroot_binds[bi];
-		if (!b->active || b->src_len == 0) continue;
-		if (!tawcroot_host_path_under(host, n, b->src, b->src_len))
-			continue;
-		if (b->src_len > best_pl) {
-			best_bind = b;
-			best_pl = b->src_len;
-		}
-	}
-
-	if (best_bind)
-		return write_guest_abs_suffix(out, out_cap, host,
-		                              best_pl, n,
-		                              best_bind->dst, best_bind->dst_len);
-	if (best_pl > 0)
-		return write_guest_abs_suffix(out, out_cap, host,
-		                              best_pl, n, 0, 0);
-	return TAWC_ENOENT;
+	const char *dst = b ? b->dst : "";
+	size_t dl = b ? b->dst_len : 0;
+	size_t rl = n - pl;
+	int    sep = dl && rl;
+	size_t len = 1 + dl + (size_t)sep + rl;
+	if (len >= out_cap) return TAWC_ENAMETOOLONG;
+	size_t off = 0;
+	out[off++] = '/';
+	for (size_t i = 0; i < dl; i++) out[off++] = dst[i];
+	if (sep) out[off++] = '/';
+	for (size_t i = pl; i < n; i++) out[off++] = host[i];
+	out[off] = 0;
+	return (long)off;
 }
 
 int tawcroot_host_path_in_ro_bind(const char *host, size_t n)
 {
-	if (!host || n == 0) return 0;
-
-	/* Same longest-prefix walk as tawcroot_host_path_to_guest_abs so
-	 * the two can't disagree about which bind (or the rootfs) owns a
-	 * host path — an RW bind nested under an RO bind src stays
-	 * writable here exactly like it does in translation. */
-	int    best_ro = 0;
-	size_t best_pl = 0;
-
-	if (tawcroot_host_path_under(host, n, tawcroot_rootfs_host_path,
-	                      tawcroot_rootfs_host_path_len)) {
-		best_pl = tawcroot_rootfs_host_path_len;
-		best_ro = tawcroot_root_ro;
-	}
-	for (size_t bi = 0; bi < tawcroot_n_binds; bi++) {
-		const struct tawcroot_bind *b = &tawcroot_binds[bi];
-		if (!b->active || b->src_len == 0) continue;
-		if (!tawcroot_host_path_under(host, n, b->src, b->src_len)) continue;
-		if (b->src_len > best_pl) {
-			best_pl = b->src_len;
-			best_ro = b->read_only;
-		}
-	}
-	return best_ro;
+	const struct tawcroot_bind *b;
+	if (!host || view_match(host, n, &b) == 0) return 0;
+	return b ? b->read_only : tawcroot_root_ro;
 }
 
 long tawcroot_fd_to_guest_abs(int fd, char *out, size_t out_cap)

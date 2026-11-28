@@ -557,6 +557,49 @@ test(hosted_readlink_proc_fd_link_returns_guest_path)
  * reading bash's exe link got "/usr/bin/ls"). Simulated here with a
  * forked child (same kernel exe as us) and tawcroot_self_host_path set
  * to our real exe. */
+/* A bind of host "/" (`-b /:/host`): every host→guest conversion must
+ * keep the separator after the dst — getcwd, relative paths through the
+ * cwd, and fd readlinks. */
+test(hosted_bind_of_host_root_reverse_translates)
+{
+	th_view v;
+	th_setup(&v, "proc-hostroot");
+	test_int_eq(tawcroot_path_add_bind("/", "/host", 0), 0);
+	test_int_eq(tawcroot_path_add_bind("/proc", "/proc", 0), 0);
+
+	test_int_eq(th_sys(TAWC_SYS_chdir, "/host/etc", 0, 0, 0, 0, 0), 0);
+	char buf[256] = {0};
+	long n = th_sys(TAWC_SYS_getcwd, buf, sizeof buf, 0, 0, 0, 0);
+	test_str_eq(buf, "/host/etc");
+	test_int_eq(n, (long)strlen("/host/etc") + 1);
+
+	/* Relative resolution goes through the same reverse translation. */
+	long fd = th_sys(TAWC_SYS_openat, AT_FDCWD, ".",
+			 O_PATH | O_DIRECTORY | O_CLOEXEC, 0, 0, 0);
+	test_true(fd >= 0);
+	char link[64];
+	snprintf(link, sizeof link, "/proc/self/fd/%ld", fd);
+	memset(buf, 0, sizeof buf);
+	n = th_sys(TAWC_SYS_readlinkat, AT_FDCWD, link, buf,
+		   sizeof buf - 1, 0, 0);
+	test_str_eq(buf, "/host/etc");
+	test_int_eq(close((int)fd), 0);
+
+	/* The rootfs itself sits under the "/" bind src but wins by the
+	 * longer prefix. */
+	fd = th_sys(TAWC_SYS_openat, AT_FDCWD, "/etc/sub",
+		    O_PATH | O_DIRECTORY | O_CLOEXEC, 0, 0, 0);
+	test_true(fd >= 0);
+	snprintf(link, sizeof link, "/proc/self/fd/%ld", fd);
+	memset(buf, 0, sizeof buf);
+	n = th_sys(TAWC_SYS_readlinkat, AT_FDCWD, link, buf,
+		   sizeof buf - 1, 0, 0);
+	test_str_eq(buf, "/etc/sub");
+	test_int_eq(close((int)fd), 0);
+
+	th_teardown(&v);
+}
+
 test(hosted_readlink_other_process_exe_not_substituted)
 {
 	th_view v;

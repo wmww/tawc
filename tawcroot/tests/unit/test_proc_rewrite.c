@@ -1,21 +1,8 @@
-/* Unit tests for the /proc/self/maps reverse-translator
- * (tawcroot/src/proc_rewrite.c).
- *
- * The rewriter is pure with respect to the OS: the caller passes a
- * tawcroot_proc_rewrite_ctx with the rootfs host prefix and bind table.
- * The handler-side glue (read the kernel file, write a memfd) is in
- * syscalls_fs.c and out of scope here. These tests exercise:
- *
- *   - Single-path reverse-translation: rootfs prefix, bind src,
- *     longest-prefix-match across overlapping binds, component-boundary
- *     correctness (sibling sharing prefix bytes must not match), and
- *     output-buffer overflow.
- *   - Whole-file maps rewrite: typical line, bracketed pseudo-paths
- *     pass through, anonymous (empty path) lines pass through, multi-
- *     line inputs, the "(deleted)" trailing tag is preserved, output
- *     buffer too small returns -ENOSPC, and a partial trailing line
- *     (no '\n') is emitted as-is.
- */
+/* Unit tests for host→guest reverse translation
+ * (tawcroot_host_path_to_guest_abs / tawcroot_host_path_in_ro_bind,
+ * path.c) and the /proc/self/maps rewriter built on it
+ * (proc_rewrite.c). Both read only the view globals, which these tests
+ * point at fake host paths — no files are touched. */
 
 #include <cleat/test.h>
 #include <stddef.h>
@@ -24,110 +11,126 @@
 #include "path.h"
 #include "proc_rewrite.h"
 
-/* --- helpers ----------------------------------------------------- */
+struct fake_bind {
+	const char *src, *dst;
+	int ro;
+};
 
-/* Populate a tawcroot_bind for a reverse-translation test. The orchestration
- * tests use mk_bind() with empty src; we need src filled in here. */
-static void mk_bind_full(struct tawcroot_bind *b,
-			 const char *src, const char *dst)
+static void view_reset(int *unused)
 {
-	size_t sn = strlen(src);
-	size_t dn = strlen(dst);
-	memcpy(b->src, src, sn + 1);
-	memcpy(b->dst, dst, dn + 1);
-	b->src_len = sn;
-	b->dst_len = dn;
-	b->src_fd  = 0;
-	b->active  = 1;
+	(void)unused;
+	memset(tawcroot_binds, 0, sizeof tawcroot_binds);
+	tawcroot_n_binds = 0;
+	tawcroot_rootfs_host_path[0] = 0;
+	tawcroot_rootfs_host_path_len = 0;
+	tawcroot_root_ro = 0;
 }
 
-/* --- single-path reverse-translation ----------------------------- */
-
-test(rev_rootfs_prefix_strips)
+static int fake_view(const char *root, int root_ro,
+		     const struct fake_bind *binds)
 {
-	tawcroot_proc_rewrite_ctx ctx = {
-		.rootfs_host_path     = "/data/rootfs",
-		.rootfs_host_path_len = 12,
-		.binds                = nullptr,
-		.n_binds              = 0,
+	view_reset(0);
+	strcpy(tawcroot_rootfs_host_path, root);
+	tawcroot_rootfs_host_path_len = strlen(root);
+	tawcroot_root_ro = root_ro;
+	for (; binds && binds->src; binds++) {
+		struct tawcroot_bind *b = &tawcroot_binds[tawcroot_n_binds++];
+		strcpy(b->src, binds->src);
+		strcpy(b->dst, binds->dst);
+		b->src_len   = strlen(binds->src);
+		b->dst_len   = strlen(binds->dst);
+		b->read_only = binds->ro;
+		b->active    = 1;
+	}
+	return 0;
+}
+
+/* The view lives until the end of the enclosing scope; the cleanup
+ * resets it even when an assertion bails out early, so a failure can't
+ * leak into the hosted tests (they assert a clean view at setup). */
+#define FAKE_VIEW(root, ro, binds) \
+	__attribute__((cleanup(view_reset))) int view_guard_ = \
+		fake_view((root), (ro), (binds)); \
+	(void)view_guard_
+
+static const struct fake_bind B_SYSTEM[]  = { { "/system_real", "system", 0 }, { 0 } };
+static const struct fake_bind B_NESTED[]  = { { "/host/a", "alpha", 0 }, { "/host/a/b", "beta", 0 }, { 0 } };
+static const struct fake_bind B_INSIDE[]  = { { "/data/rootfs/lib", "lib-bound", 0 }, { 0 } };
+static const struct fake_bind B_HOSTROOT[] = { { "/", "host", 0 }, { 0 } };
+static const struct fake_bind B_ANCESTOR[] = { { "/data", "hostdata", 0 }, { 0 } };
+static const struct fake_bind B_RO[] = {
+	{ "/ro", "ro", 1 }, { "/ro/rw", "ro/rw", 0 }, { 0 },
+};
+
+test(reverse_translate_table)
+{
+	static const struct {
+		const char *root;
+		const struct fake_bind *binds;
+		const char *host;
+		const char *want;   /* NULL: -ENOENT */
+	} T[] = {
+		{ "/data/rootfs", 0, "/data/rootfs/usr/lib/libfoo.so", "/usr/lib/libfoo.so" },
+		{ "/data/rootfs", 0, "/data/rootfs",       "/" },
+		{ "/data/rootfs", 0, "/data/rootfs/",      "/" },
+		{ "/data/rootfs", 0, "/data/rootfs-evil/foo", 0 },
+		{ "/data/rootfs", 0, "/usr/lib/libtawcroot.so", 0 },
+		/* `-r /`: the "/" prefix covers every absolute path. */
+		{ "/", 0, "/tmp/x", "/tmp/x" },
+		{ "/", 0, "/",      "/" },
+		{ "/data/rootfs", B_SYSTEM, "/system_real/lib/libc.so", "/system/lib/libc.so" },
+		{ "/data/rootfs", B_SYSTEM, "/system_real",             "/system" },
+		{ "/data/rootfs", B_SYSTEM, "/system_real_x/foo",       0 },
+		{ "/data/rootfs", B_NESTED, "/host/a/b/c", "/beta/c" },
+		{ "/data/rootfs", B_NESTED, "/host/a/c",   "/alpha/c" },
+		{ "/data/rootfs", B_INSIDE, "/data/rootfs/lib/libc.so", "/lib-bound/libc.so" },
+		/* A bind of host "/" keeps the separator after its dst. */
+		{ "/data/rootfs", B_HOSTROOT, "/etc/passwd", "/host/etc/passwd" },
+		{ "/data/rootfs", B_HOSTROOT, "/",           "/host" },
+		/* A bind src that is an ancestor of the rootfs loses to the
+		 * longer rootfs prefix, as in forward translation. */
+		{ "/data/rootfs", B_HOSTROOT, "/data/rootfs/usr/lib/libc.so", "/usr/lib/libc.so" },
+		{ "/data/rootfs", B_ANCESTOR, "/data/rootfs/etc",  "/etc" },
+		{ "/data/rootfs", B_ANCESTOR, "/data/other",       "/hostdata/other" },
 	};
+	for (size_t i = 0; i < sizeof T / sizeof T[0]; i++) {
+		FAKE_VIEW(T[i].root, 0, T[i].binds);
+		char out[64];
+		long n = tawcroot_host_path_to_guest_abs(
+			T[i].host, strlen(T[i].host), out, sizeof out);
+		if (!T[i].want) {
+			test_int_eq(n, -2);
+			continue;
+		}
+		test_str_eq(out, T[i].want);
+		test_int_eq(n, (long)strlen(T[i].want));
+	}
+}
+
+test(reverse_translate_overflow_is_enametoolong)
+{
+	FAKE_VIEW("/data/rootfs", 0, 0);
 	const char in[] = "/data/rootfs/usr/lib/libfoo.so";
-	char out[256];
-	long n = tawcroot_proc_reverse_translate_path(
-		&ctx, in, strlen(in), out, sizeof out);
-	test_int_eq(n, (long)strlen("/usr/lib/libfoo.so"));
-	test_str_eq(out, "/usr/lib/libfoo.so");
+	char small[8];
+	test_int_eq(tawcroot_host_path_to_guest_abs(in, strlen(in), small,
+						    sizeof small), -36);
+	/* Exact fit: "/usr" + NUL. */
+	char fit[5];
+	test_int_eq(tawcroot_host_path_to_guest_abs("/data/rootfs/usr", 16,
+						    fit, sizeof fit), 4);
+	test_str_eq(fit, "/usr");
 }
 
-test(rev_rootfs_exact_match_is_root)
+test(host_path_in_ro_bind_longest_prefix)
 {
-	tawcroot_proc_rewrite_ctx ctx = {
-		.rootfs_host_path     = "/data/rootfs",
-		.rootfs_host_path_len = 12,
-		.binds                = nullptr,
-		.n_binds              = 0,
-	};
-	const char in[] = "/data/rootfs";
-	char out[16];
-	long n = tawcroot_proc_reverse_translate_path(
-		&ctx, in, strlen(in), out, sizeof out);
-	test_int_eq(n, 1);
-	test_str_eq(out, "/");
-}
-
-test(rev_rootfs_with_trailing_slash_is_root)
-{
-	tawcroot_proc_rewrite_ctx ctx = {
-		.rootfs_host_path     = "/data/rootfs",
-		.rootfs_host_path_len = 12,
-		.binds                = nullptr,
-		.n_binds              = 0,
-	};
-	const char in[] = "/data/rootfs/";
-	char out[16];
-	long n = tawcroot_proc_reverse_translate_path(
-		&ctx, in, strlen(in), out, sizeof out);
-	test_int_eq(n, 1);
-	test_str_eq(out, "/");
-}
-
-test(rev_rootfs_sibling_prefix_does_not_match)
-{
-	/* "<rootfs>-evil/foo" byte-matches the rootfs prefix but is NOT
-	 * inside the view — the byte after the prefix is '-', not '/' or
-	 * end-of-string. The component-boundary check must reject. */
-	tawcroot_proc_rewrite_ctx ctx = {
-		.rootfs_host_path     = "/data/rootfs",
-		.rootfs_host_path_len = 12,
-		.binds                = nullptr,
-		.n_binds              = 0,
-	};
-	const char in[] = "/data/rootfs-evil/foo";
-	char out[64];
-	long n = tawcroot_proc_reverse_translate_path(
-		&ctx, in, strlen(in), out, sizeof out);
-	test_int_eq(n, -2);  /* -ENOENT */
-}
-
-test(rev_rootfs_slash_covers_everything)
-{
-	/* `tawcroot -r /`: the rootfs prefix is "/" itself, so the byte
-	 * after it is never '/' — the boundary check must still match. */
-	tawcroot_proc_rewrite_ctx ctx = {
-		.rootfs_host_path     = "/",
-		.rootfs_host_path_len = 1,
-		.binds                = nullptr,
-		.n_binds              = 0,
-	};
-	char out[64];
-	long n = tawcroot_proc_reverse_translate_path(
-		&ctx, "/tmp/x", 6, out, sizeof out);
-	test_int_eq(n, 6);
-	test_str_eq(out, "/tmp/x");
-	n = tawcroot_proc_reverse_translate_path(&ctx, "/", 1, out,
-						 sizeof out);
-	test_int_eq(n, 1);
-	test_str_eq(out, "/");
+	FAKE_VIEW("/data/rootfs", 0, B_RO);
+	test_true(tawcroot_host_path_in_ro_bind("/ro/x", 5));
+	test_false(tawcroot_host_path_in_ro_bind("/ro/rw/x", 8));
+	test_false(tawcroot_host_path_in_ro_bind("/data/rootfs/x", 14));
+	test_false(tawcroot_host_path_in_ro_bind("/elsewhere", 10));
+	tawcroot_root_ro = 1;
+	test_true(tawcroot_host_path_in_ro_bind("/data/rootfs/x", 14));
+	test_false(tawcroot_host_path_in_ro_bind("/ro/rw", 6));
 }
 
 test(host_path_under_boundaries)
@@ -141,315 +144,74 @@ test(host_path_under_boundaries)
 	test_false(tawcroot_host_path_under("/tmp", 4, "", 0));
 }
 
-test(rev_no_match_returns_enoent)
-{
-	tawcroot_proc_rewrite_ctx ctx = {
-		.rootfs_host_path     = "/data/rootfs",
-		.rootfs_host_path_len = 12,
-		.binds                = nullptr,
-		.n_binds              = 0,
-	};
-	const char in[] = "/usr/lib/libtawcroot.so";
-	char out[64];
-	long n = tawcroot_proc_reverse_translate_path(
-		&ctx, in, strlen(in), out, sizeof out);
-	test_int_eq(n, -2);
-}
-
-test(rev_bind_src_match)
-{
-	struct tawcroot_bind binds[1];
-	mk_bind_full(&binds[0], "/system_real", "system");
-	tawcroot_proc_rewrite_ctx ctx = {
-		.rootfs_host_path     = "/data/rootfs",
-		.rootfs_host_path_len = 12,
-		.binds                = binds,
-		.n_binds              = 1,
-	};
-	const char in[] = "/system_real/lib/libc.so";
-	char out[64];
-	long n = tawcroot_proc_reverse_translate_path(
-		&ctx, in, strlen(in), out, sizeof out);
-	test_int_eq(n, (long)strlen("/system/lib/libc.so"));
-	test_str_eq(out, "/system/lib/libc.so");
-}
-
-test(rev_bind_longest_prefix_wins)
-{
-	struct tawcroot_bind binds[2];
-	mk_bind_full(&binds[0], "/host/a",   "alpha");
-	mk_bind_full(&binds[1], "/host/a/b", "beta");
-	tawcroot_proc_rewrite_ctx ctx = {
-		.rootfs_host_path     = "/data/rootfs",
-		.rootfs_host_path_len = 12,
-		.binds                = binds,
-		.n_binds              = 2,
-	};
-	const char in[] = "/host/a/b/c";
-	char out[64];
-	long n = tawcroot_proc_reverse_translate_path(
-		&ctx, in, strlen(in), out, sizeof out);
-	test_int_eq(n, (long)strlen("/beta/c"));
-	test_str_eq(out, "/beta/c");
-}
-
-test(rev_bind_sibling_prefix_does_not_match)
-{
-	/* "/system_ext/foo" must not match a bind src "/system". */
-	struct tawcroot_bind binds[1];
-	mk_bind_full(&binds[0], "/system", "system");
-	tawcroot_proc_rewrite_ctx ctx = {
-		.rootfs_host_path     = "/data/rootfs",
-		.rootfs_host_path_len = 12,
-		.binds                = binds,
-		.n_binds              = 1,
-	};
-	const char in[] = "/system_ext/foo";
-	char out[64];
-	long n = tawcroot_proc_reverse_translate_path(
-		&ctx, in, strlen(in), out, sizeof out);
-	test_int_eq(n, -2);
-}
-
-test(rev_bind_outranks_rootfs)
-{
-	/* Bind src "/data/rootfs/lib" sits inside the rootfs prefix. The
-	 * mapping points there. Bind takes precedence (matches first
-	 * because it's the longer prefix anyway, and conceptually because
-	 * binds are authoritative). */
-	struct tawcroot_bind binds[1];
-	mk_bind_full(&binds[0], "/data/rootfs/lib", "lib-bound");
-	tawcroot_proc_rewrite_ctx ctx = {
-		.rootfs_host_path     = "/data/rootfs",
-		.rootfs_host_path_len = 12,
-		.binds                = binds,
-		.n_binds              = 1,
-	};
-	const char in[] = "/data/rootfs/lib/libc.so";
-	char out[64];
-	long n = tawcroot_proc_reverse_translate_path(
-		&ctx, in, strlen(in), out, sizeof out);
-	test_int_eq(n, (long)strlen("/lib-bound/libc.so"));
-	test_str_eq(out, "/lib-bound/libc.so");
-}
-
-test(rev_output_overflow_returns_nametoolong)
-{
-	tawcroot_proc_rewrite_ctx ctx = {
-		.rootfs_host_path     = "/data/rootfs",
-		.rootfs_host_path_len = 12,
-		.binds                = nullptr,
-		.n_binds              = 0,
-	};
-	const char in[] = "/data/rootfs/usr/lib/libfoo.so";
-	char small[8];
-	long n = tawcroot_proc_reverse_translate_path(
-		&ctx, in, strlen(in), small, sizeof small);
-	test_int_eq(n, -36);  /* -ENAMETOOLONG */
-}
-
 /* --- whole-file maps rewrite ------------------------------------- */
 
-test(maps_rewrites_rootfs_path_in_typical_line)
+test(maps_rewrite_table)
 {
-	tawcroot_proc_rewrite_ctx ctx = {
-		.rootfs_host_path     = "/data/rootfs",
-		.rootfs_host_path_len = 12,
-		.binds                = nullptr,
-		.n_binds              = 0,
+	static const struct {
+		const char *root;
+		const struct fake_bind *binds;
+		const char *in, *want;   /* want NULL: verbatim */
+	} T[] = {
+		{ "/data/rootfs", 0,
+		  "7f1234567000-7f1234589000 r-xp 00000000 08:01 1234567 /data/rootfs/usr/lib/libfoo.so\n",
+		  "7f1234567000-7f1234589000 r-xp 00000000 08:01 1234567 /usr/lib/libfoo.so\n" },
+		{ "/data/rootfs", 0,
+		  "7ffd00000000-7ffd00021000 rw-p 00000000 00:00 0 [stack]\n"
+		  "7ffd00023000-7ffd00024000 r-xp 00000000 00:00 0 [vdso]\n", 0 },
+		/* Anonymous mapping: empty path field. */
+		{ "/data/rootfs", 0, "7f0000000000-7f0000010000 rw-p 00000000 00:00 0 \n", 0 },
+		{ "/data/rootfs", 0,
+		  "7f1234567000-7f1234589000 r--p 00000000 08:01 999 /data/rootfs/tmp/scratch (deleted)\n",
+		  "7f1234567000-7f1234589000 r--p 00000000 08:01 999 /tmp/scratch (deleted)\n" },
+		/* " (" inside the host prefix is not the tag. */
+		{ "/data/app (1)/rootfs", 0,
+		  "a000-b000 r-xp 00000000 08:01 1 /data/app (1)/rootfs/usr/lib/libfoo.so\n"
+		  "c000-d000 r--p 00000000 08:01 2 /data/app (1)/rootfs/tmp/scratch (deleted)\n",
+		  "a000-b000 r-xp 00000000 08:01 1 /usr/lib/libfoo.so\n"
+		  "c000-d000 r--p 00000000 08:01 2 /tmp/scratch (deleted)\n" },
+		{ "/data/rootfs", 0,
+		  "a000-b000 r--p 00000000 08:01 3 /data/rootfs/x (y)/z (deleted)\n",
+		  "a000-b000 r--p 00000000 08:01 3 /x (y)/z (deleted)\n" },
+		/* Outside the view: verbatim, line kept. */
+		{ "/data/rootfs", 0,
+		  "7f0000000000-7f0000020000 r-xp 00000000 08:01 1 /usr/lib/libtawcroot.so\n", 0 },
+		{ "/data/rootfs", B_SYSTEM,
+		  "a000-b000 r-xp 00000000 00:00 1 /data/rootfs/usr/lib/libc.so\n"
+		  "c000-d000 r--p 00000000 00:00 0 [heap]\n"
+		  "e000-f000 r-xp 00000000 00:00 2 /system_real/lib/libdl.so\n",
+		  "a000-b000 r-xp 00000000 00:00 1 /usr/lib/libc.so\n"
+		  "c000-d000 r--p 00000000 00:00 0 [heap]\n"
+		  "e000-f000 r-xp 00000000 00:00 2 /system/lib/libdl.so\n" },
+		/* Final line without '\n'. */
+		{ "/data/rootfs", 0,
+		  "a000-b000 r--p 00000000 00:00 0 [heap]\n"
+		  "c000-d000 r-xp 00000000 00:00 1 /data/rootfs/usr/bin/sh",
+		  "a000-b000 r--p 00000000 00:00 0 [heap]\n"
+		  "c000-d000 r-xp 00000000 00:00 1 /usr/bin/sh" },
+		/* Same precedence as an fd readlink of the same file. */
+		{ "/data/rootfs", B_ANCESTOR,
+		  "a000-b000 r-xp 00000000 00:00 1 /data/rootfs/usr/lib/libc.so.6\n",
+		  "a000-b000 r-xp 00000000 00:00 1 /usr/lib/libc.so.6\n" },
 	};
-	const char in[] =
-		"7f1234567000-7f1234589000 r-xp 00000000 08:01 1234567 /data/rootfs/usr/lib/libfoo.so\n";
-	char out[256];
-	long n = tawcroot_proc_maps_rewrite(&ctx, in, strlen(in),
-					    out, sizeof out);
-	test_int_eq(n > 0, 1);
-	out[n] = 0;
-	test_str_eq(out,
-		"7f1234567000-7f1234589000 r-xp 00000000 08:01 1234567 /usr/lib/libfoo.so\n");
-}
-
-test(maps_passes_bracketed_paths_through)
-{
-	tawcroot_proc_rewrite_ctx ctx = {
-		.rootfs_host_path     = "/data/rootfs",
-		.rootfs_host_path_len = 12,
-		.binds                = nullptr,
-		.n_binds              = 0,
-	};
-	const char in[] =
-		"7ffd00000000-7ffd00021000 rw-p 00000000 00:00 0 [stack]\n"
-		"7ffd00021000-7ffd00023000 r--p 00000000 00:00 0 [vvar]\n"
-		"7ffd00023000-7ffd00024000 r-xp 00000000 00:00 0 [vdso]\n";
-	char out[512];
-	long n = tawcroot_proc_maps_rewrite(&ctx, in, strlen(in),
-					    out, sizeof out);
-	test_int_eq(n, (long)strlen(in));
-	out[n] = 0;
-	test_str_eq(out, in);
-}
-
-test(maps_passes_anonymous_lines_through)
-{
-	tawcroot_proc_rewrite_ctx ctx = {
-		.rootfs_host_path     = "/data/rootfs",
-		.rootfs_host_path_len = 12,
-		.binds                = nullptr,
-		.n_binds              = 0,
-	};
-	/* Anonymous mapping: empty path field after the inode. */
-	const char in[] =
-		"7f0000000000-7f0000010000 rw-p 00000000 00:00 0 \n";
-	char out[256];
-	long n = tawcroot_proc_maps_rewrite(&ctx, in, strlen(in),
-					    out, sizeof out);
-	test_int_eq(n, (long)strlen(in));
-	out[n] = 0;
-	test_str_eq(out, in);
-}
-
-test(maps_preserves_deleted_tag)
-{
-	tawcroot_proc_rewrite_ctx ctx = {
-		.rootfs_host_path     = "/data/rootfs",
-		.rootfs_host_path_len = 12,
-		.binds                = nullptr,
-		.n_binds              = 0,
-	};
-	const char in[] =
-		"7f1234567000-7f1234589000 r--p 00000000 08:01 999 /data/rootfs/tmp/scratch (deleted)\n";
-	char out[256];
-	long n = tawcroot_proc_maps_rewrite(&ctx, in, strlen(in),
-					    out, sizeof out);
-	test_int_eq(n > 0, 1);
-	out[n] = 0;
-	test_str_eq(out,
-		"7f1234567000-7f1234589000 r--p 00000000 08:01 999 /tmp/scratch (deleted)\n");
-}
-
-test(maps_host_prefix_containing_paren_space_still_translates)
-{
-	/* A rootfs host prefix containing " (" used to trip the tag-split
-	 * (it split at the FIRST " ("), leaking the host path verbatim.
-	 * The tag is now matched as the literal " (deleted)" suffix. */
-	tawcroot_proc_rewrite_ctx ctx = {
-		.rootfs_host_path     = "/data/app (1)/rootfs",
-		.rootfs_host_path_len = 20,
-		.binds                = nullptr,
-		.n_binds              = 0,
-	};
-	const char in[] =
-		"a000-b000 r-xp 00000000 08:01 1 /data/app (1)/rootfs/usr/lib/libfoo.so\n"
-		"c000-d000 r--p 00000000 08:01 2 /data/app (1)/rootfs/tmp/scratch (deleted)\n";
-	char out[512];
-	long n = tawcroot_proc_maps_rewrite(&ctx, in, strlen(in),
-					    out, sizeof out);
-	test_int_eq(n > 0, 1);
-	out[n] = 0;
-	test_str_eq(out,
-		"a000-b000 r-xp 00000000 08:01 1 /usr/lib/libfoo.so\n"
-		"c000-d000 r--p 00000000 08:01 2 /tmp/scratch (deleted)\n");
-}
-
-test(maps_deleted_tag_split_only_at_literal_suffix)
-{
-	/* " (" mid-path is path content, not a tag; only a trailing
-	 * " (deleted)" is split off. */
-	tawcroot_proc_rewrite_ctx ctx = {
-		.rootfs_host_path     = "/data/rootfs",
-		.rootfs_host_path_len = 12,
-		.binds                = nullptr,
-		.n_binds              = 0,
-	};
-	const char in[] =
-		"a000-b000 r--p 00000000 08:01 3 /data/rootfs/x (y)/z (deleted)\n";
-	char out[256];
-	long n = tawcroot_proc_maps_rewrite(&ctx, in, strlen(in),
-					    out, sizeof out);
-	test_int_eq(n > 0, 1);
-	out[n] = 0;
-	test_str_eq(out,
-		"a000-b000 r--p 00000000 08:01 3 /x (y)/z (deleted)\n");
-}
-
-test(maps_passes_unmapped_host_paths_through)
-{
-	/* Paths outside the rootfs and any bind src have no guest-visible
-	 * counterpart; emit them verbatim rather than dropping the line. */
-	tawcroot_proc_rewrite_ctx ctx = {
-		.rootfs_host_path     = "/data/rootfs",
-		.rootfs_host_path_len = 12,
-		.binds                = nullptr,
-		.n_binds              = 0,
-	};
-	const char in[] =
-		"7f0000000000-7f0000020000 r-xp 00000000 08:01 1 /usr/lib/libtawcroot.so\n";
-	char out[256];
-	long n = tawcroot_proc_maps_rewrite(&ctx, in, strlen(in),
-					    out, sizeof out);
-	test_int_eq(n, (long)strlen(in));
-	out[n] = 0;
-	test_str_eq(out, in);
-}
-
-test(maps_rewrites_each_line_independently)
-{
-	struct tawcroot_bind binds[1];
-	mk_bind_full(&binds[0], "/system_real", "system");
-	tawcroot_proc_rewrite_ctx ctx = {
-		.rootfs_host_path     = "/data/rootfs",
-		.rootfs_host_path_len = 12,
-		.binds                = binds,
-		.n_binds              = 1,
-	};
-	const char in[] =
-		"a000-b000 r-xp 00000000 00:00 1 /data/rootfs/usr/lib/libc.so\n"
-		"c000-d000 r--p 00000000 00:00 0 [heap]\n"
-		"e000-f000 r-xp 00000000 00:00 2 /system_real/lib/libdl.so\n";
-	char out[512];
-	long n = tawcroot_proc_maps_rewrite(&ctx, in, strlen(in),
-					    out, sizeof out);
-	test_int_eq(n > 0, 1);
-	out[n] = 0;
-	test_str_eq(out,
-		"a000-b000 r-xp 00000000 00:00 1 /usr/lib/libc.so\n"
-		"c000-d000 r--p 00000000 00:00 0 [heap]\n"
-		"e000-f000 r-xp 00000000 00:00 2 /system/lib/libdl.so\n");
-}
-
-test(maps_partial_trailing_line_still_rewritten)
-{
-	tawcroot_proc_rewrite_ctx ctx = {
-		.rootfs_host_path     = "/data/rootfs",
-		.rootfs_host_path_len = 12,
-		.binds                = nullptr,
-		.n_binds              = 0,
-	};
-	const char in[] =
-		"a000-b000 r--p 00000000 00:00 0 [heap]\n"
-		"c000-d000 r-xp 00000000 00:00 1 /data/rootfs/usr/bin/sh";  /* no \n */
-	char out[256];
-	long n = tawcroot_proc_maps_rewrite(&ctx, in, strlen(in),
-					    out, sizeof out);
-	test_int_eq(n > 0, 1);
-	out[n] = 0;
-	test_str_eq(out,
-		"a000-b000 r--p 00000000 00:00 0 [heap]\n"
-		"c000-d000 r-xp 00000000 00:00 1 /usr/bin/sh");
+	for (size_t i = 0; i < sizeof T / sizeof T[0]; i++) {
+		FAKE_VIEW(T[i].root, 0, T[i].binds);
+		const char *want = T[i].want ? T[i].want : T[i].in;
+		char out[512];
+		long n = tawcroot_proc_maps_rewrite(T[i].in, strlen(T[i].in),
+						    out, sizeof out);
+		test_int_eq(n, (long)strlen(want));
+		out[n] = 0;
+		test_str_eq(out, want);
+	}
 }
 
 test(maps_output_too_small_returns_nospc)
 {
-	tawcroot_proc_rewrite_ctx ctx = {
-		.rootfs_host_path     = "/data/rootfs",
-		.rootfs_host_path_len = 12,
-		.binds                = nullptr,
-		.n_binds              = 0,
-	};
+	FAKE_VIEW("/data/rootfs", 0, 0);
 	const char in[] =
 		"7f1234567000-7f1234589000 r-xp 00000000 08:01 1234567 /data/rootfs/usr/lib/libfoo.so\n";
 	char small[16];
-	long n = tawcroot_proc_maps_rewrite(&ctx, in, strlen(in),
-					    small, sizeof small);
-	test_int_eq(n, -28);  /* -ENOSPC */
+	test_int_eq(tawcroot_proc_maps_rewrite(in, strlen(in), small,
+					       sizeof small), -28);
 }

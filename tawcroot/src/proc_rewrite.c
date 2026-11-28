@@ -1,103 +1,12 @@
-/* /proc/self/maps reverse-translator (pure).
- *
- * Lives in PROD_C_FOR_TESTS so the cleat unit-test orchestrator can
- * call into it directly under hosted glibc. No syscalls; the only
- * global state touched is the path_scratch pool (the per-line
- * translation buffer must not live on the handler stack). The caller
- * hands in a context with the rootfs/bind tables. The syscall-side
- * glue (open the kernel file, allocate buffers, write a memfd) lives
- * in syscalls_fs.c.
- *
- * Match policy mirrors `route_through_binds` in path_orchestrate.c:
- * longest prefix wins, with a component-boundary check on the byte
- * after the prefix so a sibling whose path happens to share the
- * prefix bytes (e.g. rootfs="/foo/rfs" vs. mapping path
- * "/foo/rfs-evil/x") doesn't match. Bind takes precedence over rootfs
- * because a bind is an authoritative replacement for that subtree.
- */
+/* /proc/self/maps rewriter: reverse-translates each mapping's path. */
 
 #include <stddef.h>
 #include "errno_neg.h"
 #include "io.h"
+#include "path.h"
 #include "path_scratch.h"
 #include "proc_rewrite.h"
 #include "tawc_string.h"
-
-/* Test whether `host_path[0..host_len)` starts with `prefix[0..pl)` and
- * the byte after the prefix is either past-the-end or '/'. Returns the
- * length of the prefix on match, 0 on no match. */
-static size_t match_host_prefix(const char *host_path, size_t host_len,
-				const char *prefix, size_t pl)
-{
-	return tawcroot_host_path_under(host_path, host_len, prefix, pl)
-		? pl : 0;
-}
-
-/* Build "/<dst>/<rest>" into `out`. `dst` and `rest` are bare (no
- * leading slashes). The separator slash is suppressed when either side
- * is empty so we don't emit "//" for the rootfs case (dst empty) or a
- * trailing "/" for an exact-bind-src match (rest empty). Returns bytes
- * written or -ENAMETOOLONG. */
-static long emit(char *out, size_t out_cap,
-		 const char *dst, size_t dst_len,
-		 const char *rest, size_t rest_len)
-{
-	int    need_sep = (dst_len > 0 && rest_len > 0);
-	size_t need     = 1 + dst_len + (need_sep ? 1 : 0) + rest_len;
-	if (need + 1 > out_cap) return TAWC_ENAMETOOLONG;
-
-	size_t off = 0;
-	out[off++] = '/';
-	for (size_t i = 0; i < dst_len; i++) out[off++] = dst[i];
-	if (need_sep) out[off++] = '/';
-	for (size_t i = 0; i < rest_len; i++) out[off++] = rest[i];
-	out[off] = 0;
-	return (long)off;
-}
-
-long tawcroot_proc_reverse_translate_path(
-	const tawcroot_proc_rewrite_ctx *ctx,
-	const char *host_path, size_t host_len,
-	char *out, size_t out_cap)
-{
-	if (!ctx || !host_path || !out || out_cap == 0) return TAWC_ENOENT;
-
-	/* Bind first, longest-prefix-match. Bind src paths are authoritative
-	 * replacements for that subtree of the guest view; if a host mapping
-	 * lives under a bind src, the guest sees it via the bind dst, not via
-	 * any rootfs-side passthrough. */
-	const struct tawcroot_bind *best = 0;
-	size_t                       best_pl = 0;
-	for (size_t i = 0; i < ctx->n_binds; i++) {
-		const struct tawcroot_bind *b = &ctx->binds[i];
-		if (!b->active) continue;
-		if (b->src_len == 0) continue;
-		size_t pl = match_host_prefix(host_path, host_len,
-		                              b->src, b->src_len);
-		if (pl == 0) continue;
-		if (!best || pl > best_pl) { best = b; best_pl = pl; }
-	}
-	if (best) {
-		size_t rest_off = best_pl;
-		while (rest_off < host_len && host_path[rest_off] == '/') rest_off++;
-		return emit(out, out_cap,
-			    best->dst, best->dst_len,
-			    host_path + rest_off, host_len - rest_off);
-	}
-
-	/* Rootfs prefix. */
-	size_t rpl = match_host_prefix(host_path, host_len,
-				       ctx->rootfs_host_path,
-				       ctx->rootfs_host_path_len);
-	if (rpl > 0) {
-		size_t rest_off = rpl;
-		while (rest_off < host_len && host_path[rest_off] == '/') rest_off++;
-		return emit(out, out_cap, "", 0,
-			    host_path + rest_off, host_len - rest_off);
-	}
-
-	return TAWC_ENOENT;
-}
 
 /* Find the start of the path field in a maps line.
  *
@@ -162,12 +71,10 @@ static long out_write(char *out, size_t out_cap, size_t *off,
 	return 0;
 }
 
-long tawcroot_proc_maps_rewrite(
-	const tawcroot_proc_rewrite_ctx *ctx,
-	const char *in, size_t in_len,
-	char *out, size_t out_cap)
+long tawcroot_proc_maps_rewrite(const char *in, size_t in_len,
+				char *out, size_t out_cap)
 {
-	if (!ctx || !in || !out) return TAWC_ENOSPC;
+	if (!in || !out) return TAWC_ENOSPC;
 
 	TAWCROOT_PATH_SCRATCH_AUTO(scratch);
 	char *xlated = scratch->buf[0];
@@ -202,9 +109,8 @@ long tawcroot_proc_maps_rewrite(
 			 * " (deleted)" tag, if any, is re-attached verbatim. */
 			size_t plen = split_deleted_tag(p, path_len);
 
-			long rl = tawcroot_proc_reverse_translate_path(
-				ctx, p, plen, xlated,
-				TAWCROOT_PATH_SCRATCH_SIZE);
+			long rl = tawcroot_host_path_to_guest_abs(
+				p, plen, xlated, TAWCROOT_PATH_SCRATCH_SIZE);
 			if (rl > 0) {
 				e = out_write(out, out_cap, &out_off,
 					      xlated, (size_t)rl);

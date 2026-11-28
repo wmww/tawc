@@ -464,13 +464,6 @@ static long open_proc_maps_shadow(void)
 	if (in_len < 0) return in_len;
 	char *in_buf = (char *)(uintptr_t)in_region;
 
-	tawcroot_proc_rewrite_ctx ctx = {
-		.rootfs_host_path     = tawcroot_rootfs_host_path,
-		.rootfs_host_path_len = tawcroot_rootfs_host_path_len,
-		.binds                = tawcroot_binds,
-		.n_binds              = tawcroot_n_binds,
-	};
-
 	/* Output: reverse-translation can lengthen lines (a bind dst
 	 * longer than its src), so size above the input by half again plus
 	 * a megabyte and grow-retry on ENOSPC. */
@@ -483,7 +476,7 @@ static long open_proc_maps_shadow(void)
 	long out_len;
 	for (;;) {
 		out_len = tawcroot_proc_maps_rewrite(
-			&ctx, in_buf, (size_t)in_len,
+			in_buf, (size_t)in_len,
 			(char *)(uintptr_t)out_region, out_cap);
 		if (out_len != TAWC_ENOSPC) break;
 		if (out_cap >= MAPS_BUF_MAX) break;  /* ceiling */
