@@ -419,9 +419,13 @@ kernel exe is the same file (`ls` reading bash's link must not get
 `execve("/proc/self/exe", ...)` is substituted the same way before the
 probe, so the guest re-execs its own binary rather than libtawcroot.so
 (busybox's standalone shell runs most applets like this; guarded by
-`prod_rootfs_execve_proc_self_exe_is_self`). Only readlink and exec are
-substituted: `open`/`stat` of `/proc/self/exe` still reach
-libtawcroot.so. chroot doesn't change the stash, as on Linux.
+`prod_rootfs_execve_proc_self_exe_is_self`). Everything else that
+follows our exe link through the `/proc` bind (open, stat, access, any
+spelling) is rewritten to the stash by `tawcroot_path_translate`
+(§"`/proc` magic-link containment"), so self-reading programs read
+their own binary; lstat still sees the kernel's link
+(`hosted_open_stat_proc_self_exe_is_guest_binary`). chroot doesn't
+change the stash, as on Linux.
 
 ### `/proc/<pid>/fd/<n>` reverse translation
 
@@ -453,12 +457,13 @@ path. `readlink("/proc/self/cwd")` uses the same function
 `map_files/<n>` to host inodes. An ordinary `open()` through that bind
 would land anywhere on the host. `tawcroot_path_translate` handles
 routes into a `/proc` bind whose suffix matches
-`(self|thread-self|<pid>)/(task/<tid>/)?(fd/<n>|map_files/<n>|cwd|root)`
+`(self|thread-self|<pid>)/(task/<tid>/)?(fd/<n>|map_files/<n>|cwd|root|exe)`
 (`tawcroot_proc_magic_link_classify`, proc_shadow.c):
 
 - **Own `root` is rewritten:** `/proc/self/root/X` is re-translated as
   `/X` in the current view — kernel-faithful for a chrooted process,
-  composes with emulated chroot.
+  composes with emulated chroot. Own `exe` is likewise rewritten to the
+  stashed guest exe path (§"`/proc/self/exe`").
 - **Resolving through any other link is re-translated:** readlink
   exactly the link, join the remainder, reverse-translate, and translate
   that guest path again, so a guest `..` symlink behind

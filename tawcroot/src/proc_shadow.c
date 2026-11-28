@@ -163,6 +163,11 @@ size_t tawcroot_proc_magic_link_classify(const char *suf, int follow,
 		   (tail[3] == 0 || tail[3] == '/')) {
 		if (tail[3] || follow) *kind = TAWCROOT_PROC_MAGIC_CONTAIN;
 		return (size_t)(tail + 3 - suf);
+	} else if (tawc_starts_with(tail, "exe") &&
+		   (tail[3] == 0 || tail[3] == '/')) {
+		if ((tail[3] || follow) && resolve_mine(tid))
+			*kind = TAWCROOT_PROC_MAGIC_EXE_OWN;
+		return (size_t)(tail + 3 - suf);
 	} else if (tawc_starts_with(tail, "root") &&
 		   (tail[4] == 0 || tail[4] == '/')) {
 		if (tail[4] || follow)

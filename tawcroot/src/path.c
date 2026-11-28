@@ -448,6 +448,7 @@ tawcroot_path_result tawcroot_path_translate(const char *guest_path,
 	 * rewritten to guest paths and re-translated, so `..` and symlinks
 	 * past them clamp at the view root:
 	 *  - own root: /proc/self/root/X is /X to a chroot'd process;
+	 *  - own exe: the guest binary, not libtawcroot.so;
 	 *  - through any other /proc link (fd/<n>/x, cwd/x): its target
 	 *    plus remainder, reverse-translated (out of view: CONTAIN is
 	 *    -ENOENT, an own fd stays the kernel's);
@@ -472,9 +473,13 @@ tawcroot_path_result tawcroot_path_translate(const char *guest_path,
 				r.err = TAWC_ENOENT;
 				break;
 			}
+			if (kind == TAWCROOT_PROC_MAGIC_EXE_OWN &&
+			    tawcroot_guest_exe_path_len == 0)
+				break;
 			if (kind == TAWCROOT_PROC_MAGIC_NONE ||
 			    (!out_suffix[ml] &&
-			     kind != TAWCROOT_PROC_MAGIC_ROOT_OWN))
+			     kind != TAWCROOT_PROC_MAGIC_ROOT_OWN &&
+			     kind != TAWCROOT_PROC_MAGIC_EXE_OWN))
 				break;
 		}
 		size_t cut = ml;
@@ -485,7 +490,8 @@ tawcroot_path_result tawcroot_path_translate(const char *guest_path,
 		if (!rw) rw = tawcroot_path_scratch_acquire();
 		char *next = rw->buf[0];
 		char *tgt  = rw->buf[1];
-		if (proc && kind != TAWCROOT_PROC_MAGIC_ROOT_OWN) {
+		if (proc && kind != TAWCROOT_PROC_MAGIC_ROOT_OWN &&
+		    kind != TAWCROOT_PROC_MAGIC_EXE_OWN) {
 			size_t n = magic_link_target(r.base_fd, out_suffix, ml,
 						     tgt);
 			if (n == 0 || tgt[0] != '/') break; /* the kernel's */
@@ -499,7 +505,10 @@ tawcroot_path_result tawcroot_path_translate(const char *guest_path,
 			}
 		} else {
 			size_t hl = 1;
-			if (proc) {
+			if (kind == TAWCROOT_PROC_MAGIC_EXE_OWN) {
+				hl = tawcroot_guest_exe_path_len;
+				memcpy(tgt, tawcroot_guest_exe_path, hl);
+			} else if (proc) {
 				tgt[0] = '/';
 			} else {
 				hl = bind_proc_link_target(r.base_fd, out_suffix,

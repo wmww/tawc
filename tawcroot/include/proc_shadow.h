@@ -87,7 +87,7 @@ int tawcroot_proc_self_fd_num(const char *path);
  * leading "/proc/"), 0 if none:
  *
  *   (self|thread-self|<pid>)/(task/<tid>/)?(fd|map_files)/<entry>
- *   (self|thread-self|<pid>)/(task/<tid>/)?(cwd|root)
+ *   (self|thread-self|<pid>)/(task/<tid>/)?(cwd|root|exe)
  *
  * These are the shapes where the kernel acts on (or resolves through)
  * the host inode the link names rather than on a procfs file. Shares
@@ -106,8 +106,11 @@ int tawcroot_proc_self_fd_num(const char *path);
  *             re-translated in view when the target is in view.
  *   ROOT_OWN  our own root: the kernel resolves it to the HOST root, so
  *             it is rewritten to the guest root instead.
- *   CONTAIN   anything else (cwd, other processes' links): the target
- *             must be in view; a remainder is re-translated there.
+ *   EXE_OWN   our own exe: names libtawcroot.so to the kernel, so it
+ *             is rewritten to tawcroot_guest_exe_path.
+ *   CONTAIN   anything else (cwd, other processes' links but exe): the
+ *             target must be in view; a remainder is re-translated
+ *             there. Another process's exe is NONE: the kernel's.
  *
  * Ownership of a numeric pid that isn't ours costs a /proc/<n>/status
  * read, paid only for a traversal or a reserved fd number. */
@@ -116,6 +119,7 @@ int tawcroot_proc_self_fd_num(const char *path);
 #define TAWCROOT_PROC_MAGIC_ROOT_OWN  2
 #define TAWCROOT_PROC_MAGIC_CONTAIN   3
 #define TAWCROOT_PROC_MAGIC_HIDDEN    4
+#define TAWCROOT_PROC_MAGIC_EXE_OWN   5
 size_t tawcroot_proc_magic_link_classify(const char *suf, int follow,
 					 int *kind);
 

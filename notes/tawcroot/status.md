@@ -27,11 +27,6 @@ Real gaps, not deliberate choices. The bigger ones have issue files:
   matches absolute guest paths (after a lexical fold) and dirfd-relative
   ones it can compose, so `cd /proc; cat version` still reaches the
   denied inode (`proc_shadow.c`, `syscalls_fs.c`).
-- **`open`/`stat` of `/proc/self/exe` reach libtawcroot.so.** Only
-  `readlink` (and exec) of it are substituted with the guest binary
-  (path-translation.md §"`/proc/self/exe`"); a program that re-reads its
-  own binary through that path (self-extracting tools, payload-in-ELF)
-  reads tawcroot instead.
 - **Reserved-fd table slots are finite.** The 64-entry table
   (`fdtab.h`) is shared by the rootfs, binds, link store, socket
   parents, `/dev/shm` memfds and every `chroot(2)` (each keeps its old

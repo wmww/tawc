@@ -740,6 +740,52 @@ test(hosted_readlink_proc_self_exe_returns_guest_path)
 	th_teardown(&v);
 }
 
+/* open/stat of our exe link reach the guest binary, as readlink and
+ * exec already do; the link object itself stays the kernel's. */
+test(hosted_open_stat_proc_self_exe_is_guest_binary)
+{
+	th_view v;
+	th_setup(&v, "proc-oexe2");
+	test_int_eq(tawcroot_path_add_bind("/proc", "/proc", 0), 0);
+	struct stat st, want, self;
+	char p[4300];
+	snprintf(p, sizeof p, "%s/etc/probe", v.root);
+	test_int_eq(stat(p, &want), 0);
+	test_int_eq(stat("/proc/self/exe", &self), 0);
+
+	/* No stash: the kernel's answer. */
+	test_int_eq(th_sys(TAWC_SYS_fstatat, AT_FDCWD, "/proc/self/exe", &st,
+			   0, 0, 0), 0);
+	test_true(st.st_ino == self.st_ino);
+
+	tawcroot_set_guest_exe_path("/etc/probe");
+	char tid_exe[64];
+	snprintf(tid_exe, sizeof tid_exe, "/proc/self/task/%ld/exe",
+		 (long)gettid());
+	const char *names[] = { "/proc/self/exe", "/proc/thread-self/exe",
+				tid_exe };
+	for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
+		long fd = th_sys(TAWC_SYS_openat, AT_FDCWD, names[i], O_RDONLY,
+				 0, 0, 0);
+		test_true(fd >= 0);
+		char buf[32] = {0};
+		test_true(read((int)fd, buf, sizeof buf - 1) > 0);
+		test_str_eq(buf, "from-rootfs\n");
+		test_int_eq(close((int)fd), 0);
+		test_int_eq(th_sys(TAWC_SYS_fstatat, AT_FDCWD, names[i], &st,
+				   0, 0, 0), 0);
+		test_true(st.st_ino == want.st_ino && st.st_dev == want.st_dev);
+	}
+	test_int_eq(th_sys(TAWC_SYS_fstatat, AT_FDCWD, "/proc/self/exe", &st,
+			   AT_SYMLINK_NOFOLLOW, 0, 0), 0);
+	test_true(S_ISLNK(st.st_mode));
+	test_int_eq(th_sys(TAWC_SYS_openat, AT_FDCWD, "/proc/self/exe/x",
+			   O_RDONLY, 0, 0, 0), TAWC_ENOTDIR);
+
+	tawcroot_set_guest_exe_path(NULL);
+	th_teardown(&v);
+}
+
 /* --- /proc magic-link containment ---------------------------------------- */
 
 /* `/proc` is bound RW into every rootfs and a path routed into a bind
@@ -799,7 +845,13 @@ test(proc_magic_link_classify_table)
 		  TAWCROOT_PROC_MAGIC_HIDDEN, TAWCROOT_PROC_MAGIC_HIDDEN },
 		{ mf_hidden, (long)strlen(mf_hidden),
 		  TAWCROOT_PROC_MAGIC_FD_OWN, TAWCROOT_PROC_MAGIC_NONE },
+		/* Own exe: the guest binary. Another process's: the kernel's. */
+		{ "self/exe", 8, TAWCROOT_PROC_MAGIC_EXE_OWN, TAWCROOT_PROC_MAGIC_NONE },
+		{ "self/exe/x", 8, TAWCROOT_PROC_MAGIC_EXE_OWN,
+				   TAWCROOT_PROC_MAGIC_EXE_OWN },
+		{ "1/exe", 5, TAWCROOT_PROC_MAGIC_NONE, TAWCROOT_PROC_MAGIC_NONE },
 		/* Not magic links. */
+		{ "self/exex", 0, TAWCROOT_PROC_MAGIC_NONE, TAWCROOT_PROC_MAGIC_NONE },
 		{ "self/maps", 0, TAWCROOT_PROC_MAGIC_NONE, TAWCROOT_PROC_MAGIC_NONE },
 		{ "self/fd",   0, TAWCROOT_PROC_MAGIC_NONE, TAWCROOT_PROC_MAGIC_NONE },
 		{ "self/fd/",  0, TAWCROOT_PROC_MAGIC_NONE, TAWCROOT_PROC_MAGIC_NONE },
