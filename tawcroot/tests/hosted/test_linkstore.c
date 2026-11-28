@@ -1307,6 +1307,48 @@ test(linkstore_lxattr_hits_object)
 	th_teardown(&v);
 }
 
+/* The store path is canonical from configure on, LATENT included:
+ * store_open used to rewrite it under lock-free readers. */
+test(linkstore_store_path_canonical_at_configure)
+{
+	th_view v;
+	th_setup(&v, "ls-canon");
+	store_setup(&v);
+	char want[4400];
+	snprintf(want, sizeof want, "%s", g_store);
+
+	char alias[4400];
+	snprintf(alias, sizeof alias, "%s-alias", v.root);
+	char *slash = strrchr(want, '/');
+	*slash = 0;
+	test_int_eq(symlink(want, alias), 0);
+	*slash = '/';
+	char spelled[4500];
+	snprintf(spelled, sizeof spelled, "%s%s", alias, slash);
+
+	tawcroot_linkstore_configure(spelled);
+	test_int_eq(tawcroot_linkstore_state(), TAWCROOT_STORE_LATENT);
+	test_str_eq(tawcroot_store_host_path, want);
+	test_int_eq((long)tawcroot_store_host_path_len, (long)strlen(want));
+
+	/* A store-resident fd is still recognised once created. */
+	write_file(test_ctx, "/run/f", "c\n");
+	make_pair(test_ctx, "/run/f", "/run/l1");
+	tawcroot_linkstore_configure(spelled);
+	test_str_eq(tawcroot_store_host_path, want);
+	long fd = th_sys(TAWC_SYS_openat, AT_FDCWD, "/run/f", O_RDONLY,
+			 0, 0, 0);
+	test_true(fd >= 0);
+	struct stat st;
+	test_int_eq(th_sys(TAWC_SYS_fstat, fd, &st, 0, 0, 0, 0), 0);
+	test_int_eq((long)st.st_nlink, 2);
+	test_int_eq(close((int)fd), 0);
+
+	test_int_eq(unlink(alias), 0);
+	store_teardown();
+	th_teardown(&v);
+}
+
 test(linkstore_latent_linkat_of_token_name_adds)
 {
 	th_view v;

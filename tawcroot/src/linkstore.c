@@ -717,17 +717,6 @@ static long store_open(int create)
 	g_work_fd = (int)r3;
 	g_tmp_fd = (int)r4;
 
-	/* Canonicalise the store path from the opened fd (same trick as
-	 * supervisor step 2 for the rootfs): the -r argument may spell it
-	 * through symlinks — /data/user/0 → /data/data on Android — and
-	 * every host-path comparison against /proc fd links (linkat
-	 * source backstops, fd-nlink fixup, tmpfile publish) needs the
-	 * kernel's canonical spelling or it silently misses. */
-	long cl = tawcroot_proc_fd_to_host_path(
-		g_store_fd, tawcroot_store_host_path,
-		sizeof tawcroot_store_host_path);
-	if (cl > 0) tawcroot_store_host_path_len = (size_t)cl;
-
 	/* Cache the store's device: the fd-nlink fixup's early-out for
 	 * fds on other filesystems (/system binds, memfds) — objects can
 	 * only live on the store's own fs. */
@@ -795,6 +784,42 @@ int tawcroot_linkstore_latent_upgrade(void)
 	return tawcroot_store_link_fd;
 }
 
+/* Canonicalise the configured path once, before any handler reads it
+ * lock-free: -r may spell it through symlinks (/data/user/0 →
+ * /data/data) and every compare against a /proc fd link (linkat
+ * backstops, fd-nlink fixup, tmpfile publish) needs the kernel's
+ * spelling. A not-yet-created store canonicalises its parent. */
+static void canonicalise_store_path(void)
+{
+	char *path = tawcroot_store_host_path;
+	size_t len = tawcroot_store_host_path_len;
+	const char *base = "";
+	long fd = tawc_openat(AT_FDCWD, path, O_PATH | O_CLOEXEC, 0);
+	if (fd < 0) {
+		size_t cut = len;
+		while (cut > 0 && path[cut - 1] != '/') cut--;
+		if (cut <= 1 || cut == len) return;
+		path[cut - 1] = 0;
+		fd = tawc_openat(AT_FDCWD, path, O_PATH | O_CLOEXEC, 0);
+		path[cut - 1] = '/';
+		if (fd < 0) return;
+		base = path + cut;
+	}
+	TAWCROOT_PATH_SCRATCH_AUTO(scratch);
+	char *buf = scratch->buf[0];
+	long n = tawcroot_proc_fd_to_host_path((int)fd, buf,
+					       TAWCROOT_PATH_SCRATCH_SIZE);
+	tawc_close((int)fd);
+	if (n <= 0) return;
+	size_t pos = (size_t)n;
+	if (base[0] &&
+	    (tawc_str_append(buf, TAWCROOT_PATH_SCRATCH_SIZE, &pos, "/") ||
+	     tawc_str_append(buf, TAWCROOT_PATH_SCRATCH_SIZE, &pos, base)))
+		return;
+	if (tawc_str_copy(path, sizeof tawcroot_store_host_path, buf) > 0)
+		tawcroot_store_host_path_len = pos;
+}
+
 void tawcroot_linkstore_configure(const char *store_host_path)
 {
 	g_state = TAWCROOT_STORE_OFF;
@@ -813,6 +838,7 @@ void tawcroot_linkstore_configure(const char *store_host_path)
 			       store_host_path);
 	if (n <= 0) return;
 	tawcroot_store_host_path_len = (size_t)n;
+	canonicalise_store_path();
 
 	if (!xexists(AT_FDCWD, tawcroot_store_host_path)) {
 		g_state = TAWCROOT_STORE_LATENT;
