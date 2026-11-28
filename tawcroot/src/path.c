@@ -57,48 +57,37 @@ size_t tawcroot_self_host_path_len      = 0;
 
 void tawcroot_set_guest_exe_path(const char *path)
 {
-	if (!path) {
-		tawcroot_guest_exe_path[0] = 0;
-		tawcroot_guest_exe_path_len = 0;
-		return;
-	}
-
-	/* Canonicalize through the rootfs symlink view so /proc/self/exe
-	 * synthesis returns what the kernel would have under a real chroot:
-	 * the post-symlink real-path of the executable. Without this,
-	 * $ORIGIN-rooted RPATH/RUNPATH lookups break when the exec target
-	 * goes through a symlink — e.g. Firefox launched via /usr/sbin/firefox
-	 * (→ /usr/bin/firefox → /usr/lib/firefox/firefox) would have $ORIGIN
-	 * resolve to /usr/sbin and fail to dlopen libxul.so ("Couldn't load
-	 * XPCOM"). Only applies when the resolved path stays in the rootfs
-	 * view (base_fd == rootfs_fd); paths that route through a bind
-	 * fall through to verbatim because the translator's suffix is
-	 * relative to the bind src, not guest-absolute, and reconstructing
-	 * the guest path from base_fd matters too little to justify the
-	 * extra plumbing — exec'd binaries live in the rootfs proper in
-	 * every flow we care about. */
-	if (tawcroot_rootfs_fd >= 0) {
+	char  *exe = tawcroot_guest_exe_path;
+	size_t cap = sizeof tawcroot_guest_exe_path;
+	long   n   = -1;
+	exe[0] = 0;
+	/* What the kernel would report under a real chroot: the canonical
+	 * path, symlinks resolved. $ORIGIN RPATHs depend on it (firefox
+	 * launched as /usr/sbin/firefox must see /usr/lib/firefox). */
+	if (path && tawcroot_rootfs_fd >= 0) {
 		TAWCROOT_PATH_SCRATCH_AUTO(scratch);
 		char *suffix = scratch->buf[0];
 		tawcroot_path_result r = tawcroot_path_translate(
 			path, suffix, TAWCROOT_PATH_SCRATCH_SIZE,
 			TAWCROOT_PATH_FOLLOW, TAWCROOT_PATH_INTENT_READ);
-		if (r.err == 0 && r.base_fd == tawcroot_rootfs_fd) {
+		long fd = r.err ? r.err
+			: tawc_openat(r.base_fd, suffix[0] ? suffix : ".",
+				      O_PATH | O_CLOEXEC, 0);
+		if (fd >= 0) {
+			n = tawcroot_fd_to_guest_abs((int)fd, exe, cap);
+			tawc_close((int)fd);
+		}
+		/* Missing target: the walked rootfs path is still canonical. */
+		if (n < 0 && r.err == 0 && r.base_fd == tawcroot_rootfs_fd) {
 			size_t pos = 0;
-			(void)tawc_str_append(tawcroot_guest_exe_path,
-					      sizeof tawcroot_guest_exe_path,
-					      &pos, "/");
-			(void)tawc_str_append(tawcroot_guest_exe_path,
-					      sizeof tawcroot_guest_exe_path,
-					      &pos, suffix);
-			tawcroot_guest_exe_path_len = pos;
-			return;
+			n = tawc_str_append(exe, cap, &pos, "/");
+			if (!n) n = tawc_str_append(exe, cap, &pos, suffix);
+			n = n ? -1 : (long)pos;
 		}
 	}
-
-	long n = tawc_str_copy(tawcroot_guest_exe_path,
-			       sizeof tawcroot_guest_exe_path, path);
+	if (n < 0 && path) n = tawc_str_copy(exe, cap, path);
 	tawcroot_guest_exe_path_len = n < 0 ? 0 : (size_t)n;
+	if (n < 0) exe[0] = 0;
 }
 
 void tawcroot_init_self_host_path(void)
@@ -243,7 +232,10 @@ long tawcroot_path_add_bind(const char *src_host, const char *dst_guest,
 	if (fd < 0) return fd;
 
 	long resv = tawcroot_fd_reserve((int)fd);
-	if (resv < 0) return resv;
+	if (resv < 0) {
+		tawc_close((int)fd);
+		return resv;
+	}
 
 	b->src_fd    = (int)resv;
 	b->read_only = read_only ? 1 : 0;

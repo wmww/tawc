@@ -634,6 +634,33 @@ test(hosted_readlink_other_process_exe_not_substituted)
 	th_teardown(&v);
 }
 
+/* The stashed exe path is canonical however exec spelled it: relative,
+ * through rootfs symlinks, or inside a bind. */
+test(hosted_guest_exe_path_is_canonical)
+{
+	th_view v;
+	th_setup(&v, "proc-exepath");
+	const char *src = th_add_bind(&v, "/opt/b");
+	char p[4300];
+	snprintf(p, sizeof p, "%s/link", src);
+	test_int_eq(symlink("probe.txt", p), 0);
+
+	static const struct { const char *in, *want; } T[] = {
+		{ "/lib/probe.so",   "/usr/lib/probe.so" },
+		{ "/lib/missing",    "/usr/lib/missing" },
+		{ "/opt/b/link",     "/opt/b/probe.txt" },
+		{ "./probe.txt",     "/opt/b/probe.txt" },
+	};
+	test_int_eq(chdir(src), 0);
+	for (size_t i = 0; i < sizeof T / sizeof T[0]; i++) {
+		tawcroot_set_guest_exe_path(T[i].in);
+		test_str_eq(tawcroot_guest_exe_path, T[i].want);
+		test_int_eq((long)tawcroot_guest_exe_path_len,
+			    (long)strlen(T[i].want));
+	}
+	th_teardown(&v);
+}
+
 test(hosted_readlink_proc_self_exe_returns_guest_path)
 {
 	th_view v;
