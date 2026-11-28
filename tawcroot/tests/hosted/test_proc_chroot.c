@@ -19,6 +19,7 @@
 #include "hosted.h"
 #include "../integration/rootfs_helpers.h"
 
+#include "dispatch.h"
 #include "errno_neg.h"
 #include "fdtab.h"
 #include "path.h"
@@ -813,7 +814,10 @@ test(hosted_proc_foreign_link_ownership_read_at_most_once)
 		     sizeof buf, 0, 0);
 	test_int_eq(g_status_reads, 0);
 
-	(void)th_sys(TAWC_SYS_fstatat, AT_FDCWD, "/proc/1/root", &st, 0, 0, 0);
+	/* The bare handler: the rescue wrapper re-runs an EACCES. */
+	tawcroot_syscall_args a = { .nr = TAWC_SYS_fstatat, .a = AT_FDCWD,
+				    .b = (long)"/proc/1/root", .c = (long)&st };
+	(void)tawcroot_dispatch_get(TAWC_SYS_fstatat)(&a, NULL);
 	test_int_eq(g_status_reads, 1);
 
 	tawcroot_test_raw_hook = NULL;

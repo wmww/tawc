@@ -2,13 +2,18 @@
 
 #include <cleat/test.h>
 
+#include <errno.h>
 #include <signal.h>
+#include <string.h>
+#include <ucontext.h>
+#include <sys/time.h>
 #include <stdint.h>
 #include <time.h>
 #include <unistd.h>
 
 #include "hosted.h"
 
+#include "dispatch.h"
 #include "errno_neg.h"
 #include "sysnr.h"
 
@@ -50,8 +55,8 @@ test(hosted_legacy_time_routes_to_clock_gettime)
 	th_teardown(&v);
 }
 
-/* Legacy alarm(2) → setitimer(ITIMER_REAL). Returns the whole seconds
- * left on the previous timer (partial second rounded up). Ignore
+/* Legacy alarm(2) → setitimer(ITIMER_REAL), returning what the kernel's
+ * alarm would for the previous timer. Ignore
  * SIGALRM so the armed timer can't kill the test if it ever fires. */
 test(hosted_legacy_alarm_routes_to_setitimer)
 {
@@ -70,6 +75,15 @@ test(hosted_legacy_alarm_routes_to_setitimer)
 	test_int_eq(th_sys(TAWC_SYS_alarm, 1L << 32, 0, 0, 0, 0, 0), 1000);
 	/* Confirm the disarm: no timer left. */
 	test_int_eq(th_sys(TAWC_SYS_alarm, 0, 0, 0, 0, 0, 0), 0);
+
+	/* The kernel rounds to nearest (2.3 s → 2), except that a live
+	 * timer under half a second still reports 1. */
+	struct itimerval it = { .it_value = { 2, 300000 } };
+	test_int_eq(setitimer(ITIMER_REAL, &it, NULL), 0);
+	test_int_eq(th_sys(TAWC_SYS_alarm, 0, 0, 0, 0, 0, 0), 2);
+	it.it_value = (struct timeval){ 0, 200000 };
+	test_int_eq(setitimer(ITIMER_REAL, &it, NULL), 0);
+	test_int_eq(th_sys(TAWC_SYS_alarm, 0, 0, 0, 0, 0, 0), 1);
 
 	sigaction(SIGALRM, &old_sa, NULL);
 	th_teardown(&v);
@@ -143,6 +157,9 @@ test(hosted_seccomp_filter_validation_shapes)
 		    TAWC_EINVAL);
 	test_int_eq(th_sys(TAWC_SYS_seccomp, 1, 0x08, &fprog, 0, 0, 0),
 		    TAWC_EPERM);
+	/* WAIT_KILLABLE_RECV only means something with NEW_LISTENER. */
+	test_int_eq(th_sys(TAWC_SYS_seccomp, 1, 0x20, &fprog, 0, 0, 0),
+		    TAWC_EINVAL);
 	/* Strict mode with nonzero flags/uargs, bad prctl mode. */
 	test_int_eq(th_sys(TAWC_SYS_seccomp, 0, 1, NULL, 0, 0, 0),
 		    TAWC_EINVAL);
@@ -196,10 +213,61 @@ test(hosted_rt_sigaction_strips_sigsys_from_sa_mask)
 			   0, 0), 0);
 	test_int_eq(old.mask, 0);
 
+	/* A faulting oldact still installs (the kernel writes it after),
+	 * and the readback follows the installed action. */
+	act.mask = ~0ULL;
+	test_int_eq(th_sys(TAWC_SYS_rt_sigaction, SIGUSR1, &act, (void *)8,
+			   8, 0, 0), TAWC_EFAULT);
+	test_int_eq(th_sys(TAWC_SYS_rt_sigaction, SIGUSR1, NULL, &old, 8,
+			   0, 0), 0);
+	test_int_eq((old.mask & sigsys_bit) != 0, 1);
+
 	/* Bad act pointer EFAULTs like the kernel. */
 	test_int_eq(th_sys(TAWC_SYS_rt_sigaction, SIGUSR1, (void *)8, NULL,
 			   8, 0, 0), TAWC_EFAULT);
 
 	signal(SIGUSR1, SIG_DFL);
+	th_teardown(&v);
+}
+
+/* rt_sigprocmask edits uc_sigmask (sigreturn applies it) and never lets
+ * SIGSYS in; the guest still reads its SIGSYS bit back. */
+static long sigmask_call(ucontext_t *uc, long how, const void *set, void *old)
+{
+	tawcroot_syscall_args a = { .nr = TAWC_SYS_rt_sigprocmask, .a = how,
+				    .b = (long)set, .c = (long)old, .d = 8 };
+	return tawcroot_dispatch_get(TAWC_SYS_rt_sigprocmask)(&a, uc);
+}
+
+test(hosted_rt_sigprocmask_shapes)
+{
+	th_view v;
+	th_setup(&v, "ctl-sigmask");
+	const uint64_t usr1 = 1ULL << (SIGUSR1 - 1), sys = 1ULL << (SIGSYS - 1);
+	const uint64_t both = usr1 | sys;
+	ucontext_t uc;
+	memset(&uc, 0, sizeof uc);
+	uint64_t *kmask = (uint64_t *)&uc.uc_sigmask;
+
+	uint64_t set = usr1 | sys, old = 0;
+	test_int_eq(sigmask_call(&uc, SIG_BLOCK, &set, &old), 0);
+	test_int_eq(*kmask, usr1);
+	test_int_eq(sigmask_call(&uc, SIG_BLOCK, NULL, &old), 0);
+	test_int_eq(old, both);
+
+	/* A bad `how` only matters with a set. */
+	test_int_eq(sigmask_call(&uc, 99, &set, NULL), -EINVAL);
+	test_int_eq(sigmask_call(&uc, 99, NULL, &old), 0);
+
+	/* A faulting oldset changes nothing. */
+	set = 0;
+	test_int_eq(sigmask_call(&uc, SIG_SETMASK, &set, (void *)8), -EFAULT);
+	test_int_eq(*kmask, usr1);
+	test_int_eq(sigmask_call(&uc, SIG_UNBLOCK, &set, &old), 0);
+	test_int_eq(old, both);
+
+	test_int_eq(sigmask_call(&uc, SIG_SETMASK, &set, NULL), 0);
+	test_int_eq(sigmask_call(&uc, SIG_BLOCK, NULL, &old), 0);
+	test_int_eq(old, 0);
 	th_teardown(&v);
 }

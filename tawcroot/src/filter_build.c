@@ -1,113 +1,134 @@
-/* Pure cBPF builder. See filter_build.h for the API contract.
+/* Pure cBPF builder; see filter_build.h. Kept free of raw_sys.h and
+ * process globals so the unit tests can run its output through an
+ * interpreter.
  *
- * Lives in PROD_C_FOR_TESTS so the cleat orchestrator can build the
- * program in its own address space (without touching seccomp(2)) and
- * walk it through a tiny BPF interpreter for table-driven testing.
+ * Shape:
  *
- * This file MUST stay free of `raw_sys.h`, `fdtab.h`, or any header
- * that pulls in our process-globals — otherwise the hosted glibc test
- * build clashes with `_start`/raw-syscall expectations. The dispatch-
- * table source-of-truth is upstream of this builder; trap_nrs comes
- * in as a plain array.
- */
+ *     LD arch; wrong arch            → KILL_PROCESS
+ *     LD nr;   x86_64 nr ≥ 2^30      → ERRNO(ENOSYS)   (x32 ABI)
+ *     binary search on nr; untrapped → ALLOW
+ *     trapped: predicates (if any) hold, else → ALLOW
+ *     tail: ip == stub return        → ALLOW, else TRAP
+ *
+ * Untrapped numbers reach ALLOW having loaded only arch and nr, which
+ * is what lets the kernel's seccomp action cache (5.11+) skip the
+ * filter for them; older kernels walk ~2 log2(n) instructions.
+ *
+ * Inner nodes and matches jump with BPF_JA (32-bit offset), so jt/jf
+ * stay tiny constants however large the trap set grows. */
 
 #include <stddef.h>
 #include <stdint.h>
 
+#include <linux/audit.h>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
 
 #include "errno_neg.h"
 #include "filter_build.h"
-#include "sysnr.h"
 
-/* sock_filter constructors. Plain brace initializers (not compound
- * literals with an explicit cast — clang rejects those in array-
- * initializer position with `-Werror -Wmissing-braces`).
- *
- * sock_filter layout: { __u16 code, __u8 jt, __u8 jf, __u32 k }.
- *
- * <linux/filter.h> reuses `BPF_A` as an accumulator-source flag,
- * hence the TAWC_ prefix on these. */
-#define TAWC_BPF_S(_code, _k)            { (_code), 0, 0, (_k) }
-#define TAWC_BPF_J(_code, _k, _jt, _jf)  { (_code), (_jt), (_jf), (_k) }
+#define X32_SYSCALL_BIT 0x40000000u
+#define ENOSYS_ERRNO    38
+#define LEAF            4               /* linear scan below this */
+#define TO_TAIL         0xffffffffu     /* JA placeholder, patched last */
+
+struct bld {
+	struct sock_filter *prog;
+	size_t cap, n;
+	int overflow;
+};
+
+static size_t emit(struct bld *b, uint16_t code, uint32_t k, uint8_t jt,
+		   uint8_t jf)
+{
+	if (b->n >= b->cap) {
+		b->overflow = 1;
+		return b->n;
+	}
+	b->prog[b->n] = (struct sock_filter){ code, jt, jf, k };
+	return b->n++;
+}
+
+#define LD(b, off)   emit(b, BPF_LD | BPF_W | BPF_ABS, (off), 0, 0)
+#define RET(b, k)    emit(b, BPF_RET | BPF_K, (k), 0, 0)
+#define JA(b, k)     emit(b, BPF_JMP | BPF_JA, (k), 0, 0)
+
+/* Low word of args[i] (both arches are little-endian). */
+#define ARG_LO(i)    (offsetof(struct seccomp_data, args) + 8 * (i))
+
+static void emit_match(struct bld *b, const struct tawcroot_trap *t)
+{
+	if (t->n_preds == 0) {
+		emit(b, BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)t->nr, 0, 1);
+		JA(b, TO_TAIL);
+		return;
+	}
+	/* Skip LD + Jcc + JA per predicate, then the RET ALLOW. */
+	emit(b, BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)t->nr, 0,
+	     (uint8_t)(3 * t->n_preds + 1));
+	for (int i = 0; i < t->n_preds; i++) {
+		const tawcroot_trap_pred *p = &t->preds[i];
+		uint16_t op = p->op == TAWC_TRAP_ARG_GE ? BPF_JGE : BPF_JEQ;
+		LD(b, ARG_LO(p->arg));
+		emit(b, BPF_JMP | op | BPF_K, p->k, 0, 1);
+		JA(b, TO_TAIL);
+	}
+	RET(b, SECCOMP_RET_ALLOW);
+}
+
+static void emit_tree(struct bld *b, const struct tawcroot_trap *t, size_t n)
+{
+	if (n <= LEAF) {
+		for (size_t i = 0; i < n; i++) emit_match(b, &t[i]);
+		RET(b, SECCOMP_RET_ALLOW);
+		return;
+	}
+	size_t mid = n / 2;
+	emit(b, BPF_JMP | BPF_JGE | BPF_K, (uint32_t)t[mid].nr, 0, 1);
+	size_t ja = JA(b, 0);
+	emit_tree(b, t, mid);
+	if (!b->overflow) b->prog[ja].k = (uint32_t)(b->n - ja - 1);
+	emit_tree(b, t + mid, n - mid);
+}
 
 long tawcroot_build_filter(struct sock_filter *prog, size_t prog_cap,
-			   const int *trap_nrs, size_t n_traps,
-			   uint64_t stub_ret_addr,
-			   int reserved_fd_floor,
-			   uint32_t audit_arch)
+			   const struct tawcroot_trap *traps, size_t n_traps,
+			   uint64_t stub_ret_addr, uint32_t audit_arch)
 {
-	if (!prog || prog_cap == 0) return TAWC_EINVAL;
-	if (n_traps > 1900) return TAWC_E2BIG;  /* kernel cap is 4096 */
-
-	const uint32_t stub_lo = (uint32_t)(stub_ret_addr & 0xffffffffu);
-	const uint32_t stub_hi = (uint32_t)(stub_ret_addr >> 32);
-	size_t i = 0;
-
-	/* Cap-check helper. The fixed-size sequences below are short
-	 * enough that we just check up front per emit; clearer than
-	 * threading a "did we overflow" flag. */
-#define EMIT_OR_FAIL(_ins) do {                                            \
-		if (i >= prog_cap) return TAWC_E2BIG;                      \
-		prog[i++] = (struct sock_filter)_ins;                      \
-	} while (0)
-
-	/* Prologue: arch check, IP allowlist (low/high 32). */
-	EMIT_OR_FAIL(TAWC_BPF_S(BPF_LD | BPF_W | BPF_ABS, 4));
-	EMIT_OR_FAIL(TAWC_BPF_J(BPF_JMP | BPF_JEQ | BPF_K, audit_arch, 1, 0));
-	EMIT_OR_FAIL(TAWC_BPF_S(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS));
-
-	EMIT_OR_FAIL(TAWC_BPF_S(BPF_LD | BPF_W | BPF_ABS, 8));
-	EMIT_OR_FAIL(TAWC_BPF_J(BPF_JMP | BPF_JEQ | BPF_K, stub_lo, 0, 3));
-	EMIT_OR_FAIL(TAWC_BPF_S(BPF_LD | BPF_W | BPF_ABS, 12));
-	EMIT_OR_FAIL(TAWC_BPF_J(BPF_JMP | BPF_JEQ | BPF_K, stub_hi, 0, 1));
-	EMIT_OR_FAIL(TAWC_BPF_S(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
-
-	/* Load syscall_nr once, then linear JEQ + TRAP for each trap_nr.
-	 * `close` is special-cased to a RANGE compare: TRAP only when
-	 * args[0] >= reserved_fd_floor. The range is a deliberate superset
-	 * of the reserved table — the handler makes the exact membership
-	 * decision and forwards the real close for anything else — so fds
-	 * reserved AFTER filter install (shm_open, post-chroot root fd)
-	 * are protected too. The earlier per-fd JEQ list baked in only
-	 * the install-time set and let a guest close() of a runtime-
-	 * reserved fd through to the kernel (silent state corruption; see
-	 * issues/tawcroot-close-fastpath-misses-runtime-reserved-fds.md).
-	 * The fast path still skips the handler for the common closefrom
-	 * loop's low fds; the high ones TRAP and get forwarded.
-	 *
-	 * args[0] is a u64 fd; we compare the low 32 bits only (fds never
-	 * exceed INT_MAX, and a negative fd's 0xFFFF.... low word is ≥
-	 * floor → traps → handler forwards the real close → kernel EBADF,
-	 * which is correct). */
-	EMIT_OR_FAIL(TAWC_BPF_S(BPF_LD | BPF_W | BPF_ABS, 0));
-
-	for (size_t t = 0; t < n_traps; t++) {
-		if (trap_nrs[t] == TAWC_SYS_close && reserved_fd_floor > 0) {
-			/* not-close jf skips: LD args, JGE, RET TRAP,
-			 * RET ALLOW = 4, landing on the LD-nr reload. */
-			EMIT_OR_FAIL(TAWC_BPF_J(BPF_JMP | BPF_JEQ | BPF_K,
-					(uint32_t)trap_nrs[t], 0, 4));
-			EMIT_OR_FAIL(TAWC_BPF_S(BPF_LD | BPF_W | BPF_ABS, 16));
-			/* args[0] >= floor → fall through to RET TRAP;
-			 * else jump +1 to RET ALLOW. */
-			EMIT_OR_FAIL(TAWC_BPF_J(BPF_JMP | BPF_JGE | BPF_K,
-					(uint32_t)reserved_fd_floor, 0, 1));
-			EMIT_OR_FAIL(TAWC_BPF_S(BPF_RET | BPF_K, SECCOMP_RET_TRAP));
-			EMIT_OR_FAIL(TAWC_BPF_S(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
-			/* Re-load nr so subsequent JEQs see A == nr. The
-			 * not-close jf above lands here. */
-			EMIT_OR_FAIL(TAWC_BPF_S(BPF_LD | BPF_W | BPF_ABS, 0));
-			continue;
-		}
-		EMIT_OR_FAIL(TAWC_BPF_J(BPF_JMP | BPF_JEQ | BPF_K,
-				(uint32_t)trap_nrs[t], 0, 1));
-		EMIT_OR_FAIL(TAWC_BPF_S(BPF_RET | BPF_K, SECCOMP_RET_TRAP));
+	if (!prog || prog_cap == 0 || (n_traps && !traps)) return TAWC_EINVAL;
+	for (size_t i = 0; i < n_traps; i++) {
+		if (traps[i].nr < 0 || traps[i].n_preds > TAWCROOT_TRAP_PREDS ||
+		    (i && traps[i].nr <= traps[i - 1].nr))
+			return TAWC_EINVAL;
+		for (int j = 0; j < traps[i].n_preds; j++)
+			if (traps[i].preds[j].arg > 5) return TAWC_EINVAL;
 	}
 
-	EMIT_OR_FAIL(TAWC_BPF_S(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
+	struct bld b = { prog, prog_cap > BPF_MAXINSNS ? BPF_MAXINSNS
+						       : prog_cap, 0, 0 };
+	LD(&b, offsetof(struct seccomp_data, arch));
+	emit(&b, BPF_JMP | BPF_JEQ | BPF_K, audit_arch, 1, 0);
+	RET(&b, SECCOMP_RET_KILL_PROCESS);
+	LD(&b, offsetof(struct seccomp_data, nr));
+	if (audit_arch == AUDIT_ARCH_X86_64) {
+		emit(&b, BPF_JMP | BPF_JGE | BPF_K, X32_SYSCALL_BIT, 0, 1);
+		RET(&b, SECCOMP_RET_ERRNO | ENOSYS_ERRNO);
+	}
+	emit_tree(&b, traps, n_traps);
 
-#undef EMIT_OR_FAIL
-	return (long)i;
+	size_t tail = b.n;
+	const size_t ip = offsetof(struct seccomp_data, instruction_pointer);
+	LD(&b, ip);
+	emit(&b, BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)stub_ret_addr, 0, 3);
+	LD(&b, ip + 4);
+	emit(&b, BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)(stub_ret_addr >> 32),
+	     0, 1);
+	RET(&b, SECCOMP_RET_ALLOW);
+	RET(&b, SECCOMP_RET_TRAP);
+	if (b.overflow) return TAWC_E2BIG;
+
+	for (size_t i = 0; i < tail; i++)
+		if (prog[i].code == (BPF_JMP | BPF_JA) && prog[i].k == TO_TAIL)
+			prog[i].k = (uint32_t)(tail - i - 1);
+	return (long)b.n;
 }

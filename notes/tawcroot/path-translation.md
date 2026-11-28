@@ -213,20 +213,24 @@ path must not pay proot's per-syscall stat walk.
   `tawcroot_dispatch_call`), not a retry per handler: unlinkat,
   renameat2, linkat and openat are multi-step, so "retry the raw
   syscall" doesn't fit them, and an EACCES can come from a link-store
-  operation on a route the handler never exposed. Instead the
-  translator drops every route it produces (`base_fd` + suffix) into a
-  per-thread rescue slot the wrapper owns, via
+  operation on a route the handler never exposed. Only when a handler
+  returns EACCES does the wrapper claim a per-thread rescue slot and
+  re-run it; during that run the translator drops every route it
+  produces (`base_fd` + suffix) into the slot via
   `tawcroot_rescue_note()` at the single exit of
   `tawcroot_path_translate` plus the one dirfd-passthrough branch in
   `translate_local`. New path handlers are covered without touching
-  `rescue.c`.
+  `rescue.c`. Every other trap pays nothing: no slot, no `gettid`.
+- **Rounds.** Widen, re-run, and repeat while a round widens something
+  new (at most 4). The walk stops at the first unsearchable directory,
+  so each one on the way costs a round.
 - **What gets widened.** Each route's base fd (through
   `fchmodat(fd, ".")` — base fds are O_PATH, where `fchmod` is EBADF),
   then each path prefix. Only inodes the app owns (`st_uid` == real
   uid): directories lacking `u+rwx` get them; the leaf gets `u+rw`
   only when it is a regular file **and** the syscall actually touches
   the leaf's own permissions (open, truncate, access, chdir, chroot,
-  exec, utimensat, the path xattr calls — the table in
+  exec, utimensat, inotify_add_watch, the path xattr calls — the table in
   `rescue_needs_leaf`). unlink, mkdir, mknod, symlink, link and rename
   need the parent only; widening their leaf is wasted work and the
   by-path restore would then miss, because the name is gone or moved.
@@ -254,10 +258,11 @@ path must not pay proot's per-syscall stat walk.
   that dropped privileges gets the real EACCES, matching the
   fchmodat/fchownat gating below — and every other trap avoids the
   identity seqlock read.
-- **Handlers that never return to the wrapper** must restore first.
-  `handle_exit` forwards `exit(2)`, so the wrapper skips the slot
-  claim for it entirely; execve/execveat call
-  `tawcroot_rescue_restore()` before the commit `execveat`. The guest
+- **Handlers that never return to the wrapper** must restore and
+  release first: execve/execveat call `tawcroot_rescue_restore()`
+  before the commit `execveat`. From a vfork or posix_spawn child that
+  matters twice over: the slot lives in memory the parent keeps.
+  (`exit(2)` never fails with EACCES, so it never holds one.) The guest
   binary itself crosses the re-exec as the probe's open fd, but
   `--exec-child` re-opens its PT_INTERP **by path** in a fresh
   process, outside any dispatch wrapper, so `loader_exec.c` uses
@@ -270,18 +275,17 @@ path must not pay proot's per-syscall stat walk.
   in notes/tawcroot/link-emulation.md.
 
 Fixed caps, all degrading to "no rescue" (the pre-rescue behaviour)
-rather than to a wrong answer: 64 concurrently-rescuable threads, 2
-routes per call (linkat/renameat translate two paths; nothing
-translates more), 1024 bytes per route, 40 widened inodes per call.
+rather than to a wrong answer: 16 threads rescuing at once, 2 routes
+per run (linkat/renameat translate two paths; nothing translates
+more), 1024 bytes per route, 40 widened inodes per call.
 
 Known limits:
 
 - **Unsearchable directories** fail the walk's own `readlinkat`
   before a complete route exists. The walk records the prefix whose
   lookup was denied (its components are verified symlink-free, so the
-  widening can't follow a link out of the view) and the retry widens
-  it. One retry per call: parent-only syscalls (stat family, mkdir,
-  unlink, ...) behind two nested unsearchable directories still fail.
+  widening can't follow a link out of the view) and the next round
+  widens it.
 - **Renaming a directory across parents** needs `w` on the directory
   itself (the `..` update). Rename does not widen leaves, so a u-w
   directory still fails to move. Not seen in practice; fixing it means
@@ -295,10 +299,10 @@ Known limits:
 - **Group/other-only execute bits.** Root's `X_OK`/exec on a file
   whose only x bits are group or other stays EACCES: the owner bits
   decide for the app uid.
-- A **fork from a multi-threaded guest** leaves any sibling thread's
-  in-flight slot claimed in the child (clone is not trapped, so the
-  fork never happens inside the wrapper). Bounded, self-healing on tid
-  reuse, and a full table only means no rescue.
+- A **fork from a multi-threaded guest** while a sibling is mid-rescue
+  leaves that slot claimed in the child (clone is not trapped).
+  Bounded, reclaimed on tid reuse, and a full table only means no
+  rescue.
 
 Rejected alternative: clamping modes at chmod/mkdir/open time so the
 tree never holds a restrictive owner mode. It changes what the guest

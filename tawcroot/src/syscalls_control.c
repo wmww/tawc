@@ -59,26 +59,12 @@
 # define SIG_SETMASK 2
 #endif
 
-/* Shadow state for the guest's SIGSYS view lives in signal_shadow.c.
- * Two pieces, scoped differently:
- *   - The sigaction is process-global (POSIX dispositions are
- *     process-wide), protected by a seqlock against concurrent
- *     sigaction(SIGSYS) calls from multiple threads.
- *   - The "blocked" bit is per-thread (POSIX masks are per-thread),
- *     stored in a TID-keyed open-address table — the kernel mask in
- *     uc->uc_sigmask is per-thread for free, but we strip SIGSYS from
- *     it to keep traps coming, so the shadow has to live separately.
- * Sizing of the action buffer (TAWC_KERN_SIGACTION_SIZE) is exposed
- * via signal_shadow.h: handler ptr (8) + flags (8) + sa_restorer (8)
- * + mask (8) = 32 on both arches (both define SA_RESTORER).
- * (Earlier revs oversized to 64; over-read past the guest struct in
- * both directions, review finding B2.) */
-
 /* seccomp(2) filter-flag bits the kernel knows (kernel/seccomp.c, as of
  * 6.x). Unknown bits get the kernel's -EINVAL. */
 #define TAWC_SECCOMP_FLAG_TSYNC        0x01UL
 #define TAWC_SECCOMP_FLAG_NEW_LISTENER 0x08UL
 #define TAWC_SECCOMP_FLAG_TSYNC_ESRCH  0x10UL
+#define TAWC_SECCOMP_FLAG_WAIT_KILLABLE 0x20UL
 #define TAWC_SECCOMP_FLAG_KNOWN        0x3fUL
 #define TAWC_BPF_MAXINSNS              4096
 
@@ -142,6 +128,9 @@ static long handle_seccomp(const tawcroot_syscall_args *args, ucontext_t *uc)
 		    (flags & TAWC_SECCOMP_FLAG_NEW_LISTENER) &&
 		    !(flags & TAWC_SECCOMP_FLAG_TSYNC_ESRCH))
 			return TAWC_EINVAL;
+		if ((flags & TAWC_SECCOMP_FLAG_WAIT_KILLABLE) &&
+		    !(flags & TAWC_SECCOMP_FLAG_NEW_LISTENER))
+			return TAWC_EINVAL;
 		/* User-notification needs a real notif fd the supervisor
 		 * polls; success without one would wedge the caller. Honest
 		 * refusal — the one seccomp shape we still deny. */
@@ -202,11 +191,13 @@ static long sigaction_strip_sigsys(int sig, const void *act, void *oldact,
 
 	long r = TAWC_RAW(TAWC_SYS_rt_sigaction, sig,
 			  act ? (long)buf : 0, (long)oldact, 8, 0, 0);
-	if (r < 0) return r;
+	/* `act` is our copy, so an EFAULT is the oldact write, which the
+	 * kernel does after installing the new action. */
+	if (r < 0 && r != TAWC_EFAULT) return r;
 
 	uint64_t prev = __atomic_load_n(&sa_mask_sigsys_shadow,
 					__ATOMIC_RELAXED);
-	if (oldact && (prev & sigbit)) {
+	if (r == 0 && oldact && (prev & sigbit)) {
 		uint64_t old_mask;
 		void *old_mask_p = (unsigned char *)oldact +
 				   TAWC_KERN_SIGACTION_SIZE - 8;
@@ -274,16 +265,8 @@ static uint64_t *uc_sigmask_word(ucontext_t *uc)
 	return (uint64_t *)&uc->uc_sigmask;
 }
 
-/* State-mutation order:
- *  1. read guest_set into a local
- *  2. compute new kmask + new_blocked locally
- *  3. mutate uc->uc_sigmask in place
- *  4. copy_to_guest old mask; on EFAULT, roll back uc->uc_sigmask
- *  5. publish blocked shadow via tawc_sigshadow_blocked_set if and
- *     only if step 4 succeeded AND new_blocked changed
- *
- * Step 5 is conditional and unconditionally last, so there's no
- * shadow-rollback path. */
+/* The kernel mask change goes into uc_sigmask (applied by sigreturn);
+ * the shadow bit is published last, only once nothing can fail. */
 static long handle_rt_sigprocmask(const tawcroot_syscall_args *args,
 				  ucontext_t *uc)
 {
@@ -293,8 +276,8 @@ static long handle_rt_sigprocmask(const tawcroot_syscall_args *args,
 	size_t sigsetsize  = (size_t)args->d;
 
 	if (sigsetsize != 8) return TAWC_EINVAL;
-	/* No-op call (the kernel returns 0 immediately for this shape).
-	 * Short-circuit before issuing gettid + a shadow table probe. */
+	/* Nothing to set or report: the kernel returns 0 too, even for a
+	 * bad `how`. */
 	if (!guest_set && !guest_oldset) return 0;
 
 	uint64_t set_val = 0;
@@ -307,10 +290,6 @@ static long handle_rt_sigprocmask(const tawcroot_syscall_args *args,
 
 	uint64_t *kmask = uc_sigmask_word(uc);
 	uint64_t  cur_kmask = *kmask;
-	/* The shadow lives in a TID-keyed table — uc->uc_sigmask is
-	 * already per-thread (the kernel populated it for the trapping
-	 * thread), but we deliberately strip SIGSYS from it, so the
-	 * "guest blocked SIGSYS" bit needs its own per-thread store. */
 	long tid_l = TAWC_RAW(TAWC_SYS_gettid, 0, 0, 0, 0, 0, 0);
 	int  tid   = (int)tid_l;
 	int  prev_blocked = tawc_sigshadow_blocked_get(tid);
@@ -379,30 +358,16 @@ static long handle_sigaltstack(const tawcroot_syscall_args *args,
 				  tawc_sigalt_apply_kernel);
 }
 
-/* exit(2) — per-thread exit (kills only the calling thread, not the
- * process; that's exit_group). Trapped purely so we can clear the
- * dying thread's blocked-shadow slot before the kernel reaps the tid;
- * otherwise a future thread that reuses this tid would read the previous
- * owner's stale "SIGSYS blocked" bit until its own first rt_sigprocmask.
- * (signal_shadow.c has the full rationale.) Also frees the thread's
- * altstack slot — which, SA_ONSTACK, we are running on, so the
- * release is the last store before the exit instruction, with SP
- * already moved off the slot: once another thread can claim it, this
- * one never touches it again.
- *
- * exit_group is not hooked: it kills every thread and the OS reclaims
- * everything, so per-slot cleanup would be wasted work. Involuntary
- * thread death (SIGKILL of one thread, fatal signals that bypass exit(2))
- * still leaves a stale slot; uncommon, and the failure mode is bounded
- * to one wrong-mask read on tid reuse.
- *
- * The forwarded exit(2) doesn't return; the __builtin_unreachable() is
- * the bottom of the signal-handler control flow on the trapping thread. */
+/* exit(2), per-thread. Trapped to drop the thread's state before the
+ * kernel can reuse its tid: the blocked shadow and its altstack slot.
+ * We run on that slot (SA_ONSTACK), so the release is the last store,
+ * made by the off-stack exit itself. Threads that die without exit(2)
+ * (SIGKILL, fatal signals) leave stale entries behind; bounded. */
 static long handle_exit(const tawcroot_syscall_args *args, ucontext_t *uc)
 {
 	long code = args->a;
 	long tid = TAWC_RAW(TAWC_SYS_gettid, 0, 0, 0, 0, 0, 0);
-	tawc_sigshadow_blocked_clear((int)tid);
+	tawc_sigshadow_blocked_set((int)tid, 0);
 	uint8_t *slot = tawc_sigalt_thread_exit(&uc->uc_stack, (int)tid);
 	tawcroot_raw_syscall_off_stack(TAWC_SYS_exit, code, 0, slot);
 	__builtin_unreachable();
@@ -447,9 +412,8 @@ static long handle_time(const tawcroot_syscall_args *args, ucontext_t *uc)
 /* alarm(seconds) → setitimer(ITIMER_REAL). glibc's alarm(3) already
  * routes through setitimer so this only fires for programs issuing the
  * raw legacy NR, but the real filter RET_TRAPs it, so without this it
- * -ENOSYSes. Contract: arm a one-shot ITIMER_REAL for `seconds` (0
- * disarms) and return the whole seconds left on the previous timer,
- * rounding a partial second up as the man page specifies. */
+ * -ENOSYSes. Arms a one-shot ITIMER_REAL for `seconds` (0 disarms)
+ * and returns the seconds left on the previous timer. */
 static long handle_alarm(const tawcroot_syscall_args *args, ucontext_t *uc)
 {
 	(void)uc;
@@ -462,8 +426,11 @@ static long handle_alarm(const tawcroot_syscall_args *args, ucontext_t *uc)
 	long r = TAWC_RAW(TAWC_SYS_setitimer, 0 /*ITIMER_REAL*/,
 	                  (long)&nv, (long)&ov, 0, 0, 0);
 	if (r < 0) return r;
+	/* The kernel's alarm_setitimer rounding: to nearest, but never
+	 * report a live timer as 0. */
 	long rem = ov.value.sec;
-	if (ov.value.usec != 0) rem++;
+	if (ov.value.usec >= 500000 || (rem == 0 && ov.value.usec != 0))
+		rem++;
 	return rem;
 }
 #endif
@@ -475,35 +442,18 @@ void tawcroot_control_register(void)
 	tawcroot_dispatch_install(TAWC_SYS_rt_sigaction,    handle_rt_sigaction);
 	tawcroot_dispatch_install(TAWC_SYS_rt_sigprocmask,  handle_rt_sigprocmask);
 	tawcroot_dispatch_install(TAWC_SYS_sigaltstack,     handle_sigaltstack);
-	/* io_uring_setup: deny with -ENOSYS so guest libraries fall back to
-	 * syscall-based I/O which we can translate. The plan
-	 * (notes/tawcroot/path-translation.md "Open questions" #1) classifies a passed-through
-	 * io_uring as a *correctness* hazard, not just a missing feature: the
-	 * kernel reads SQEs from app-shared memory, sees host-relative paths,
-	 * and silently opens host files — bypassing every translation rule.
-	 * Programs that probe with -ENOSYS fall back to non-uring paths
-	 * cleanly. (Review finding D4.)
-	 *
-	 * io_uring_register and io_uring_enter trap with the same -ENOSYS for
-	 * defense-in-depth: with io_uring_setup denied the guest can't create
-	 * a ring fd, but a ring fd inherited from a non-tawcroot parent across
-	 * exec would otherwise sail past us untranslated. Trapping the post-
-	 * setup syscalls makes "no io_uring traffic ever escapes" enforceable
-	 * independently of the stacked Android filter. See notes/tawcroot/path-translation.md
-	 * "io_uring MVP behavior". */
+	/* io_uring: -ENOSYS, so libraries fall back to plain syscalls we
+	 * translate. A ring would have the kernel read host-relative paths
+	 * from guest SQEs, bypassing translation; enter/register trap too
+	 * in case a ring fd is inherited across exec
+	 * (notes/tawcroot/path-translation.md "io_uring MVP behavior"). */
 	tawcroot_dispatch_install(TAWC_SYS_io_uring_setup,    tawcroot_deny_enosys);
 	tawcroot_dispatch_install(TAWC_SYS_io_uring_enter,    tawcroot_deny_enosys);
 	tawcroot_dispatch_install(TAWC_SYS_io_uring_register, tawcroot_deny_enosys);
 
-	/* clone3: deny with -ENOSYS so glibc's __clone falls back to the
-	 * older clone(2) syscall (NR 220 aarch64 / NR 56 x86_64). All stacked
-	 * seccomp filters are evaluated at syscall entry and the most
-	 * restrictive action wins, so this can't shield the guest from an
-	 * Android RET_KILL on clone3 — it works only because Android's policy
-	 * is empirically not KILL: on Android 14 our trap fires ([sigsys]
-	 * nr=435), i.e. Android allows-or-traps clone3. Returning -ENOSYS
-	 * causes glibc to set its "clone3 missing" flag and use clone()
-	 * going forward, keeping the guest off the risky syscall entirely. */
+	/* clone3: -ENOSYS makes glibc fall back to clone(2) for good.
+	 * (Android's filter allows-or-traps clone3; a KILL there would
+	 * win over anything we do.) */
 	tawcroot_dispatch_install(TAWC_SYS_clone3,          tawcroot_deny_enosys);
 
 	tawcroot_dispatch_install(TAWC_SYS_exit,            handle_exit);

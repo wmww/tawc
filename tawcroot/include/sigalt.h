@@ -66,11 +66,12 @@ long tawc_sigalt_commit(stack_t *cur, const stack_t *new_ss, int tid,
 /* Give a thread with no altstack a fallback slot (guest still reads
  * SS_DISABLE). Called on every trap: a compare once the thread has
  * one, so the exit(2) trap can always deliver even after musl unmaps
- * the thread's own stack. Best effort: no-op if the slab is exhausted
- * or apply fails. */
+ * the thread's own stack. Inside a guest SS_AUTODISARM handler every
+ * trap reads "no altstack"; those reuse the thread's lost fallback.
+ * Best effort: no-op if the slab is exhausted or apply fails. */
 void tawc_sigalt_ensure(stack_t *cur, tawc_sigalt_apply_fn apply);
 
-/* Thread is exiting: frees its retired slots and returns the state
+/* Thread is exiting: frees its other tagged slots and returns the state
  * byte of its live slot, or NULL. The handler is running on that slot,
  * so the caller zeroes the byte as its very last memory access before
  * the exit syscall (tawcroot_raw_syscall_off_stack's `release`). */

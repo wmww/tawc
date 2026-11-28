@@ -1,29 +1,10 @@
 /* Stateful virtual identity. See include/identity.h.
  *
- * One process-wide tawc_identity struct guarded by a seqlock, same
- * pattern as signal_shadow.c's sigaction shadow (even = stable, odd =
- * writer in progress; per-word relaxed atomics under the seq pair keep
- * the copies well-defined under the C memory model). POSIX identity is
- * process-wide — glibc broadcasts set*id to all threads — so a single
- * struct is the correct semantic, not an approximation.
- *
- * Writers are the trapped set*id syscalls plus the --exec-child
- * restore and the register-time reset. Readers are the get*id handlers
- * and the fake-decoration paths (chmod/chown gating). Multi-writer
- * safety comes from the CAS-claim spin on the sequence word.
- *
- * Known bounded failures (same stance as signal_shadow's action lock):
- * a set*id issued from a guest signal handler that interrupted another
- * set*id mid-write on the SAME thread would self-deadlock on the
- * writer claim; likewise an identity READER from such a handler —
- * get*id, or any syscall whose handler consults
- * tawcroot_identity_euid() (the chmod/chown privilege gates) — spins
- * on the odd seq forever; a fork while another thread holds the
- * writer lock leaves the child's seq odd forever. All need a guest
- * signal/fork landing inside a set*id's few-dozen-instruction write
- * window — no known workload does any of these. A vfork child calling
- * set*id before exec would corrupt the parent's view (address space
- * is shared) — same bounded-failure stance as the chroot globals.
+ * One process-wide tawc_identity under a seqlock (seqlock.h). POSIX
+ * identity is process-wide — glibc broadcasts set*id to all threads —
+ * so a single struct is the correct semantic. A vfork child calling
+ * set*id before exec changes the parent's view too (shared memory),
+ * like the chroot globals.
  *
  * Syscall semantics follow the kernel's (kernel/sys.c), applied to the
  * virtual state, with privilege ⇔ euid == 0 standing in for
@@ -38,77 +19,37 @@
 #include "dispatch.h"
 #include "errno_neg.h"
 #include "identity.h"
+#include "seqlock.h"
 #include "sysnr.h"
 #include "usercopy.h"
-
-/* Same AS-safety requirement as signal_shadow.c: these must be inline
- * lock-free ops, never a libgcc outline call that may take a mutex. */
-_Static_assert(__atomic_always_lock_free(sizeof(uint32_t), 0),
-	       "uint32_t atomics must be lock-free for AS-safety");
 
 _Static_assert(sizeof(tawc_identity) % sizeof(uint32_t) == 0,
 	       "identity must be word-copyable");
 #define IDENT_WORDS (sizeof(tawc_identity) / sizeof(uint32_t))
 
-static uint32_t      g_ident_seq;  /* even=stable, odd=writing */
-static tawc_identity g_ident;      /* protected by g_ident_seq */
+static uint32_t      g_ident_seq;
+static tawc_identity g_ident;
+
+void tawcroot_identity_get(tawc_identity *out)
+{
+	tawc_seq_read(&g_ident_seq, (uint32_t *)out,
+		      (const uint32_t *)&g_ident, IDENT_WORDS);
+}
+
+static uint32_t ident_writer_acquire(void)
+{
+	return tawc_seq_write_begin(&g_ident_seq);
+}
+
+static void ident_writer_release(uint32_t s, const tawc_identity *next)
+{
+	tawc_seq_write_end(&g_ident_seq, s, (uint32_t *)&g_ident,
+			   (const uint32_t *)next, IDENT_WORDS);
+}
 
 /* (uid_t)-1: "keep" in the setre*id/setres*id families, invalid in
  * set[ug]id. */
 #define ID_KEEP UINT32_MAX
-
-void tawcroot_identity_get(tawc_identity *out)
-{
-	uint32_t       *dst = (uint32_t *)out;
-	const uint32_t *src = (const uint32_t *)&g_ident;
-	for (;;) {
-		uint32_t s1 = __atomic_load_n(&g_ident_seq, __ATOMIC_ACQUIRE);
-		if (s1 & 1) continue;  /* writer in progress, retry */
-		for (size_t i = 0; i < IDENT_WORDS; i++)
-			dst[i] = __atomic_load_n(&src[i], __ATOMIC_RELAXED);
-		__atomic_thread_fence(__ATOMIC_ACQUIRE);
-		uint32_t s2 = __atomic_load_n(&g_ident_seq, __ATOMIC_RELAXED);
-		if (s1 == s2) return;
-		/* writer landed mid-copy, retry */
-	}
-}
-
-/* Claim the writer lock (seq goes odd). While held, g_ident is stable:
- * only writers mutate it and they serialize here, so the caller may
- * read g_ident with plain loads to compute its update. */
-static uint32_t ident_writer_acquire(void)
-{
-	for (;;) {
-		uint32_t s = __atomic_load_n(&g_ident_seq, __ATOMIC_RELAXED);
-		if (s & 1) continue;  /* another writer holds the lock */
-		uint32_t expected = s;
-		if (__atomic_compare_exchange_n(&g_ident_seq, &expected,
-						s + 1, 0,
-						__ATOMIC_ACQUIRE,
-						__ATOMIC_RELAXED))
-			return s;
-	}
-}
-
-/* Publish `next` and release (seq goes even). Also used on the error
- * path with an unmodified copy — a spurious seq bump only costs
- * concurrent readers one retry. */
-static void ident_writer_release(uint32_t s, const tawc_identity *next)
-{
-	/* Order the claim's odd-seq store before the data stores below.
-	 * Without this write barrier the data stores can become visible
-	 * before the odd seq, and a reader can copy fresh words while
-	 * both its seq reads still return the stale even value —
-	 * accepting a torn snapshot. Same reason Linux's
-	 * write_seqcount_begin needs smp_wmb(); pairs with the reader's
-	 * acquire fence. */
-	__atomic_thread_fence(__ATOMIC_RELEASE);
-	const uint32_t *src = (const uint32_t *)next;
-	uint32_t       *dst = (uint32_t *)&g_ident;
-	for (size_t i = 0; i < IDENT_WORDS; i++)
-		__atomic_store_n(&dst[i], src[i], __ATOMIC_RELAXED);
-	__atomic_store_n(&g_ident_seq, s + 2, __ATOMIC_RELEASE);
-}
 
 void tawcroot_identity_load(const tawc_identity *in)
 {
@@ -320,8 +261,15 @@ static long handle_setgroups(const tawcroot_syscall_args *args, ucontext_t *uc)
 	if (id.euid != 0) {
 		rv = TAWC_EPERM;
 	} else {
+		/* Sorted, like the kernel's groups_sort: getgroups reports
+		 * them in ascending order. */
 		id.ngroups = count;
-		for (uint32_t i = 0; i < count; i++) id.groups[i] = local[i];
+		for (uint32_t i = 0; i < count; i++) {
+			uint32_t g = local[i], j = i;
+			for (; j > 0 && id.groups[j - 1] > g; j--)
+				id.groups[j] = id.groups[j - 1];
+			id.groups[j] = g;
+		}
 	}
 	ident_writer_release(seq, &id);
 	return rv;

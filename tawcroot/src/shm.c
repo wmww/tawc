@@ -167,8 +167,8 @@ static long reopen_for_guest(struct tawcroot_shm_entry *e, int flags)
  * table was full: the fd stays usable internally but is NOT protected —
  * tawcroot_fd_is_reserved won't recognise it, so the trapped close()
  * forwards to the kernel and the guest really closes our memfd.
- * Unreachable in practice (64 slots vs ≤ 33 live users, and shm_unlink
- * gives its slot back). */
+ * The table is shared with the rootfs, binds, linkstore and socket
+ * parents; shm_unlink gives its slot back. */
 static void add_to_reserved_list(int fd)
 {
 	(void)tawcroot_fd_record_reserved(fd);
@@ -549,22 +549,9 @@ int tawcroot_shm_seal_fcntl(int fd, int op, long arg, long *ret)
 
 /* ---------- stat / statx synthesis ---------- */
 
-
-static void zero_stat(struct stat *out)
-{
-	uint8_t *p = (uint8_t *)out;
-	for (size_t i = 0; i < sizeof *out; i++) p[i] = 0;
-}
-
-static void zero_statx(struct statx *out)
-{
-	uint8_t *p = (uint8_t *)out;
-	for (size_t i = 0; i < sizeof *out; i++) p[i] = 0;
-}
-
 void tawcroot_shm_stat_dir(struct stat *out)
 {
-	zero_stat(out);
+	memset(out, 0, sizeof *out);
 	out->st_mode = S_IFDIR | 01777;  /* world-RWX with sticky, like /tmp */
 	out->st_nlink = 2;
 	out->st_uid = 0;
@@ -573,7 +560,7 @@ void tawcroot_shm_stat_dir(struct stat *out)
 
 void tawcroot_shm_statx_dir(struct statx *out, unsigned int mask)
 {
-	zero_statx(out);
+	memset(out, 0, sizeof *out);
 	out->stx_mode = (uint16_t)(S_IFDIR | 01777);
 	out->stx_nlink = 2;
 	out->stx_uid = 0;
@@ -603,7 +590,7 @@ void tawcroot_shm_statx_dir(struct statx *out, unsigned int mask)
 						     MFD_CLOEXEC);
 			if (pfd < 0) return;
 			struct statx px;
-			zero_statx(&px);
+			memset(&px, 0, sizeof px);
 			tawcroot_statx_fill_mnt_id((int)pfd, 0, STATX_MNT_ID,
 						   &px);
 			(void)tawc_close((int)pfd);
@@ -625,7 +612,7 @@ long tawcroot_shm_stat_name(const char *name, struct stat *out)
 	shm_unlock();
 	if (fd < 0) return TAWC_ENOENT;
 
-	zero_stat(out);
+	memset(out, 0, sizeof *out);
 	long rv = TAWC_RAW(TAWC_SYS_fstatat, fd, (long)"", (long)out,
 			   AT_EMPTY_PATH, 0, 0);
 	if (rv < 0) return rv;
@@ -645,7 +632,7 @@ long tawcroot_shm_statx_name(const char *name, struct statx *out,
 	shm_unlock();
 	if (fd < 0) return TAWC_ENOENT;
 
-	zero_statx(out);
+	memset(out, 0, sizeof *out);
 	long rv = tawc_statx(fd, "", AT_EMPTY_PATH, mask, out);
 	if (rv < 0) return rv;
 	out->stx_mode = (uint16_t)(S_IFREG | 0600);

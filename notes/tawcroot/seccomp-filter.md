@@ -2,39 +2,43 @@
 
 ## Seccomp filter
 
-Hand-written cBPF. The list of trapped syscalls is the runtime
-dispatch table — `prod_rootfs_init` walks it via
-`tawcroot_dispatch_trap_list` to collect every syscall number with a
-non-NULL slot, and `filter.c` emits the BPF program from that list
-and installs it. The dispatch table is the single source of truth
-shared between handler routing and the allowlist. Program structure:
+Generated cBPF (`filter_build.c`). The list of trapped syscalls is the
+runtime dispatch table: `prod_rootfs_init` walks it via
+`tawcroot_dispatch_trap_list`, `filter.c` adds each number's argument
+predicates (`tawcroot_dispatch_trap_if`) and installs the program. The
+dispatch table is the single source of truth shared between handler
+routing and the filter. Program structure:
 
 ```
-load arch from seccomp_data (offset 4)
-if arch != AUDIT_ARCH_<our-arch>: KILL_PROCESS  // can't happen, defense in depth
-// cBPF is 32-bit — compare instruction_pointer in two halves
-load instruction_pointer[31:0] from seccomp_data (offset 8)
-if lo32 != lo32(&tawcroot_raw_syscall_ret): goto not_stub
-load instruction_pointer[63:32] from seccomp_data (offset 12)
-if hi32 == hi32(&tawcroot_raw_syscall_ret): ALLOW  // our stub
-not_stub:
-load syscall_nr from seccomp_data (offset 0)
-switch (syscall_nr):
-  case openat: TRAP
-  case stat: TRAP
-  ...
-  default: ALLOW
+load arch (offset 4); != AUDIT_ARCH_<ours>: KILL_PROCESS
+load nr (offset 0)
+x86_64: nr >= 0x40000000 (x32 ABI): ERRNO(ENOSYS)
+binary search over the sorted trap set (JGE + JA per level,
+  linear JEQ scan of <= 4 at the leaves); not found: ALLOW
+found: predicates, if any (low word of args[i] >= k / == k); none
+  holds: ALLOW
+tail: instruction_pointer == &tawcroot_raw_syscall_ret (both 32-bit
+  halves, offsets 8 and 12): ALLOW, else TRAP
 ```
 
-**Implementation note:** seccomp cBPF operates on 32-bit words.
-`seccomp_data.instruction_pointer` is a `__u64` at offset 8 (after
-`int nr` at 0 and `__u32 arch` at 4); you must `BPF_LD_ABS_W` both
-halves (offsets 8 and 12) and compare each. On aarch64 with base 0x2000000000 the high 32 bits
-are non-zero — a filter that only checks the low half would
-mis-ALLOW guest code at a coincidentally matching low address.
+Untrapped numbers reach ALLOW having loaded only `arch` and `nr`. On
+5.11+ kernels that makes them constant-ALLOW in the seccomp action
+cache, so the kernel skips our filter for them entirely (host:
+`getppid` under tawcroot 66 → 41 ns, native 37). Without the cache
+(5.4, the OnePlus 9) an untrapped syscall walks at most 19
+instructions, a trapped one 22 (120 traps; the old linear chain walked
+~130). Inner nodes jump with `BPF_JA` (32-bit offset), so `jt`/`jf`
+stay small constants however large the set grows.
 
-That's ~45 BPF instructions, well within the kernel's filter
-limit.
+Predicates today: `close` traps only for fds at or above
+`TAWCROOT_RESERVED_FD_BASE` (the closefrom loops of fork+exec callers
+stay off the handler; fds reserved after install are covered too), and
+`getsockopt` traps only for option 17 (`SO_PEERCRED`, any level).
+The handler must still accept every argument shape: the stacked
+Android filter can trap ones our predicate lets through.
+
+On aarch64 with base 0x2000000000 the stub address's high 32 bits are
+non-zero, which is why both halves are compared.
 
 Two filters are active: Android's existing `untrusted_app` filter
 (already loaded by zygote before we got control), plus our filter

@@ -1,27 +1,12 @@
-/* Guest-visible SIGSYS state shadows for syscalls_control.c.
+/* Guest-visible SIGSYS state that the kernel never holds, for
+ * syscalls_control.c:
  *
- * Two pieces of state, with different scoping:
+ *   - "blocked": per thread, whether the guest's mask holds SIGSYS. The
+ *     real mask never does, or the next trap would kill the process.
+ *   - "action": the guest's process-wide sigaction(SIGSYS); the real
+ *     one stays our handler.
  *
- *   - "blocked": per-thread shadow tracking whether the guest blocked
- *     SIGSYS via rt_sigprocmask. POSIX: signal masks are per-thread,
- *     and the kernel mask in uc->uc_sigmask is per-thread for free,
- *     but we deliberately strip SIGSYS from it (to keep traps coming)
- *     so the shadow has to live separately. Implemented as a fixed
- *     open-address TID-keyed table with linear probing.
- *
- *   - "action": process-global shadow of the guest's sigaction(SIGSYS).
- *     POSIX: signal dispositions are process-wide. Implemented as a
- *     seqlock-protected byte buffer.
- *
- * Both helpers are pure (no syscalls), async-signal-safe, and safe to
- * call from multiple threads concurrently. They make no allocation
- * decisions and use only __atomic_* builtins on lock-free widths
- * (a _Static_assert in the .c locks that invariant in) — usable from
- * the `-nostdlib -ffreestanding` production binary and from hosted
- * glibc unit tests without translation.
- *
- * Issue: tawcroot-handler-signal-state-not-thread-safe.md
- */
+ * Pure (no syscalls), async-signal-safe, thread-safe. */
 
 #ifndef TAWCROOT_SIGNAL_SHADOW_H
 #define TAWCROOT_SIGNAL_SHADOW_H
@@ -38,18 +23,12 @@
 # error "unsupported arch"
 #endif
 
-/* Per-thread "blocked" shadow. tid is the kernel tid (gettid()).
- * Unknown tids default to 0 (not blocked). */
+/* Per-thread "blocked" shadow, keyed by kernel tid. Unknown tids read
+ * 0. A thread only writes its own tid. A full table drops new entries
+ * (their readback then omits SIGSYS). */
+#define TAWC_SIGSHADOW_TIDS 256
 int  tawc_sigshadow_blocked_get(int tid);
 void tawc_sigshadow_blocked_set(int tid, int blocked);
-
-/* Drop a tid's slot. Called from handle_exit on the dying thread before
- * forwarding the exit(2) syscall, so a future thread reusing this tid
- * sees the default (unblocked) state instead of the previous owner's
- * stale bit. Slot is tombstoned (probe-skipped, reclaimable by a later
- * blocked_set claim). Single-writer-per-tid: only the dying thread
- * itself calls this for its own tid. */
-void tawc_sigshadow_blocked_clear(int tid);
 
 /* Process-global sigaction shadow. _get fills `out` with exactly
  * TAWC_KERN_SIGACTION_SIZE bytes from the most recent _set, or all
@@ -57,15 +36,10 @@ void tawc_sigshadow_blocked_clear(int tid);
  * default — also matches a kernel SIG_DFL action, which is what the
  * guest expects to read back as the pre-call disposition). _set
  * publishes a new TAWC_KERN_SIGACTION_SIZE-byte snapshot. */
-void tawc_sigshadow_action_get(unsigned char *out);
-void tawc_sigshadow_action_set(const unsigned char *in);
+void tawc_sigshadow_action_get(void *out);
+void tawc_sigshadow_action_set(const void *in);
 
-/* Reset all state to "fresh process" — empty TID table, action unset.
- * For tests; not called from production. */
+/* Reset all state to "fresh process". For tests. */
 void tawc_sigshadow_reset(void);
-
-/* Capacity of the TID-keyed blocked table. Exposed so overflow tests
- * don't hard-code the constant. For tests; not called from production. */
-unsigned tawc_sigshadow_capacity(void);
 
 #endif
