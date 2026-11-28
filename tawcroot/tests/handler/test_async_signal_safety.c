@@ -88,7 +88,6 @@ static const char *const handler_objs[] = {
 	"syscalls_fd.c.o",
 	"syscalls_control.c.o",
 	"syscalls_socket.c.o",
-	"syscalls_exec.c.o",
 	"exec_handler.c.o",
 	/* Reached from handle_openat → open_proc_maps_shadow. Pure (no
 	 * external symbols today), but keeping it on the list catches a

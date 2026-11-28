@@ -182,7 +182,6 @@ PROD_C := \
     $(SRC_T)/src/proctitle.c \
     $(SRC_T)/src/exec_state.c \
     $(SRC_T)/src/exec_handler.c \
-    $(SRC_T)/src/syscalls_exec.c \
     $(SRC_T)/src/supervisor.c
 
 # Production sources also compiled into the cleat test orchestrator under

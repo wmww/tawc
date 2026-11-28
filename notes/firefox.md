@@ -216,9 +216,8 @@ clean shutdown. Once `toolkit.startup.recent_crashes` passes
 fork+execs itself** with `MOZ_SAFE_MODE_RESTART=1` and the original
 process exits 0 — no window, no output. Diagnosed June 2026 when both
 firefox integration tests failed: the relaunch additionally wedged on
-a tawcroot exec_lock leak (see `tawcroot/include/exec_handler.h`,
-fixed via the prepare/commit split + the
-`prod_vfork_exec_then_fork_exec_no_lock_leak` regression test); with
+a tawcroot exec_lock leak (the lock is gone; regression test
+`prod_vfork_exec_then_fork_exec_no_lock_leak`); with
 that fixed, the relaunch would instead come up in safe mode, which
 forces software rendering and breaks the AHB assertions.
 

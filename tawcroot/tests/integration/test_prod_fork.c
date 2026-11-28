@@ -264,11 +264,11 @@ test(prod_fork_exec_proc_self_exe_correct_in_child)
 	rh_rmrf(FAKE_ROOTFS);
 }
 
-/* exec_lock must not leak through a CLONE_VM (posix_spawn-shaped)
+/* Exec state must not leak through a CLONE_VM (posix_spawn-shaped)
  * child. The fixture vfork+execs argv[1] (sharing the parent's memory
- * — under the old held-across-execveat locking this left exec_lock
- * set in the parent), then fork+execs argv[1] again; the second exec
- * spun forever in the SIGSYS handler. Firefox hit this for real:
+ * — a since-removed exec lock was once left set in the parent), then
+ * fork+execs argv[1] again; the second exec spun forever in the
+ * SIGSYS handler. Firefox hit this for real:
  * glxtest is posix_spawn'd at startup, then the startup-crash
  * relaunch fork+execve wedged and Firefox silently never came up.
  *

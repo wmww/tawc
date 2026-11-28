@@ -412,7 +412,7 @@ covered by unit/hosted/smoke tests.)
   `open(missing, O_CREAT)` under an RO bind reports `EROFS` even
   when the *parent* is missing (kernel: `ENOENT`).
 - **`execveat(AT_SYMLINK_NOFOLLOW)` → `-ENOSYS`.** Honest placeholder
-  in syscalls_exec.c. Nothing we run uses the flag (`fexecve(3)` is
+  in exec_handler.c. Nothing we run uses the flag (`fexecve(3)` is
   AT_EMPTY_PATH), and -ENOSYS is safer than silently following the
   symlink. If a caller ever appears: NOFOLLOW-translate, leaf
   `fstatat`, symlink → -ELOOP, else proceed as the follow case.
