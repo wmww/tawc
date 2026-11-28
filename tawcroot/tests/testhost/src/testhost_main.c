@@ -124,20 +124,11 @@ static int parent_main(int argc, char **argv)
 
 int tawcroot_testhost_main(int argc, char **argv)
 {
-	int is_child = 0;
-	const char *rootfs = 0;
 	for (int i = 1; i < argc; i++) {
-		if (tawc_streq(argv[i], "--exec-child")) {
-			is_child = 1;
-		} else if (tawc_streq(argv[i], "-r") && i + 1 < argc) {
-			rootfs = argv[++i];
-		}
-		/* `-b src:dst` is parsed inside tawcroot_rootfs_smoke_main so it
-		 * has access to argv unmodified -- keep the dispatch loop
-		 * here narrow. */
+		if (tawc_streq(argv[i], "--exec-child"))
+			return tawcroot_child_main(argc, argv);
+		if (tawc_streq(argv[i], "-r"))
+			return tawcroot_rootfs_smoke_main(argc, argv);
 	}
-
-	if (is_child)            return tawcroot_child_main(argc, argv);
-	if (rootfs)              return tawcroot_rootfs_smoke_main_argv(argc, argv, rootfs);
 	return parent_main(argc, argv);
 }
