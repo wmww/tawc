@@ -52,15 +52,36 @@ find_ndk() {
     export ANDROID_NDK_HOME
 }
 
+# Keep only a caller's make options (-j, jobserver): a variable set
+# through MAKEFLAGS (EXTRA_CFLAGS=..., OUT=...) would change what gets
+# staged behind this script's back. OUT and EXTRA_CFLAGS are passed on
+# the command line for the same reason; only the EXTRA_CFLAGS env var
+# reaches the build, and it disables staging.
+flags=()
+first=1
+for w in ${MAKEFLAGS:-}; do
+    [ "$w" = "--" ] && break
+    case "$w" in
+        -*)  flags+=("$w") ;;
+        *=*) ;;
+        *)   [ "$first" = 1 ] && flags+=("$w") ;;
+    esac
+    first=0
+done
+export MAKEFLAGS="${flags[*]}"
+unset MAKEOVERRIDES MFLAGS
+EXTRA_CFLAGS="${EXTRA_CFLAGS:-}"
+
 # Honour a caller's MAKEFLAGS -j; otherwise use every core.
 JOBS=()
-case " ${MAKEFLAGS:-} " in *" -j"*|*" j"*) ;; *) JOBS=(-j"$(nproc)") ;; esac
+case " ${MAKEFLAGS} " in *" -j"*|*" j"*) ;; *) JOBS=(-j"$(nproc)") ;; esac
 
 run_make() {
     local abi="$1"; shift
     if [ "$CLEAN" = "1" ]; then rm -rf "$REPO_DIR/build/tawcroot-$abi"; fi
     echo "==> tawcroot ($abi): $*"
-    make -s --no-print-directory -C "$TAWCROOT_DIR" "${JOBS[@]}" ABI="$abi" "$@"
+    make -s --no-print-directory -C "$TAWCROOT_DIR" "${JOBS[@]}" ABI="$abi" \
+        OUT="$REPO_DIR/build/tawcroot-$abi" EXTRA_CFLAGS="$EXTRA_CFLAGS" "$@"
 }
 
 case "$ABI" in
@@ -78,7 +99,7 @@ case "$ABI" in
             out="$REPO_DIR/build/tawcroot-$abi/libtawcroot.so"
             if [ "${#TARGETS[@]}" -gt 1 ]; then
                 echo "    test build: not staged into jniLibs"
-            elif [ -n "${EXTRA_CFLAGS:-}" ]; then
+            elif [ -n "$EXTRA_CFLAGS" ]; then
                 echo "    EXTRA_CFLAGS set: not staged into jniLibs"
             else
                 jni="$REPO_DIR/app/src/main/jniLibs/$([ "$abi" = aarch64 ] && echo arm64-v8a || echo x86_64)"

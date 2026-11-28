@@ -577,6 +577,9 @@ tawcroot/build.sh --tests            # also build cleat runner + fixtures (no st
 `build.sh` drives `tawcroot/Makefile` (GNU make, also in F-Droid's
 buildserver image), which describes all ABIs; see
 [tawcroot/build-and-install.md](tawcroot/build-and-install.md).
+`OUT` and `EXTRA_CFLAGS` come from `build.sh`, never from the
+environment's `OUT` or `MAKEFLAGS` (`EXTRA_CFLAGS` in the environment
+is honoured but disables staging).
 The host test build is sanitized: the cleat `tests` orchestrator gets
 ASan+UBSan, the host `tawcroot`/`tawcroot-testhost` binaries get
 trap-mode UBSan. Needs gcc's `libasan`/`libubsan` runtimes, which ship

@@ -43,6 +43,11 @@ it determines the shipped bytes, which F-Droid reproduces.
 
 `build.sh` stages into jniLibs only for a plain prod build: not with
 `--testhost`/`--tests` (test builds) and not with `EXTRA_CFLAGS` set.
+It passes `OUT` and `EXTRA_CFLAGS` on the make command line and drops
+variable assignments from an inherited `MAKEFLAGS` (keeping `-j` and
+the jobserver), so an `OUT` in the environment (AOSP's `envsetup.sh`
+exports one) or `MAKEFLAGS='EXTRA_CFLAGS=…'` can't stage a stale or
+differently flagged binary.
 
 ## Installer integration
 
