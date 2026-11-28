@@ -6,6 +6,7 @@
 
 #include <fcntl.h>
 #include <stdio.h>
+#include <sys/inotify.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -76,6 +77,24 @@ rescue_test(rescue_slots_are_returned)
 	th_teardown(&v);
 }
 
+/* inotify_add_watch needs read permission on the watched inode. */
+rescue_test(rescue_inotify_watch_unreadable_file)
+{
+	th_view v;
+	th_setup(&v, "rescue-inotify");
+	test_true(rh_write_text(hp(&v, "/run/f"), "x\n"));
+	test_int_eq(chmod(hp(&v, "/run/f"), 0), 0);
+	int in = inotify_init1(IN_CLOEXEC);
+	test_true(in >= 0);
+	test_true(th_sys(TAWC_SYS_inotify_add_watch, in, "/run/f", IN_MODIFY,
+			 0, 0, 0) >= 0);
+	close(in);
+	struct stat st;
+	test_int_eq(stat(hp(&v, "/run/f"), &st), 0);
+	test_int_eq((long)(st.st_mode & 07777), 0);
+	th_teardown(&v);
+}
+
 register_dynamic_tests
 {
 	if (geteuid() == 0) return;
@@ -83,5 +102,6 @@ register_dynamic_tests
 #define REG(n) register_test(mod, c_sv(#n), test_##n, nullptr, nullptr)
 	REG(rescue_two_nested_unsearchable_dirs);
 	REG(rescue_slots_are_returned);
+	REG(rescue_inotify_watch_unreadable_file);
 #undef REG
 }

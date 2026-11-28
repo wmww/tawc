@@ -183,6 +183,7 @@ static int rescue_needs_leaf(long nr)
 	case TAWC_SYS_llistxattr:
 	case TAWC_SYS_removexattr:
 	case TAWC_SYS_lremovexattr:
+	case TAWC_SYS_inotify_add_watch:
 #if defined(__x86_64__)
 	case TAWC_SYS_open:
 	case TAWC_SYS_creat:
