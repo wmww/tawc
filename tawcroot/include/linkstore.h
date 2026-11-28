@@ -98,14 +98,10 @@ int tawcroot_linkstore_state(void);
  * (shm.c migration). -errno when there is no usable store. */
 long tawcroot_linkstore_tmp_dirfd(void);
 
-/* Resolver-side LATENT upgrade: a token symlink was encountered while
- * this process still believes no store exists (it started before
- * another process created the very first link — e.g. a shell whose
- * `ln` child minted the store; without this the parent's next open of
- * the new name ENOENTs until it mutates or restarts). Mirrors
- * store_lock's in-place upgrade. Cold: callers only reach it on
- * actual token hits. Returns the link/ dirfd, or -1 (not LATENT /
- * store still absent / open failed). */
+/* The link/ dirfd for token detection, opening a LATENT store in place
+ * if another process has created it since (a shell whose `ln` child
+ * minted the store must see the new names). -1 when no store is open.
+ * Cold: callers reach it on token hits or once per mutation. */
 int tawcroot_linkstore_latent_upgrade(void);
 
 /* Pure: does `target` (NUL-terminated symlink target text) carry the

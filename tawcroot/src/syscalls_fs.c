@@ -187,19 +187,26 @@ int tawcroot_fs_fd_in_ro_bind(int fd, int opath_passes)
 	return tawcroot_host_path_in_ro_bind(hostp, (size_t)n);
 }
 
-/* Probe (dirfd, path)'s leaf for an emulated name and open the OBJECT
- * with the guest's flags. One helper for handle_openat's two NOFOLLOW
- * shapes (O_PATH pre-probe / reactive post-ELOOP) so their flag
- * handling can't diverge. O_CREAT/O_EXCL are masked off the object
- * open — resolver-side store writes don't exist in any mode; -ENOENT
- * (not a token, or a dangling one) tells the caller to keep the name's
- * plain-symlink behavior, visible and unlinkable for cleanup. */
-static long open_emulated_leaf(int dirfd, const char *path, int flags,
-			       int mode)
+int tawcroot_fs_emulated_leaf(const struct fs_path *t,
+			      char tok[TAWCROOT_LINK_TOKEN_MAX])
+{
+	if (!t->path[0]) return 0;
+	if (tawcroot_store_link_fd < 0 &&
+	    tawcroot_linkstore_state() != TAWCROOT_STORE_LATENT)
+		return 0;
+	if (tawcroot_link_leaf_token(t->fd, t->path, tok,
+				     TAWCROOT_LINK_TOKEN_MAX) != 1)
+		return 0;
+	return tawcroot_linkstore_latent_upgrade() >= 0;
+}
+
+/* Open the OBJECT behind an emulated NOFOLLOW leaf with the guest's
+ * flags minus O_CREAT/O_EXCL; ENOENT when `t` is not an emulated name
+ * or the object is gone (the name then keeps plain-symlink behavior). */
+static long open_emulated_leaf(const struct fs_path *t, int flags, int mode)
 {
 	char tok[TAWCROOT_LINK_TOKEN_MAX];
-	if (tawcroot_link_leaf_token(dirfd, path, tok, sizeof tok) != 1)
-		return TAWC_ENOENT;
+	if (!tawcroot_fs_emulated_leaf(t, tok)) return TAWC_ENOENT;
 	return tawc_openat(tawcroot_store_link_fd, tok,
 			   flags & ~(O_CREAT | O_EXCL), mode);
 }
@@ -371,9 +378,8 @@ static long handle_openat(const tawcroot_syscall_args *args, ucontext_t *uc)
 	 * right for symlink objects too: an O_PATH fd to the symlink,
 	 * exactly what a real hardlinked symlink gives. Plain O_NOFOLLOW
 	 * is reactive (below): non-symlink hot paths pay nothing. */
-	if ((flags & O_NOFOLLOW) && (flags & O_PATH) &&
-	    tawcroot_store_link_fd >= 0 && !t.is_root) {
-		long ofd = open_emulated_leaf(t.fd, p, flags, mode);
+	if ((flags & O_NOFOLLOW) && (flags & O_PATH)) {
+		long ofd = open_emulated_leaf(&t, flags, mode);
 		if (ofd != TAWC_ENOENT) return ofd;
 	}
 
@@ -406,9 +412,8 @@ static long handle_openat(const tawcroot_syscall_args *args, ucontext_t *uc)
 	 * regular object opens (the name "is" a regular file), a symlink
 	 * object still ELOOPs, correctly. Dangling (ENOENT) returns the
 	 * original ELOOP, matching a plain dangling symlink. */
-	if (fd == TAWC_ELOOP && (flags & O_NOFOLLOW) &&
-	    tawcroot_store_link_fd >= 0 && !t.is_root) {
-		long ofd = open_emulated_leaf(t.fd, p, flags, mode);
+	if (fd == TAWC_ELOOP && (flags & O_NOFOLLOW)) {
+		long ofd = open_emulated_leaf(&t, flags, mode);
 		if (ofd != TAWC_ENOENT) return ofd;
 	}
 	/* See the O_CREAT retry above: the leaf turned out not to exist,
@@ -716,28 +721,23 @@ static long handle_readlinkat(const tawcroot_syscall_args *args,
 	 * symlink *object* (hardlink-of-a-symlink) forwards the object's
 	 * real target; a dangling token (object lost) keeps plain-symlink
 	 * behavior so the name stays visible and unlinkable. */
-	if (tawcroot_store_link_fd >= 0 && n > 0 &&
-	    n < (long)TAWCROOT_PATH_SCRATCH_SIZE) {
-		readlink_scratch[n] = 0;
-		const char *tokp;
-		if (tawcroot_link_target_is_token(readlink_scratch, &tokp)) {
-			struct stat ost;
-			long orv = TAWC_RAW(TAWC_SYS_fstatat,
-					    tawcroot_store_link_fd,
-					    (long)tokp, (long)&ost,
-					    AT_SYMLINK_NOFOLLOW, 0, 0);
-			if (orv == 0 && S_ISLNK(ost.st_mode)) {
-				char tok[TAWCROOT_LINK_TOKEN_MAX];
-				long ce2 = tawc_str_copy(tok, sizeof tok,
-							 tokp);
-				if (ce2 < 0) return TAWC_EINVAL;
-				n = tawc_readlinkat(tawcroot_store_link_fd,
-						    tok, readlink_scratch,
-						    TAWCROOT_PATH_SCRATCH_SIZE);
-				if (n < 0) return n;
-			} else if (orv == 0) {
+	const char *tokp;
+	int sfd;
+	if (n > 0 && n < (long)TAWCROOT_PATH_SCRATCH_SIZE &&
+	    (readlink_scratch[n] = 0,
+	     tawcroot_link_target_is_token(readlink_scratch, &tokp)) &&
+	    (sfd = tawcroot_linkstore_latent_upgrade()) >= 0) {
+		struct stat ost;
+		long orv = TAWC_RAW(TAWC_SYS_fstatat, sfd, (long)tokp,
+				    (long)&ost, AT_SYMLINK_NOFOLLOW, 0, 0);
+		if (orv == 0 && !S_ISLNK(ost.st_mode)) return TAWC_EINVAL;
+		if (orv == 0) {
+			char tok[TAWCROOT_LINK_TOKEN_MAX];
+			if (tawc_str_copy(tok, sizeof tok, tokp) < 0)
 				return TAWC_EINVAL;
-			}
+			n = tawc_readlinkat(sfd, tok, readlink_scratch,
+					    TAWCROOT_PATH_SCRATCH_SIZE);
+			if (n < 0) return n;
 		}
 	}
 	if (link_cls != TAWCROOT_PROC_LINK_EXE_OTHER &&
@@ -1065,13 +1065,9 @@ static long handle_unlinkat(const tawcroot_syscall_args *args, ucontext_t *uc)
 	 * store is open; AT_REMOVEDIR passes through (kernel ENOTDIRs a
 	 * symlink leaf itself). A non-READY store (newer version) gets a
 	 * plain unlink of the name symlink — object leaks, safe. */
-	if (!(flag & AT_REMOVEDIR) && tawcroot_store_link_fd >= 0) {
-		char tok[TAWCROOT_LINK_TOKEN_MAX];
-		if (tawcroot_link_leaf_token(t.fd, t.path, tok,
-					     sizeof tok) == 1 &&
-		    tawcroot_linkstore_state() == TAWCROOT_STORE_READY)
-			return tawcroot_link_del(tok, t.fd, t.path);
-	}
+	char tok[TAWCROOT_LINK_TOKEN_MAX];
+	if (!(flag & AT_REMOVEDIR) && tawcroot_fs_emulated_leaf(&t, tok))
+		return tawcroot_link_del(tok, t.fd, t.path);
 	return TAWC_RAW(TAWC_SYS_unlinkat, t.fd, (long)t.path, flag, 0, 0, 0);
 }
 
@@ -1123,16 +1119,12 @@ static long handle_utimensat(const tawcroot_syscall_args *args,
 	 * the object (the shared file's real mtime, visible through every
 	 * name). A dangling token (ENOENT) falls through — the name keeps
 	 * plain-symlink behavior. */
-	if ((flags & AT_SYMLINK_NOFOLLOW) && tawcroot_store_link_fd >= 0 &&
-	    !t.is_root) {
-		char tok[TAWCROOT_LINK_TOKEN_MAX];
-		if (tawcroot_link_leaf_token(t.fd, t.path, tok,
-					     sizeof tok) == 1) {
-			long rv = TAWC_RAW(TAWC_SYS_utimensat,
-					   tawcroot_store_link_fd, (long)tok,
-					   args->c, flags, 0, 0);
-			if (rv != TAWC_ENOENT) return rv;
-		}
+	char tok[TAWCROOT_LINK_TOKEN_MAX];
+	if ((flags & AT_SYMLINK_NOFOLLOW) &&
+	    tawcroot_fs_emulated_leaf(&t, tok)) {
+		long rv = TAWC_RAW(TAWC_SYS_utimensat, tawcroot_store_link_fd,
+				   (long)tok, args->c, flags, 0, 0);
+		if (rv != TAWC_ENOENT) return rv;
 	}
 	return TAWC_RAW(TAWC_SYS_utimensat, t.fd, (long)p,
 			args->c, flags, 0, 0);
@@ -1188,17 +1180,13 @@ static long handle_fchownat(const tawcroot_syscall_args *args, ucontext_t *uc)
 	 * the fake-root branch's existence probe is already correct
 	 * against the name (present name → success, dangling included:
 	 * plain-symlink behavior). ENOENT (dangling) falls through. */
+	char tok[TAWCROOT_LINK_TOKEN_MAX];
 	if (!priv && (flags & AT_SYMLINK_NOFOLLOW) &&
-	    tawcroot_store_link_fd >= 0 && !t.is_root) {
-		char tok[TAWCROOT_LINK_TOKEN_MAX];
-		if (tawcroot_link_leaf_token(t.fd, t.path, tok,
-					     sizeof tok) == 1) {
-			long rv = TAWC_RAW(TAWC_SYS_fchownat,
-					   tawcroot_store_link_fd, (long)tok,
-					   args->c, args->d,
-					   AT_SYMLINK_NOFOLLOW, 0);
-			if (rv != TAWC_ENOENT) return rv;
-		}
+	    tawcroot_fs_emulated_leaf(&t, tok)) {
+		long rv = TAWC_RAW(TAWC_SYS_fchownat, tawcroot_store_link_fd,
+				   (long)tok, args->c, args->d,
+				   AT_SYMLINK_NOFOLLOW, 0);
+		if (rv != TAWC_ENOENT) return rv;
 	}
 	if (!priv)
 		return TAWC_RAW(TAWC_SYS_fchownat, t.fd, (long)p,

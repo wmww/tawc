@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include "linkstore.h"
 #include "path.h"
 #include "path_scratch.h"
 
@@ -62,6 +63,12 @@ int tawcroot_fs_proc_shadow_classify_at(struct tawcroot_path_scratch *scratch,
 /* 1 iff `fd`'s kernel-side path lies in an RO part of the view (the
  * fd-based metadata-write check; see syscalls_fs.c). */
 int tawcroot_fs_fd_in_ro_bind(int fd, int opath_passes);
+
+/* 1 and `tok` filled when `t`'s leaf is an emulated hardlink name (a
+ * token symlink) and the store is open — a LATENT store is opened on
+ * the hit. The one gate every NOFOLLOW surface uses. */
+int tawcroot_fs_emulated_leaf(const struct fs_path *t,
+			      char tok[TAWCROOT_LINK_TOKEN_MAX]);
 
 /* Per-file registrars, called from tawcroot_fs_register. */
 void tawcroot_fs_stat_register(void);

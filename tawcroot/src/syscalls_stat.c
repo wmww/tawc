@@ -35,13 +35,11 @@
  * the entry is not an emulated name (or the object is missing — the
  * dangling name then keeps behaving as a plain symlink, which keeps it
  * visible and unlinkable for cleanup). */
-static int stat_fixup_emulated(int fd, const char *path, struct stat *local)
+static int stat_fixup_emulated(const struct fs_path *t, struct stat *local)
 {
-	if (tawcroot_store_link_fd < 0) return 0;
 	if (!S_ISLNK(local->st_mode)) return 0;
 	char tok[TAWCROOT_LINK_TOKEN_MAX];
-	if (tawcroot_link_leaf_token(fd, path, tok, sizeof tok) != 1)
-		return 0;
+	if (!tawcroot_fs_emulated_leaf(t, tok)) return 0;
 	struct stat ost;
 	long rv = TAWC_RAW(TAWC_SYS_fstatat, tawcroot_store_link_fd,
 			   (long)tok, (long)&ost, AT_SYMLINK_NOFOLLOW, 0, 0);
@@ -213,7 +211,7 @@ static long handle_newfstatat(const tawcroot_syscall_args *args,
 			   (long)&local, rv_flags, 0, 0);
 	if (rv == 0) {
 		if (pmode == TAWCROOT_PATH_NOFOLLOW)
-			(void)stat_fixup_emulated(t.fd, t.path, &local);
+			(void)stat_fixup_emulated(&t, &local);
 		else
 			stat_fix_nlink_in_store(t.fd, t.path, &local);
 	}
@@ -503,12 +501,11 @@ static long handle_statx(const tawcroot_syscall_args *args, ucontext_t *uc)
 	 * NOFOLLOW leaf that is an emulated name → statx the object and
 	 * report the sidecar count; FOLLOW result landing in the store →
 	 * count fix only. */
-	if (rv == 0 && tawcroot_store_link_fd >= 0) {
+	if (rv == 0) {
+		char tok[TAWCROOT_LINK_TOKEN_MAX];
 		if (pmode == TAWCROOT_PATH_NOFOLLOW &&
 		    (local.stx_mode & S_IFMT) == S_IFLNK) {
-			char tok[TAWCROOT_LINK_TOKEN_MAX];
-			if (tawcroot_link_leaf_token(t.fd, t.path, tok,
-						     sizeof tok) == 1) {
+			if (tawcroot_fs_emulated_leaf(&t, tok)) {
 				struct statx ox;
 				long orv = tawc_statx(
 					tawcroot_store_link_fd, tok,
@@ -528,7 +525,8 @@ static long handle_statx(const tawcroot_syscall_args *args, ucontext_t *uc)
 						mask, &local);
 				}
 			}
-		} else if (t.fd == tawcroot_store_link_fd && !t.is_root) {
+		} else if (t.fd == tawcroot_store_link_fd &&
+			   tawcroot_store_link_fd >= 0 && !t.is_root) {
 			local.stx_nlink = (unsigned int)
 				tawcroot_link_count_for_stat(t.path);
 			local.stx_mask |= STATX_NLINK;

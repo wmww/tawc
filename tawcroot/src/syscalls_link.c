@@ -117,9 +117,7 @@ static long linkat_empty_path(struct tawcroot_path_scratch *scratch,
 
 	/* Same LATENT upgrade as handle_linkat: the host-path compares
 	 * below need the canonical store path only store_open derives. */
-	if (tawcroot_store_link_fd < 0 &&
-	    tawcroot_linkstore_state() == TAWCROOT_STORE_LATENT)
-		(void)tawcroot_linkstore_latent_upgrade();
+	(void)tawcroot_linkstore_latent_upgrade();
 
 	char *hostp = scratch->buf[2];
 	long hn = tawcroot_proc_fd_to_host_path(olddirfd, hostp,
@@ -287,9 +285,7 @@ static long handle_linkat(const tawcroot_syscall_args *args, ucontext_t *uc)
 	 * host policy allows lnk_file links, a nested token object (both
 	 * names ENOENT) where it doesn't. Cold: linkat only, and one
 	 * existence probe per call while LATENT. */
-	if (tawcroot_store_link_fd < 0 &&
-	    tawcroot_linkstore_state() == TAWCROOT_STORE_LATENT)
-		(void)tawcroot_linkstore_latent_upgrade();
+	(void)tawcroot_linkstore_latent_upgrade();
 
 	if (tawcroot_store_link_fd >= 0) {
 		int  ready = tawcroot_linkstore_state()
@@ -303,8 +299,7 @@ static long handle_linkat(const tawcroot_syscall_args *args, ucontext_t *uc)
 				if (*q == '/') return TAWC_ENOTDIR;
 			add_tok = told.path;
 		} else if (src_mode == TAWCROOT_PATH_NOFOLLOW &&
-			   tawcroot_link_leaf_token(told.fd, told.path, tok,
-						    sizeof tok) == 1) {
+			   tawcroot_fs_emulated_leaf(&told, tok)) {
 			add_tok = tok;
 		} else if (src_mode == TAWCROOT_PATH_FOLLOW) {
 			/* Mandatory backstop: FOLLOW spellings the resolver
@@ -442,24 +437,16 @@ static long do_renameat(int olddirfd, const char *oldpath,
 	 * EXCHANGE atomically swaps the two entries with no count change;
 	 * src-emulated needs nothing (opaque targets are location-
 	 * independent). */
-	if (tawcroot_store_link_fd >= 0 &&
-	    !(rflags & (RENAME_NOREPLACE | RENAME_EXCHANGE))) {
-		char ntok[TAWCROOT_LINK_TOKEN_MAX];
-		if (tawcroot_link_leaf_token(tnew.fd, tnew.path, ntok,
-					     sizeof ntok) == 1) {
-			char otok[TAWCROOT_LINK_TOKEN_MAX];
-			if (tawcroot_link_leaf_token(told.fd, told.path, otok,
-						     sizeof otok) == 1 &&
-			    tawc_streq(otok, ntok))
-				return 0;
-			if (tawcroot_linkstore_state()
-			    == TAWCROOT_STORE_READY)
-				return tawcroot_link_clobber(
-					told.fd, told.path,
-					tnew.fd, tnew.path, rflags);
-			/* Non-READY store: plain rename below — the
-			 * clobbered object leaks (overcount, safe). */
-		}
+	char ntok[TAWCROOT_LINK_TOKEN_MAX], otok[TAWCROOT_LINK_TOKEN_MAX];
+	if (!(rflags & (RENAME_NOREPLACE | RENAME_EXCHANGE)) &&
+	    tawcroot_fs_emulated_leaf(&tnew, ntok)) {
+		if (tawcroot_fs_emulated_leaf(&told, otok) &&
+		    tawc_streq(otok, ntok))
+			return 0;
+		/* A non-READY store renames plainly inside; the
+		 * clobbered object leaks (overcount, safe). */
+		return tawcroot_link_clobber(told.fd, told.path,
+					     tnew.fd, tnew.path, rflags);
 	}
 	return TAWC_RAW(TAWC_SYS_renameat2, told.fd, (long)told.path,
 			tnew.fd, (long)tnew.path, rflags, 0);

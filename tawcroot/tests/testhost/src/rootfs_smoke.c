@@ -1779,19 +1779,16 @@ static int test_xattr_dispatch(void)
 		rv >= 0 || rv == -95);
 	tawc_io_kv_dec("    rv", rv);
 
-	/* l*xattr against the rootfs root (suffix=="") must short-
-	 * circuit to -EOPNOTSUPP. The handler dispatches through
-	 * /proc/self/fd/<n>, which IS itself a magic symlink in
-	 * procfs — the kernel's NOFOLLOW lsetxattr would target the
-	 * procfs entry rather than the dirfd's underlying inode.
-	 * The handler returns -EOPNOTSUPP rather than misroute. */
+	/* l*xattr on the rootfs root acts on the directory itself. */
 	INLINE_SYS6(TAWC_SYS_lgetxattr, "/", "user.tawcroot.test",
 		    buf, sizeof buf, 0, 0, rv);
-	fails += tawc_io_step("lgetxattr(\"/\") -> -EOPNOTSUPP", rv == -95);
+	fails += tawc_io_step("lgetxattr(\"/\") -> -ENODATA / -EOPNOTSUPP",
+			      rv == -61 || rv == -95);
 	tawc_io_kv_dec("    rv", rv);
 	INLINE_SYS6(TAWC_SYS_llistxattr, "/", buf, sizeof buf,
 		    0, 0, 0, rv);
-	fails += tawc_io_step("llistxattr(\"/\") -> -EOPNOTSUPP", rv == -95);
+	fails += tawc_io_step("llistxattr(\"/\") -> >=0 / -EOPNOTSUPP",
+			      rv >= 0 || rv == -95);
 	tawc_io_kv_dec("    rv", rv);
 
 	/* getxattr (FOLLOW variant) on the rootfs root is fine —

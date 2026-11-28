@@ -784,7 +784,7 @@ int tawcroot_linkstore_state(void)
 
 int tawcroot_linkstore_latent_upgrade(void)
 {
-	if (g_state == TAWCROOT_STORE_READY) return tawcroot_store_link_fd;
+	if (tawcroot_store_link_fd >= 0) return tawcroot_store_link_fd;
 	if (g_state != TAWCROOT_STORE_LATENT) return -1;
 	mu_lock();
 	if (g_state == TAWCROOT_STORE_LATENT &&
@@ -792,7 +792,7 @@ int tawcroot_linkstore_latent_upgrade(void)
 		if (store_open(1) < 0) g_state = TAWCROOT_STORE_OFF;
 	}
 	mu_unlock();
-	return g_state == TAWCROOT_STORE_READY ? tawcroot_store_link_fd : -1;
+	return tawcroot_store_link_fd;
 }
 
 void tawcroot_linkstore_configure(const char *store_host_path)

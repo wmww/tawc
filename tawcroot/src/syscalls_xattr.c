@@ -19,78 +19,56 @@
 #include "tawc_string.h"
 #include "tawc_uapi.h"
 
-/* Path-bearing xattr handlers. The xattr syscalls don't have an *at
- * family; we route through `/proc/self/fd/<base_fd>/<suffix>`. The
- * `l*xattr` variants don't follow leaf symlinks: we use NOFOLLOW path
- * mode (so the resolver leaves the leaf alone) and dispatch to the
- * matching `l*xattr` syscall (the kernel handles the leaf-NOFOLLOW
- * itself).
- *
- * Empty-suffix corner case: if the guest path resolves to the rootfs/
- * bind dir itself (`use_empty == 1`), the dispatched path is just
- * `/proc/self/fd/<n>`, which IS a symlink in procfs. FOLLOW variants
- * are correct (the kernel walks the magic symlink and lands on the
- * dirfd's underlying inode); NOFOLLOW variants would target the
- * procfs entry itself rather than the dirfd's inode — semantically
- * wrong, so we short-circuit `l*xattr` on the empty suffix with
- * -EOPNOTSUPP. Programs almost never l*xattr the rootfs/bind root
- * directly, but the code shouldn't silently misroute when they do.
- *
- * `f*xattr` (fd-based) is NOT trapped — fds are opaque to us and the
- * kernel's resolution against an open fd is already correct.
- *
- * Most calls will return -EOPNOTSUPP / -ENOTSUP from the kernel
- * (Android app-private storage doesn't carry xattrs); the value of
- * trapping is that the guest sees the right errno against the right
- * path rather than a host-relative error. */
-#define DECLARE_PATH_XATTR(name, sysnr, narg, pmode, pintent)             \
-static long handle_##name(const tawcroot_syscall_args *args, ucontext_t *uc) \
-{                                                                          \
-	(void)uc;                                                          \
-	const char *gpath = (const char *)(uintptr_t)args->a;                  \
-	if (!gpath) return TAWC_EFAULT;                                        \
-	TAWCROOT_PATH_SCRATCH_AUTO(scratch);                                   \
-	struct fs_path t;                                                      \
-	long e = tawcroot_fs_translate_at(scratch, 0, AT_FDCWD, gpath,         \
-					  pmode, pintent, &t);                 \
-	if (e) return e;                                                   \
-	if (t.is_root && (pmode) == TAWCROOT_PATH_NOFOLLOW) {                  \
-		return TAWC_EOPNOTSUPP; /* see big comment above */            \
-	}                                                                      \
-	char *host_path = scratch->buf[2];                                      \
-	long bp = tawc_proc_fd_path(host_path,                                  \
-				    TAWCROOT_PATH_SCRATCH_SIZE,               \
-				    t.fd, t.path);                             \
-	if (bp < 0) return bp;                                             \
-	return TAWC_RAW(sysnr, (long)host_path,                            \
-			args->b, args->c, args->d,                         \
-			(narg) > 4 ? args->e : 0,                          \
-			(narg) > 5 ? args->f : 0);                         \
+/* Path xattr calls have no *at form: route through
+ * /proc/self/fd/<fd>/<suffix>. "/." for a root keeps l*xattr on the
+ * directory, not on the magic link; an emulated NOFOLLOW leaf targets
+ * the object (a dangling one keeps acting on the name). */
+static const struct {
+	int nr, nofollow, write;
+} path_xattrs[] = {
+	{ TAWC_SYS_setxattr,     0, 1 }, { TAWC_SYS_lsetxattr,    1, 1 },
+	{ TAWC_SYS_getxattr,     0, 0 }, { TAWC_SYS_lgetxattr,    1, 0 },
+	{ TAWC_SYS_listxattr,    0, 0 }, { TAWC_SYS_llistxattr,   1, 0 },
+	{ TAWC_SYS_removexattr,  0, 1 }, { TAWC_SYS_lremovexattr, 1, 1 },
+};
+
+static long xattr_at(const tawcroot_syscall_args *args, char *host,
+		     int fd, const char *suffix)
+{
+	long bp = tawc_proc_fd_path(host, TAWCROOT_PATH_SCRATCH_SIZE, fd,
+				    suffix);
+	if (bp < 0) return bp;
+	return TAWC_RAW(args->nr, (long)host, args->b, args->c, args->d,
+			args->e, 0);
 }
 
-DECLARE_PATH_XATTR(setxattr,     TAWC_SYS_setxattr,     5, TAWCROOT_PATH_FOLLOW,
-		   TAWCROOT_PATH_INTENT_WRITE)
-DECLARE_PATH_XATTR(lsetxattr,    TAWC_SYS_lsetxattr,    5, TAWCROOT_PATH_NOFOLLOW,
-		   TAWCROOT_PATH_INTENT_WRITE)
-DECLARE_PATH_XATTR(getxattr,     TAWC_SYS_getxattr,     4, TAWCROOT_PATH_FOLLOW,
-		   TAWCROOT_PATH_INTENT_READ)
-DECLARE_PATH_XATTR(lgetxattr,    TAWC_SYS_lgetxattr,    4, TAWCROOT_PATH_NOFOLLOW,
-		   TAWCROOT_PATH_INTENT_READ)
-DECLARE_PATH_XATTR(listxattr,    TAWC_SYS_listxattr,    3, TAWCROOT_PATH_FOLLOW,
-		   TAWCROOT_PATH_INTENT_READ)
-DECLARE_PATH_XATTR(llistxattr,   TAWC_SYS_llistxattr,   3, TAWCROOT_PATH_NOFOLLOW,
-		   TAWCROOT_PATH_INTENT_READ)
-DECLARE_PATH_XATTR(removexattr,  TAWC_SYS_removexattr,  2, TAWCROOT_PATH_FOLLOW,
-		   TAWCROOT_PATH_INTENT_WRITE)
-DECLARE_PATH_XATTR(lremovexattr, TAWC_SYS_lremovexattr, 2, TAWCROOT_PATH_NOFOLLOW,
-		   TAWCROOT_PATH_INTENT_WRITE)
+static long handle_path_xattr(const tawcroot_syscall_args *args,
+			      ucontext_t *uc)
+{
+	(void)uc;
+	size_t i = 0;
+	while (path_xattrs[i].nr != args->nr) i++;
+	int nofollow = path_xattrs[i].nofollow;
+	TAWCROOT_PATH_SCRATCH_AUTO(scratch);
+	struct fs_path t;
+	long e = tawcroot_fs_translate_at(
+		scratch, 0, AT_FDCWD, (const char *)(uintptr_t)args->a,
+		nofollow ? TAWCROOT_PATH_NOFOLLOW : TAWCROOT_PATH_FOLLOW,
+		path_xattrs[i].write ? TAWCROOT_PATH_INTENT_WRITE
+				     : TAWCROOT_PATH_INTENT_READ, &t);
+	if (e) return e;
+	char *host = scratch->buf[2];
+	char tok[TAWCROOT_LINK_TOKEN_MAX];
+	if (nofollow && tawcroot_fs_emulated_leaf(&t, tok)) {
+		long rv = xattr_at(args, host, tawcroot_store_link_fd, tok);
+		if (rv != TAWC_ENOENT) return rv;
+	}
+	return xattr_at(args, host, t.fd, t.is_root ? "." : t.path);
+}
 
-/* fd-based xattr WRITERS (stage 2). Previously untrapped by design —
- * the kernel's fd resolution is already correct — but an fd opened
- * read-only through an RO bind still accepts metadata writes on the
- * host-RW mount, so trap, RO-check, and pass through raw otherwise.
- * The read-side f*xattr (fgetxattr/flistxattr) stay untrapped. Mostly
- * EOPNOTSUPP on app-data anyway; same-fs RO binds need the refusal. */
+/* fd xattr writers are trapped only for the RO-bind check: an fd opened
+ * read-only through an RO bind still writes metadata on the host-RW
+ * mount. fgetxattr/flistxattr stay untrapped. */
 static long handle_fsetxattr(const tawcroot_syscall_args *args,
 			     ucontext_t *uc)
 {
@@ -114,21 +92,9 @@ static long handle_fremovexattr(const tawcroot_syscall_args *args,
 
 void tawcroot_fs_xattr_register(void)
 {
-	/* Path-bearing xattr family. f*xattr variants take an fd and stay
-	 * untrapped — the kernel's fd-based resolution is already correct.
-	 * Most of these will return -EOPNOTSUPP on Android app-private
-	 * storage; trapping ensures the failure is against the guest-
-	 * visible path rather than a host-relative one. */
-	tawcroot_dispatch_install(TAWC_SYS_setxattr,    handle_setxattr);
-	tawcroot_dispatch_install(TAWC_SYS_lsetxattr,   handle_lsetxattr);
-	tawcroot_dispatch_install(TAWC_SYS_getxattr,    handle_getxattr);
-	tawcroot_dispatch_install(TAWC_SYS_lgetxattr,   handle_lgetxattr);
-	tawcroot_dispatch_install(TAWC_SYS_listxattr,   handle_listxattr);
-	tawcroot_dispatch_install(TAWC_SYS_llistxattr,  handle_llistxattr);
-	tawcroot_dispatch_install(TAWC_SYS_removexattr, handle_removexattr);
-	tawcroot_dispatch_install(TAWC_SYS_lremovexattr,handle_lremovexattr);
-	/* fd-based xattr writers — trapped for the RO-bind stage-2 check
-	 * only; non-RO fds pass through raw. */
+	for (size_t i = 0; i < sizeof path_xattrs / sizeof *path_xattrs; i++)
+		tawcroot_dispatch_install(path_xattrs[i].nr,
+					  handle_path_xattr);
 	tawcroot_dispatch_install(TAWC_SYS_fsetxattr,   handle_fsetxattr);
 	tawcroot_dispatch_install(TAWC_SYS_fremovexattr,handle_fremovexattr);
 }

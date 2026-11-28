@@ -101,6 +101,28 @@ static void make_pair(TestCtx *test_ctx, const char *src, const char *dst)
 	tawcroot_test_raw_hook = NULL;
 }
 
+/* Make the pair in a forked "other process" so this one stays LATENT —
+ * a shell whose `ln` child creates the store. */
+static void mint_pair_in_sibling(TestCtx *test_ctx, const char *src,
+				 const char *dst)
+{
+	pid_t pid = fork();
+	test_true(pid >= 0);
+	if (pid == 0) {
+		tawcroot_test_raw_hook = eperm_linkat_hook;
+		tawcroot_handler_fn fn = tawcroot_dispatch_get(TAWC_SYS_linkat);
+		tawcroot_syscall_args a = {
+			.nr = TAWC_SYS_linkat, .a = AT_FDCWD, .b = (long)src,
+			.c = AT_FDCWD, .d = (long)dst, .e = 0,
+		};
+		_exit(fn && fn(&a, NULL) == 0 ? 0 : 1);
+	}
+	int wst = -1;
+	test_true(waitpid(pid, &wst, 0) == pid);
+	test_true(WIFEXITED(wst) && WEXITSTATUS(wst) == 0);
+	test_int_eq(tawcroot_linkstore_state(), TAWCROOT_STORE_LATENT);
+}
+
 /* ------------------------------------------------------------------ */
 /* Core fidelity                                                       */
 
@@ -1159,21 +1181,7 @@ test(linkstore_latent_session_upgrades_on_token_read)
 	 * fork so THIS process's linkstore state stays LATENT — the
 	 * classic shape is a shell whose `ln` child creates the store,
 	 * then the shell itself reads the new name. */
-	pid_t pid = fork();
-	test_true(pid >= 0);
-	if (pid == 0) {
-		tawcroot_test_raw_hook = eperm_linkat_hook;
-		tawcroot_handler_fn fn = tawcroot_dispatch_get(TAWC_SYS_linkat);
-		tawcroot_syscall_args a = {
-			.nr = TAWC_SYS_linkat, .a = AT_FDCWD, .b = (long)"/run/f",
-			.c = AT_FDCWD, .d = (long)"/run/l1", .e = 0,
-		};
-		_exit(fn && fn(&a, NULL) == 0 ? 0 : 1);
-	}
-	int wst = -1;
-	test_true(waitpid(pid, &wst, 0) == pid);
-	test_true(WIFEXITED(wst) && WEXITSTATUS(wst) == 0);
-	test_int_eq(tawcroot_linkstore_state(), TAWCROOT_STORE_LATENT);
+	mint_pair_in_sibling(test_ctx, "/run/f", "/run/l1");
 
 	/* First token ENCOUNTER upgrades in place: reads work without a
 	 * mutation or restart. */
@@ -1183,6 +1191,117 @@ test(linkstore_latent_session_upgrades_on_token_read)
 	test_int_eq(lstat_guest("/run/l1", &st), 0);
 	test_true(S_ISREG(st.st_mode));
 	test_int_eq((long)st.st_nlink, 2);
+
+	store_teardown();
+	th_teardown(&v);
+}
+
+/* A LATENT process must treat a sibling-minted name as emulated on
+ * every NOFOLLOW surface, not just after a FOLLOW access upgraded it. */
+test(linkstore_latent_nofollow_surfaces)
+{
+	for (int op = 0; op < 6; op++) {
+		th_view v;
+		th_setup(&v, "ls-latnf");
+		store_setup(&v);
+		write_file(test_ctx, "/run/f", "lnf\n");
+		write_file(test_ctx, "/run/new", "new\n");
+		mint_pair_in_sibling(test_ctx, "/run/f", "/run/l1");
+
+		struct stat st;
+		char lnk[64];
+		long dfd, n;
+		unsigned char buf[4096];
+		switch (op) {
+		case 0:
+			test_int_eq(lstat_guest("/run/l1", &st), 0);
+			test_true(S_ISREG(st.st_mode));
+			test_int_eq((long)st.st_nlink, 2);
+			break;
+		case 1:
+			test_int_eq(th_sys(TAWC_SYS_readlinkat, AT_FDCWD,
+					   "/run/l1", lnk, sizeof lnk, 0, 0),
+				    TAWC_EINVAL);
+			break;
+		case 2:  /* counted DEL */
+			test_int_eq(th_sys(TAWC_SYS_unlinkat, AT_FDCWD,
+					   "/run/l1", 0, 0, 0, 0), 0);
+			break;
+		case 3:  /* counted CLOBBER */
+			test_int_eq(th_sys(TAWC_SYS_renameat2, AT_FDCWD,
+					   "/run/new", AT_FDCWD, "/run/l1",
+					   0, 0), 0);
+			break;
+		case 4:
+			dfd = th_sys(TAWC_SYS_openat, AT_FDCWD, "/run/l1",
+				     O_PATH | O_NOFOLLOW, 0, 0, 0);
+			test_true(dfd >= 0);
+			test_int_eq(th_sys(TAWC_SYS_fstat, dfd, &st,
+					   0, 0, 0, 0), 0);
+			test_true(S_ISREG(st.st_mode));
+			test_int_eq(close((int)dfd), 0);
+			break;
+		case 5:
+			dfd = th_sys(TAWC_SYS_openat, AT_FDCWD, "/run",
+				     O_RDONLY | O_DIRECTORY, 0, 0, 0);
+			test_true(dfd >= 0);
+			n = th_sys(TAWC_SYS_getdents64, dfd, buf, sizeof buf,
+				   0, 0, 0);
+			test_int_eq(close((int)dfd), 0);
+			for (long in = 0; in < n;) {
+				unsigned short reclen;
+				memcpy(&reclen, buf + in + 16, 2);
+				if (strcmp((char *)buf + in + 19, "l1") == 0)
+					test_int_eq(buf[in + 18], DT_UNKNOWN);
+				in += reclen;
+			}
+			break;
+		}
+		test_int_eq(tawcroot_linkstore_state(), TAWCROOT_STORE_READY);
+		if (op == 2 || op == 3) {
+			test_int_eq(lstat_guest("/run/f", &st), 0);
+			test_int_eq((long)st.st_nlink, 1);
+		}
+
+		store_teardown();
+		th_teardown(&v);
+	}
+}
+
+/* l*xattr on an emulated name acts on the shared object, like utimensat
+ * and fchownat — not on the token symlink (user.* there is EPERM). */
+test(linkstore_lxattr_hits_object)
+{
+	th_view v;
+	th_setup(&v, "ls-lxattr");
+	store_setup(&v);
+
+	write_file(test_ctx, "/run/f", "x\n");
+	write_file(test_ctx, "/run/probe", "p\n");
+	long probe = th_sys(TAWC_SYS_setxattr, "/run/probe", "user.k", "v", 1,
+			    0, 0);
+	if (probe == 0) {  /* the fs carries user xattrs */
+		make_pair(test_ctx, "/run/f", "/run/l1");
+		test_int_eq(th_sys(TAWC_SYS_lsetxattr, "/run/l1", "user.k",
+				   "w", 1, 0, 0), 0);
+		char val[8] = {0};
+		test_int_eq(th_sys(TAWC_SYS_lgetxattr, "/run/f", "user.k",
+				   val, sizeof val, 0, 0), 1);
+		test_int_eq(val[0], 'w');
+		test_true(th_sys(TAWC_SYS_llistxattr, "/run/f", val,
+				 sizeof val, 0, 0, 0) > 0);
+		test_int_eq(th_sys(TAWC_SYS_lremovexattr, "/run/l1", "user.k",
+				   0, 0, 0, 0), 0);
+	}
+	/* Root: the directory itself, not the /proc magic link. */
+	char list[256];
+	long rv = th_sys(TAWC_SYS_llistxattr, "/", list, sizeof list,
+			 0, 0, 0);
+	test_true(rv >= 0 || rv == TAWC_EOPNOTSUPP);
+	test_int_eq(th_sys(TAWC_SYS_llistxattr, "/", list, sizeof list,
+			   0, 0, 0),
+		    th_sys(TAWC_SYS_listxattr, "/", list, sizeof list,
+			   0, 0, 0));
 
 	store_teardown();
 	th_teardown(&v);
@@ -1198,21 +1317,7 @@ test(linkstore_latent_linkat_of_token_name_adds)
 
 	/* Sibling process mints the store + first cluster; this process
 	 * stays LATENT. */
-	pid_t pid = fork();
-	test_true(pid >= 0);
-	if (pid == 0) {
-		tawcroot_test_raw_hook = eperm_linkat_hook;
-		tawcroot_handler_fn fn = tawcroot_dispatch_get(TAWC_SYS_linkat);
-		tawcroot_syscall_args a = {
-			.nr = TAWC_SYS_linkat, .a = AT_FDCWD, .b = (long)"/run/f",
-			.c = AT_FDCWD, .d = (long)"/run/l1", .e = 0,
-		};
-		_exit(fn && fn(&a, NULL) == 0 ? 0 : 1);
-	}
-	int wst = -1;
-	test_true(waitpid(pid, &wst, 0) == pid);
-	test_true(WIFEXITED(wst) && WEXITSTATUS(wst) == 0);
-	test_int_eq(tawcroot_linkstore_state(), TAWCROOT_STORE_LATENT);
+	mint_pair_in_sibling(test_ctx, "/run/f", "/run/l1");
 
 	/* link(2) of the existing emulated name from the LATENT process
 	 * must ADD to the same cluster — treating it as a plain symlink
