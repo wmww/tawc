@@ -12,6 +12,7 @@
 #include "path_orchestrate.h"
 #include "path_resolve.h"
 #include "path_scratch.h"
+#include "rescue.h"
 #include "tawc_string.h"
 
 /* Re-route the folded suffix through a bind if it matches the longest
@@ -176,6 +177,11 @@ tawcroot_path_result tawcroot_path_walk(const char *guest_path,
 		int token_hit = 0;
 		e = tawcroot_path_resolve_symlinks(root_fd, out_suffix, out_cap,
 						   walk_mode, &token_hit);
+		/* An unsearchable directory on the way: hand the walked part
+		 * to the DAC-override rescue so a fake-root retry can widen
+		 * it. Only the walked prefix — its components are verified
+		 * symlink-free, so widening can't follow a link off the view. */
+		if (e == TAWC_EACCES) tawcroot_rescue_note(root_fd, out_suffix);
 		if (e < 0) { r.err = e; return r; }
 		if (token_hit) {
 			int sfd = tawcroot_store_link_fd;

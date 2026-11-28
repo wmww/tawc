@@ -208,6 +208,7 @@ long tawcroot_path_resolve_symlinks(int root_fd, char *suf, size_t cap,
 
 		if (n == TAWC_EINVAL) continue;      /* not a symlink */
 		if (n == TAWC_ENOENT) return 0;      /* the syscall reports it */
+		if (n == TAWC_EACCES) suf[end] = 0;  /* the denied prefix */
 		if (n < 0) return n;
 		if (n == 0) return TAWC_ENOENT;      /* empty target */
 		if ((size_t)n == TAWCROOT_PATH_SCRATCH_SIZE)

@@ -23,8 +23,9 @@
  * routes the rest into the bind, and the rootfs's shadowed entries
  * under the mount point play no part. A missing component also stops
  * the walk with success (the syscall reports the kernel's own error).
- * Any other readlink error is returned; -ELOOP past SYMLOOP_MAX (40)
- * links, -ENAMETOOLONG when a splice overflows `cap`.
+ * Any other readlink error is returned; on -EACCES `suf` is cut to the
+ * prefix whose lookup was denied. -ELOOP past SYMLOOP_MAX (40) links,
+ * -ENAMETOOLONG when a splice overflows `cap`.
  *
  * Hardlink emulation (linkstore.h): a `tawcroot:link:<token>` target
  * that is not a symlink object stops the walk with `suf` rewritten to
