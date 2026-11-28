@@ -31,6 +31,7 @@ Tess's Android Wayland Compositor (TAWC) is an Android app plus rootfs/build scr
 - Do not edit `app/icon.svg` unless explicitly asked — it is the hand-drawn source of truth for the app icon. Every other form of the mark is generated from it by `scripts/gen-icon.sh`; after an asked-for icon change, run that script and commit the SVG plus all four generated files together. See [notes/building.md](notes/building.md) ("App icon").
 - Keep prose, comments, errors, and commit messages short unless extra detail is genuinely useful.
 - Keep production logging sparse. Do not log per-frame work, per-input events, test-only milestones, or high-volume protocol chatter; prefer explicit query/debug surfaces for tests.
+- NEVER write anything to GitHub without explicit instructions. Do not open or comment on GitHub issues or PRs.
 
 ## Releases
 - Full process: [notes/release.md](notes/release.md). Versions are a plain counter (`1`, `2`, …); `versionName` in `app/build.gradle.kts` is the single source, `versionCode` derives from it.
