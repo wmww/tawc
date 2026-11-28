@@ -167,6 +167,6 @@ What has worked for several agents editing tawcroot at once:
 - Test builds (`--testhost`/`--tests`, as `test.sh --device` does) and
   `EXTRA_CFLAGS` builds don't stage into `app/src/main/jniLibs`, so they
   can't clobber the APK binary.
-- Merge conflicts concentrate in the Makefile's `PROD_ORDER` list and in
-  these notes; keep edits to both small and rebase often.
+- Merge conflicts concentrate in these notes; keep edits small and
+  rebase often.
 

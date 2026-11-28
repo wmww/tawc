@@ -37,9 +37,9 @@ Gradle's `buildTawcroot<Abi>` (a `preBuild` dependency) runs
 Incremental: `-MMD -MP` header deps, plus a stamp per object class in
 `build/tawcroot-$(ABI)/.obj/*.stamp` holding its compiler + flags (and
 for links, the object list), so `EXTRA_CFLAGS`, NDK, ABI, path or
-source-set changes rebuild what they affect. Source lists are
-wildcards, except that the prod link order is pinned (`PROD_ORDER`):
-it determines the shipped bytes, which F-Droid reproduces.
+source-set changes rebuild what they affect. Source lists are sorted
+wildcards, so the prod link order (and with it the shipped bytes,
+which F-Droid reproduces) depends only on the file names.
 
 `build.sh` stages into jniLibs only for a plain prod build: not with
 `--testhost`/`--tests` (test builds) and not with `EXTRA_CFLAGS` set.
