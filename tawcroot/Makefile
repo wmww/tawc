@@ -108,6 +108,15 @@ PROGRAMS_DEFINES := $(shell awk -v out='$(OUT)' \
 # OBJ/OUT suffix, not a flag on this tree. Sanitizer errors abort the
 # orchestrator (-fno-sanitize-recover=all) and fail the run.
 TESTS_SANFLAGS := -fsanitize=address,undefined -fno-sanitize-recover=all
+
+# Per-checkout scratch dir, so parallel worktrees never share fixed test
+# paths. Kept short: AF_UNIX tests need sun_path headroom. test.sh reads it
+# back from the stamp to wipe it; the stamp also rebuilds the test objects
+# when the path changes.
+TEST_TMPDIR := /tmp/tawcroot-test-$(shell printf %s '$(REPO)' | sha1sum | cut -c1-8)
+TEST_TMPDIR_STAMP := $(OUT)/test-tmpdir
+$(shell mkdir -p $(OUT); [ "$$(cat $(TEST_TMPDIR_STAMP) 2>/dev/null)" = '$(TEST_TMPDIR)' ] || echo '$(TEST_TMPDIR)' > $(TEST_TMPDIR_STAMP))
+
 TESTS_CFLAGS := \
     -std=c23 -O2 -fno-strict-aliasing $(TESTS_SANFLAGS) -D_GNU_SOURCE \
     -fno-tree-loop-distribute-patterns \
@@ -125,7 +134,7 @@ TESTS_CFLAGS := \
     -DTAWCROOT_PROD_OBJ_DIR=\"$(OBJ)/prod/tawcroot/src\" \
     $(PROGRAMS_DEFINES) \
     -DTAWCROOT_ANDROID_FILTER_WRAP=\"$(OUT)/androidfilter/wrap\" \
-    -DTAWCROOT_TEST_TMPDIR=\"/tmp\" \
+    -DTAWCROOT_TEST_TMPDIR=\"$(TEST_TMPDIR)\" \
     -MMD -MP
 
 TESTS_LDFLAGS := $(TESTS_SANFLAGS) -lm -pthread
@@ -578,6 +587,8 @@ $(OUT)/tawcroot: $(PROD_OBJS) | $(OUT)
 
 $(OUT)/tawcroot-testhost: $(TESTHOST_OBJS) | $(OUT)
 	$(CC) $(TAWC_LDFLAGS) -Wl,-soname,tawcroot-testhost $^ -o $@
+
+$(TESTS_OBJS): $(TEST_TMPDIR_STAMP)
 
 $(OUT)/tests: $(TESTS_OBJS) | $(OUT)
 	$(CC) $^ $(TESTS_LDFLAGS) -o $@

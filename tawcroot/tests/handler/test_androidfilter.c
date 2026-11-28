@@ -54,6 +54,7 @@
 #include <unistd.h>
 
 #include "steps.h"
+#include "../integration/rootfs_helpers.h"
 
 #ifndef TAWCROOT_ANDROID_FILTER_WRAP
 # error "TAWCROOT_ANDROID_FILTER_WRAP must be passed via -D from tawcroot/Makefile"
@@ -77,12 +78,6 @@ static bool write_file(const char *path, const char *contents)
 	return ok;
 }
 
-static void rmrf(const char *path)
-{
-	char cmd[PATH_MAX + 32];
-	snprintf(cmd, sizeof cmd, "rm -rf '%s'", path);
-	(void)!system(cmd);
-}
 
 static bool build_fake_rootfs(const char *root)
 {
@@ -153,9 +148,9 @@ static bool build_bindsrc(const char *path)
 
 register_dynamic_tests
 {
-	rmrf(FAKE_ROOTFS);
-	rmrf(FAKE_ROOTFS_SIBLING);
-	rmrf(FAKE_BINDSRC);
+	rh_rmrf(FAKE_ROOTFS);
+	rh_rmrf(FAKE_ROOTFS_SIBLING);
+	rh_rmrf(FAKE_BINDSRC);
 	if (!build_fake_rootfs(FAKE_ROOTFS)) {
 		register_test_problem(
 			c_sv("androidfilter"), c_sv("fake_rootfs_setup"),
@@ -203,7 +198,7 @@ register_dynamic_tests
 	 * tests). Rebuild between runs so one suite's leftovers — or a
 	 * cleanup bug — can't cascade into the next suite's results. */
 #define REBUILD_FIXTURE_OR_RETURN() do { \
-		rmrf(FAKE_ROOTFS); \
+		rh_rmrf(FAKE_ROOTFS); \
 		if (!build_fake_rootfs(FAKE_ROOTFS)) { \
 			register_test_problem( \
 				c_sv("androidfilter"), c_sv("fake_rootfs_rebuild"), \
@@ -261,7 +256,7 @@ register_dynamic_tests
 	                                      prefix_nostatx, args);
 #undef REBUILD_FIXTURE_OR_RETURN
 
-	rmrf(FAKE_ROOTFS);
-	rmrf(FAKE_ROOTFS_SIBLING);
-	rmrf(FAKE_BINDSRC);
+	rh_rmrf(FAKE_ROOTFS);
+	rh_rmrf(FAKE_ROOTFS_SIBLING);
+	rh_rmrf(FAKE_BINDSRC);
 }

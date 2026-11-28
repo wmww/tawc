@@ -47,6 +47,7 @@
 #include <unistd.h>
 
 #include "steps.h"
+#include "../integration/rootfs_helpers.h"
 
 #ifndef TAWCROOT_TEST_TMPDIR
 # define TAWCROOT_TEST_TMPDIR "/tmp"
@@ -71,14 +72,6 @@ static bool write_file(const char *path, const char *contents)
 	return ok;
 }
 
-/* Recursive rmrf via shell -- predictable trees, single-digit files,
- * no need for ftw. */
-static void rmrf(const char *path)
-{
-	char cmd[PATH_MAX + 32];
-	snprintf(cmd, sizeof cmd, "rm -rf '%s'", path);
-	(void)!system(cmd);
-}
 
 /* Build the minimal rootfs the rootfs syscall smoke expects:
  *   <root>/etc/probe          -- "hello-from-rootfs"
@@ -186,9 +179,9 @@ static bool build_bindsrc(const char *path)
 
 register_dynamic_tests
 {
-	rmrf(FAKE_ROOTFS);
-	rmrf(FAKE_ROOTFS_SIBLING);
-	rmrf(FAKE_BINDSRC);
+	rh_rmrf(FAKE_ROOTFS);
+	rh_rmrf(FAKE_ROOTFS_SIBLING);
+	rh_rmrf(FAKE_BINDSRC);
 	if (!build_fake_rootfs(FAKE_ROOTFS)) {
 		register_test_problem(
 			c_sv("rootfs_syscalls_smoke"), c_sv("fake_rootfs_setup"),
@@ -234,7 +227,7 @@ register_dynamic_tests
 
 	/* Best-effort cleanup. The rootfs is small and the test runner is
 	 * short-lived; if cleanup fails there's nothing meaningful to do. */
-	rmrf(FAKE_ROOTFS);
-	rmrf(FAKE_ROOTFS_SIBLING);
-	rmrf(FAKE_BINDSRC);
+	rh_rmrf(FAKE_ROOTFS);
+	rh_rmrf(FAKE_ROOTFS_SIBLING);
+	rh_rmrf(FAKE_BINDSRC);
 }

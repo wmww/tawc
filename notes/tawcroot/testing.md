@@ -78,7 +78,10 @@ fixtures, and the androidfilter wrap) to the canonical on-device
 scratch dir `$TAWC_SCRATCH` (`/data/local/tmp/tawc-dev/`, see
 `scripts/lib/tawc-scratch.sh`), then exec's it as adb shell. Same
 binary shape as host mode — just a different ABI and a different
-`TAWCROOT_TEST_TMPDIR` (`$TAWC_SCRATCH/tt-rootless` vs `/tmp`).
+`TAWCROOT_TEST_TMPDIR` (`$TAWC_SCRATCH/tt-rootless` vs a per-checkout
+`/tmp/tawcroot-test-<hash>`, which host `test.sh` wipes before and after
+the run and holds a per-checkout lock around, so parallel worktrees don't
+collide).
 PASSTHROUGH filters propagate to the orchestrator verbatim, exit
 code is the orchestrator's own (captured via an `__exit=$?` sentinel
 because adb shell isn't always a clean exit-code passthrough).

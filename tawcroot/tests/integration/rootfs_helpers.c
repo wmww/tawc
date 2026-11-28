@@ -26,10 +26,21 @@ static int rmrf_one(const char *p, const struct stat *st, int type,
 	return 0;
 }
 
+static int rmrf_unlock(const char *p, const struct stat *st, int type,
+		       struct FTW *ftw)
+{
+	(void)ftw;
+	if ((type == FTW_D || type == FTW_DNR) && (st->st_mode & 0700) != 0700)
+		(void)chmod(p, (st->st_mode & 07777) | 0700);
+	return 0;
+}
+
 /* In-process: fork+exec of sh and rm costs ~30 ms a call on Android,
- * and the kill matrices call this hundreds of times. */
+ * and the kill matrices call this hundreds of times. The pre-order pass
+ * makes dirs writable first: a dead run can leave a 0555 rootfs behind. */
 void rh_rmrf(const char *path)
 {
+	(void)nftw(path, rmrf_unlock, 32, FTW_PHYS);
 	(void)nftw(path, rmrf_one, 32, FTW_DEPTH | FTW_PHYS);
 }
 
@@ -126,6 +137,14 @@ bool rh_make_marker_path(char *out, size_t cap, const char *tag)
 			 TAWCROOT_TEST_TMPDIR "/tawc-test-%s-%d-%ld%09ld",
 			 tag, (int)getpid(), (long)ts.tv_sec, ts.tv_nsec);
 	return n > 0 && (size_t)n < cap;
+}
+
+/* The host scratch base is per-checkout (see Makefile); nothing else
+ * creates it. Priority 101 runs before cleat's registration
+ * constructors, which build rootfs trees under it. */
+__attribute__((constructor(101))) static void rh_make_tmpdir(void)
+{
+	(void)rh_mkdir_p(TAWCROOT_TEST_TMPDIR, 0755);
 }
 
 bool rh_poll_for_path(const char *path, int ticks)

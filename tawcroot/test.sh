@@ -69,15 +69,30 @@ fi
 
 # ---- host mode -----------------------------------------------------------
 if [ "$MODE" = "host" ]; then
+    OUT="$REPO_DIR/build/tawcroot-host"
+    mkdir -p "$OUT"
+    # One run per checkout at a time: build and scratch dir are shared.
+    exec 9>"$OUT/.test.lock"
+    flock -n 9 || { echo "==> waiting for another test.sh in this checkout"; flock 9; }
     if [ "$BUILD" = "1" ]; then
         "$TAWCROOT_DIR/build.sh" --abi=host
     fi
-    BIN="$REPO_DIR/build/tawcroot-host/tests"
+    BIN="$OUT/tests"
     [ -x "$BIN" ] || { echo "ERROR: $BIN missing — drop --no-build?" >&2; exit 1; }
+    # Per-checkout scratch dir baked in by the Makefile. Wipe it before
+    # (a dead run may have left read-only trees) and after the run.
+    TEST_TMPDIR=$(cat "$OUT/test-tmpdir")
+    wipe_tmpdir() {
+        chmod -R u+rwx "$TEST_TMPDIR" 2>/dev/null || true
+        rm -rf "$TEST_TMPDIR"
+    }
+    wipe_tmpdir
+    trap wipe_tmpdir EXIT
     # The host tests binary is built with ASan+UBSan (see Makefile).
     # Callers can override by exporting their own ASAN_OPTIONS.
     export ASAN_OPTIONS="${ASAN_OPTIONS:-detect_stack_use_after_return=1:strict_string_checks=1}"
-    exec "$BIN" "${PASSTHROUGH[@]}"
+    "$BIN" "${PASSTHROUGH[@]}"
+    exit $?
 fi
 
 # ---- device mode ---------------------------------------------------------
@@ -177,7 +192,8 @@ done
 # shell_data_file, and that one syscall is not worth making device tests need
 # root. Same story for the successful-bind AF_UNIX socket tests (they create a
 # sock_file); test_socket_handlers.c probes and self-skips them on device.
-adb shell "rm -rf $TMPDIR_ON_DEVICE/tawcroot-test-rootfs-* && mkdir -p $TMPDIR_ON_DEVICE"
+# chmod first: a dead run can leave a 0555 rootfs behind.
+adb shell "chmod -R u+rwx $TMPDIR_ON_DEVICE 2>/dev/null; rm -rf $TMPDIR_ON_DEVICE/tawcroot-test-rootfs-* && mkdir -p $TMPDIR_ON_DEVICE"
 
 # Forward PASSTHROUGH filters verbatim — the cross-compiled cleat
 # orchestrator parses them with the same grammar as the host build.

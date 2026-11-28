@@ -21,7 +21,7 @@
 #include <stddef.h>
 #include <sys/types.h>
 
-/* `rm -rf <path>` via /bin/sh — predictable trees, no need for ftw. */
+/* `rm -rf <path>` in-process; also removes dirs left read-only. */
 void rh_rmrf(const char *path);
 
 bool rh_mkdir_p(const char *path, mode_t mode);
