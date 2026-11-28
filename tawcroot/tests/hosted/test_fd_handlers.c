@@ -20,6 +20,7 @@
 #include <unistd.h>
 
 #include "hosted.h"
+#include "linkstore_fixture.h"
 
 #include "errno_neg.h"
 #include "fdtab.h"
@@ -296,11 +297,25 @@ test(hosted_close_range_keeps_reserved_fds_alive)
 
 /* --- getdents64 /proc/self/fd filter vs real kernel output -------------- */
 
+/* Pass 1 also runs with rootfs "/" and an open store, where /proc/self/fd
+ * is "under the rootfs" too: the reserved-fd filter must still win. */
 test(hosted_getdents64_hides_reserved_fds_in_proc_self_fd)
 {
+  for (int slash_root = 0; slash_root < 2; slash_root++) {
 	th_view v;
 	th_setup(&v, "fd-dents");
 	th_add_bind(&v, "/mnt/host");  /* a second reserved fd */
+	char saved_root[sizeof tawcroot_rootfs_host_path];
+	size_t saved_len = tawcroot_rootfs_host_path_len;
+	memcpy(saved_root, tawcroot_rootfs_host_path, sizeof saved_root);
+	if (slash_root) {
+		store_setup(&v);
+		test_int_eq(mkdir(g_store, 0700), 0);
+		tawcroot_linkstore_configure(g_store);
+		test_true(tawcroot_store_link_fd >= 0);
+		strcpy(tawcroot_rootfs_host_path, "/");
+		tawcroot_rootfs_host_path_len = 1;
+	}
 
 	int pfd = open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
 	test_true(pfd >= 0);
@@ -342,7 +357,11 @@ test(hosted_getdents64_hides_reserved_fds_in_proc_self_fd)
 	test_nonnull(strstr(names, self_needle));
 
 	test_int_eq(close(pfd), 0);
+	memcpy(tawcroot_rootfs_host_path, saved_root, sizeof saved_root);
+	tawcroot_rootfs_host_path_len = saved_len;
+	if (slash_root) store_teardown();
 	th_teardown(&v);
+  }
 }
 
 test(hosted_getdents64_non_proc_dir_unfiltered)

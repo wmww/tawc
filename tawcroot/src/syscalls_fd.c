@@ -401,40 +401,26 @@ static long handle_getdents64(const tawcroot_syscall_args *args,
 	                          proc_link, TAWCROOT_PATH_SCRATCH_SIZE);
 	if (ln <= 0 || ln >= (long)TAWCROOT_PATH_SCRATCH_SIZE) return n;
 
-	/* Hardlink emulation: emulated names must not advertise DT_LNK
-	 * (type-trusting walkers would never stat into the fixed-up stat
-	 * handlers — the file would silently vanish from find/rg results).
-	 * Rewrite DT_LNK → DT_UNKNOWN for rootfs-view dirs — in-buffer
-	 * byte flip, zero extra syscalls beyond the probe that already
-	 * ran. Only when a store is open; without one the flip would cost
-	 * lstats for nothing. */
-	if (tawcroot_host_path_under(proc_link, (size_t)ln,
-	                             tawcroot_rootfs_host_path,
-	                             tawcroot_rootfs_host_path_len) &&
-	    tawcroot_linkstore_latent_upgrade() >= 0)
-		return tawcroot_dirent_filter_delink_types(buf, n);
-
+	/* /proc/<pid>/fd first: with `-r /` it is also "under the rootfs". */
 	if (!tawcroot_dirent_filter_is_proc_fd_link(proc_link, ln)) {
-		/* Bind dirs need the same rewrite — the NOFOLLOW stat
-		 * fixups apply inside binds, so a token name there (legacy
-		 * of the pre-gate code; linkat no longer plants them) would
-		 * otherwise say DT_LNK while fstatat says S_IFREG. Gate on
-		 * the store's own fs first: cross-fs binds (/system,
-		 * procfs) cannot hold objects, so they skip both the
-		 * reverse-translation walk and the flip. */
-		if (tawcroot_linkstore_latent_upgrade() >= 0 &&
-		    tawcroot_store_dev) {
-			struct stat dst;
-			char *gv = scratch->buf[1];
-			if (TAWC_RAW(TAWC_SYS_fstat, fd, (long)&dst,
-				     0, 0, 0, 0) == 0 &&
-			    (unsigned long)dst.st_dev == tawcroot_store_dev &&
-			    tawcroot_host_path_to_guest_abs(
-				    proc_link, (size_t)ln, gv,
-				    TAWCROOT_PATH_SCRATCH_SIZE) > 0)
-				return tawcroot_dirent_filter_delink_types(
-					buf, n);
-		}
+		/* Emulated names must not advertise DT_LNK: type-trusting
+		 * walkers would never stat into the fixed-up handlers. Every
+		 * DT_LNK in rootfs-view and same-fs bind dirs becomes
+		 * DT_UNKNOWN (in-buffer, no extra syscalls). Cross-fs binds
+		 * (/system, procfs) cannot hold token names. */
+		if (tawcroot_linkstore_latent_upgrade() < 0) return n;
+		if (tawcroot_host_path_under(proc_link, (size_t)ln,
+		                             tawcroot_rootfs_host_path,
+		                             tawcroot_rootfs_host_path_len))
+			return tawcroot_dirent_filter_delink_types(buf, n);
+		struct stat dst;
+		char *gv = scratch->buf[1];
+		if (tawcroot_store_dev &&
+		    TAWC_RAW(TAWC_SYS_fstat, fd, (long)&dst, 0, 0, 0, 0) == 0 &&
+		    (unsigned long)dst.st_dev == tawcroot_store_dev &&
+		    tawcroot_host_path_to_guest_abs(proc_link, (size_t)ln, gv,
+		                                    TAWCROOT_PATH_SCRATCH_SIZE) > 0)
+			return tawcroot_dirent_filter_delink_types(buf, n);
 		return n;
 	}
 
