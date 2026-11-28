@@ -443,3 +443,21 @@ test(hosted_accept_fault_closes_connection)
 	close(lfd);
 	th_teardown(&v);
 }
+
+/* An AF_UNIX address longer than sockaddr_un is EINVAL, as natively;
+ * it used to be clamped and translated. */
+test(hosted_unix_addr_too_long_is_einval)
+{
+	th_view v;
+	th_setup(&v, "sock-toolong");
+	char buf[128] = { 0 };
+	struct sockaddr_un *sa = (struct sockaddr_un *)buf;
+	sa->sun_family = AF_UNIX;
+	strcpy(sa->sun_path, "/run/x.sock");
+	int fd = socket(AF_UNIX, SOCK_DGRAM, 0);
+	test_int_eq(th_sys(TAWC_SYS_connect, fd, buf, 112, 0, 0, 0), -EINVAL);
+	test_int_eq(th_sys(TAWC_SYS_sendto, fd, "x", 1, 0, buf, 128), -EINVAL);
+	test_int_eq(th_sys(TAWC_SYS_bind, fd, buf, 111, 0, 0, 0), -EINVAL);
+	close(fd);
+	th_teardown(&v);
+}

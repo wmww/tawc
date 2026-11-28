@@ -298,6 +298,7 @@ static long translate_unix_sockaddr(const void *guest_addr, long addrlen,
 {
 	*close_fd = -1;
 	if (!guest_addr || addrlen < (long)sizeof(uint16_t)) return 0;
+	long full_len = addrlen;
 	if (addrlen > (long)sizeof(struct tawc_sockaddr_un))
 		addrlen = sizeof(struct tawc_sockaddr_un);
 
@@ -306,6 +307,8 @@ static long translate_unix_sockaddr(const void *guest_addr, long addrlen,
 	if (e < 0) return TAWC_EFAULT;
 
 	if (un_in.sun_family != AF_UNIX_FAMILY) return 0;
+	/* The kernel's unix_validate_addr. */
+	if (full_len > (long)sizeof(struct tawc_sockaddr_un)) return TAWC_EINVAL;
 
 	long path_bytes = addrlen - (long)sizeof(uint16_t);
 	if (path_bytes <= 0) return 0;            /* nameless / autobind */
