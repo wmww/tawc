@@ -200,7 +200,6 @@ SRC_C_PROD=(
     "$TAWCROOT_DIR/src/loader_elf.c"
     "$TAWCROOT_DIR/src/loader_map.c"
     "$TAWCROOT_DIR/src/loader_stack.c"
-    "$TAWCROOT_DIR/src/loader_io_prod.c"
     "$TAWCROOT_DIR/src/loader_exec.c"
     "$TAWCROOT_DIR/src/proctitle.c"
     "$TAWCROOT_DIR/src/exec_state.c"

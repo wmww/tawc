@@ -174,8 +174,7 @@
    work landed incrementally and the doc was lying about what's done.
    The original "manual loader is the long pole" framing is obsolete:
    the loader works end-to-end on host for both static and dynamic
-   guests with full argv/envp/auxv (`tawcroot/tests/unit/test_loader_smoke*`,
-   `tawcroot/tests/integration/test_prod_exec`, `tawcroot/tests/integration/test_exec_child`,
+   guests with full argv/envp/auxv (`tawcroot/tests/integration/test_exec_child`,
    `tawcroot/tests/integration/test_exec_via_handler`).
 
    **All sub-stages 2a-2g pass on host x86_64. Cross-builds (aarch64,

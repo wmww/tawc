@@ -197,11 +197,11 @@ tawcroot/                            # everything tawcroot-specific lives here
 │   ├── sigalt.c        # undersized-altstack substitution slab
 │   ├── supervisor.c    # shared bootstrap: rootfs fd, binds, handler, masks
 │   ├── loader_elf.c    # ELF phdr parsing
-│   ├── loader_map.c    # PT_LOAD mmap/mprotect, AT_PHDR computation
+│   ├── loader_map.c    # ELF header reads, PT_LOAD mmap/mprotect, AT_PHDR
 │   ├── loader_stack.c  # synthesize argv/envp/auxv on a fresh stack
 │   ├── loader_exec.c   # --exec-child main: load guest + jump, shebang chain
-│   ├── loader_io_prod.c # production loader I/O vtable (raw syscalls)
-│   ├── syscalls_{fs,fd,control,exec,socket}.c # per-syscall handlers
+│   ├── exec_handler.c  # guest execve/execveat: probe, exec_state, re-exec
+│   ├── syscalls_{fs,fd,control,socket}.c # per-syscall handlers
 │   ├── syscalls_{stat,link,xattr,fs_legacy}.c # fs handler splits (stat family,
 │   │                   #   linkat/rename, xattr, x86_64 non-*at aliases)
 │   ├── usercopy.c      # process_vm_readv probe + guarded guest copies

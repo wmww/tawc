@@ -48,6 +48,12 @@
 #ifndef TAWCROOT_DYNAMIC_EXIT42_BIN
 # error "TAWCROOT_DYNAMIC_EXIT42_BIN must be defined"
 #endif
+#ifndef TAWCROOT_DYNAMIC_ARGV_CHECK_BIN
+# error "TAWCROOT_DYNAMIC_ARGV_CHECK_BIN must be defined"
+#endif
+#ifndef TAWCROOT_DYNAMIC_BIG_STACK_BIN
+# error "TAWCROOT_DYNAMIC_BIG_STACK_BIN must be defined"
+#endif
 
 static int run(const char *const *extra_args)
 {
@@ -88,6 +94,25 @@ test(exec_via_handler_dynamic_exit42)
 {
 	const char *args[] = { "--exec-via-handler",
 	                       TAWCROOT_DYNAMIC_EXIT42_BIN, NULL };
+	test_int_eq(run(args), 42);
+}
+
+/* argc/argv/envp survive ld.so and __libc_start_main. */
+test(exec_via_handler_dynamic_argv_envp)
+{
+	static char script[512];
+	snprintf(script, sizeof script,
+	         "TAWC_TEST=ok exec '%s' --exec-via-handler '%s' alpha beta",
+	         TAWCROOT_TESTHOST_BIN, TAWCROOT_DYNAMIC_ARGV_CHECK_BIN);
+	test_int_eq(run_sh(script), 42);
+}
+
+/* A 380 KiB stack frame probed page by page (-fstack-clash-protection,
+ * like coreutils wc) fits the guest stack. */
+test(exec_via_handler_dynamic_big_stack)
+{
+	const char *args[] = { "--exec-via-handler",
+	                       TAWCROOT_DYNAMIC_BIG_STACK_BIN, NULL };
 	test_int_eq(run(args), 42);
 }
 

@@ -1,9 +1,4 @@
-/* PT_LOAD mapper. See include/loader_map.h.
- *
- * No syscalls live here — every kernel touch goes through the io
- * vtable. That makes the mapper testable from cleat (under hosted
- * glibc) by passing a libc-forwarding io impl, against the same
- * binary the kernel itself would map on `execve`.
+/* ELF header reads + PT_LOAD mapper. See include/loader_map.h.
  *
  * Reference reading (no code copied):
  *   musl ldso/dynlink.c::map_library — addr_min/max + BSS partial-page
@@ -16,6 +11,7 @@
 
 #include "errno_neg.h"
 #include "loader_map.h"
+#include "raw_sys.h"
 #include "tawc_string.h"
 
 static int loader_prot_to_mmap(unsigned p)
@@ -37,14 +33,19 @@ static int loader_prot_to_mmap(unsigned p)
  * comparing the returned address to the request and synthesise
  * `-EEXIST` (with an undo munmap) when they disagree, restoring the
  * modern-kernel error contract. */
-static uintptr_t mmap_fixed_noreplace_checked(
-	const struct tawc_loader_io *io, void *addr, size_t len,
-	int prot, int flags, int fd, uint64_t offset)
+static uintptr_t map(void *addr, size_t len, int prot, int flags, int fd,
+                     uint64_t offset)
 {
-	uintptr_t rv = io->mmap(io->ctx, addr, len, prot, flags, fd, offset);
+	return (uintptr_t)tawc_mmap(addr, len, prot, flags, fd, (long)offset);
+}
+
+static uintptr_t mmap_fixed_noreplace_checked(
+	void *addr, size_t len, int prot, int flags, int fd, uint64_t offset)
+{
+	uintptr_t rv = map(addr, len, prot, flags, fd, offset);
 	if (tawc_loader_mmap_is_err(rv)) return rv;
 	if (rv != (uintptr_t)addr) {
-		(void)io->munmap(io->ctx, (void *)rv, len);
+		(void)tawc_munmap((void *)rv, len);
 		return (uintptr_t)(intptr_t)TAWC_EEXIST;
 	}
 	return rv;
@@ -82,42 +83,36 @@ static uintptr_t compute_phdr_addr(const struct tawc_loader_image *img,
 	return base + s->vaddr_lo + (uintptr_t)off_in_load;
 }
 
-long tawc_loader_map(const struct tawc_loader_image *img,
-                     int fd, uintptr_t requested_base, size_t page_size,
-                     const struct tawc_loader_io *io,
+long tawc_loader_read_image(int fd, size_t page_size, void *pbuf,
+                            struct tawc_loader_image *img)
+{
+	uint8_t ebuf[sizeof(tawc_elf64_ehdr)];
+	long n = tawc_pread64(fd, ebuf, sizeof ebuf, 0);
+	if (n != (long)sizeof ebuf) return TAWC_EINVAL;
+	long rc = tawc_loader_parse_ehdr(ebuf, sizeof ebuf, img);
+	if (rc) return rc;
+	size_t pbytes = (size_t)img->e_phnum * img->e_phentsize;
+	if (pbytes > TAWC_LOADER_PHDR_MAX) return TAWC_EINVAL;
+	n = tawc_pread64(fd, pbuf, pbytes, (long)img->e_phoff);
+	if (n != (long)pbytes) return TAWC_EINVAL;
+	return tawc_loader_parse_phdrs(pbuf, pbytes, page_size, img);
+}
+
+long tawc_loader_map(const struct tawc_loader_image *img, int fd,
                      struct tawc_loader_placement *out)
 {
-	if (!img || !io || !out || !io->mmap || !io->mprotect || !io->munmap)
-		return TAWC_EINVAL;
-	if (img->n_loads == 0)
-		return TAWC_EINVAL;
-	if (page_size < 4096 || (page_size & (page_size - 1)))
-		return TAWC_EINVAL;
-
 	const int is_dyn = (img->e_type == TAWC_ET_DYN);
 	uintptr_t base = 0;
-	uintptr_t span = (uintptr_t)img->addr_max;
 
 	/* Step 1: reservation (ET_DYN only). For ET_EXEC the per-segment
 	 * MAP_FIXED_NOREPLACE handles overlap detection. */
 	if (is_dyn) {
-		int flags = TAWC_MM_MAP_PRIVATE | TAWC_MM_MAP_ANON;
-		uintptr_t rv;
-		if (requested_base != 0) {
-			rv = mmap_fixed_noreplace_checked(
-				io, (void *)requested_base, span,
-				TAWC_MM_PROT_NONE,
-				flags | TAWC_MM_MAP_FIXED_NOREPLACE, -1, 0);
-		} else {
-			rv = io->mmap(io->ctx, (void *)0, span,
-			              TAWC_MM_PROT_NONE, flags, -1, 0);
-		}
+		uintptr_t rv = map((void *)0, (size_t)img->addr_max,
+		                   TAWC_MM_PROT_NONE,
+		                   TAWC_MM_MAP_PRIVATE | TAWC_MM_MAP_ANON, -1, 0);
 		if (tawc_loader_mmap_is_err(rv))
 			return tawc_loader_mmap_errno(rv);
 		base = rv;
-	} else {
-		/* ET_EXEC: addresses are absolute; ignore requested_base. */
-		base = 0;
 	}
 
 	/* Step 2: per-segment mapping. */
@@ -149,14 +144,13 @@ long tawc_loader_map(const struct tawc_loader_image *img,
 				 * would refuse to overwrite our PROT_NONE
 				 * reservation. */
 				int flags = TAWC_MM_MAP_PRIVATE | TAWC_MM_MAP_FIXED;
-				rv = io->mmap(io->ctx, (void *)seg_va,
-				              s->file_size, load_prot, flags,
-				              fd, s->file_offset);
+				rv = map((void *)seg_va, s->file_size, load_prot,
+				         flags, fd, s->file_offset);
 			} else {
 				int flags = TAWC_MM_MAP_PRIVATE |
 				            TAWC_MM_MAP_FIXED_NOREPLACE;
 				rv = mmap_fixed_noreplace_checked(
-					io, (void *)seg_va, s->file_size,
+					(void *)seg_va, s->file_size,
 					load_prot, flags, fd, s->file_offset);
 			}
 			if (tawc_loader_mmap_is_err(rv))
@@ -172,8 +166,8 @@ long tawc_loader_map(const struct tawc_loader_image *img,
 
 		/* (c) Drop the temporary write bit if we added one. */
 		if (needs_temp_w && s->file_size > 0) {
-			long rc = io->mprotect(io->ctx, (void *)seg_va,
-			                       s->file_size, seg_prot);
+			long rc = tawc_mprotect((void *)seg_va, s->file_size,
+			                        seg_prot);
 			if (rc < 0) return rc;
 		}
 
@@ -190,14 +184,14 @@ long tawc_loader_map(const struct tawc_loader_image *img,
 			if (is_dyn) {
 				int flags = TAWC_MM_MAP_PRIVATE |
 				            TAWC_MM_MAP_ANON | TAWC_MM_MAP_FIXED;
-				rv = io->mmap(io->ctx, (void *)avirt, alen,
-				              seg_prot, flags, -1, 0);
+				rv = map((void *)avirt, alen, seg_prot, flags,
+				         -1, 0);
 			} else {
 				int flags = TAWC_MM_MAP_PRIVATE |
 				            TAWC_MM_MAP_ANON |
 				            TAWC_MM_MAP_FIXED_NOREPLACE;
 				rv = mmap_fixed_noreplace_checked(
-					io, (void *)avirt, alen,
+					(void *)avirt, alen,
 					seg_prot, flags, -1, 0);
 			}
 			if (tawc_loader_mmap_is_err(rv))
@@ -205,27 +199,7 @@ long tawc_loader_map(const struct tawc_loader_image *img,
 		}
 	}
 
-	/* placement.base/span describe the in-memory range of the loaded
-	 * image so `tawc_loader_unmap(placement, ...)` can free exactly
-	 * what we mapped — nothing more, nothing less.
-	 *
-	 *   ET_DYN: addr_min is 0 (image-relative), so the loaded range is
-	 *           [chosen_base, chosen_base + addr_max). Record that.
-	 *   ET_EXEC: vaddrs are absolute. Loaded range is
-	 *           [addr_min, addr_max). Record that. The previous form
-	 *           recorded base=0/span=addr_max, which would unmap the
-	 *           whole low half of the address space (including
-	 *           libtawcroot itself) on cleanup.
-	 *
-	 * `out->entry` and `compute_phdr_addr` still use the local `base`
-	 * (which is 0 for ET_EXEC) so absolute vaddrs go through unchanged. */
-	if (is_dyn) {
-		out->base = base;
-		out->span = (uintptr_t)img->addr_max;
-	} else {
-		out->base = (uintptr_t)img->addr_min;
-		out->span = (uintptr_t)(img->addr_max - img->addr_min);
-	}
+	out->base       = base;
 	out->entry      = base + (uintptr_t)img->e_entry;
 	out->phdr_addr  = compute_phdr_addr(img, base);
 	out->phnum      = img->e_phnum;
@@ -233,25 +207,15 @@ long tawc_loader_map(const struct tawc_loader_image *img,
 	return 0;
 }
 
-long tawc_loader_unmap(const struct tawc_loader_placement *placement,
-                       const struct tawc_loader_io *io)
-{
-	if (!placement || !io || !io->munmap) return TAWC_EINVAL;
-	if (placement->span == 0) return 0;
-	return io->munmap(io->ctx, (void *)placement->base, placement->span);
-}
-
 long tawc_loader_read_interp(int fd, const struct tawc_loader_image *img,
-                             char *out_path, size_t out_cap,
-                             const struct tawc_loader_io *io)
+                             char *out_path, size_t out_cap)
 {
-	if (!img || !out_path || !io || !io->pread) return TAWC_EINVAL;
 	if (!img->interp_present) return TAWC_ENOENT;
 	if (img->interp_size == 0) return TAWC_EINVAL;
 	if (img->interp_size > out_cap) return TAWC_ERANGE;
 
-	long n = io->pread(io->ctx, fd, out_path, img->interp_size,
-	                   img->interp_offset);
+	long n = tawc_pread64(fd, out_path, img->interp_size,
+	                      (long)img->interp_offset);
 	if (n < 0) return n;
 	if ((uint64_t)n != img->interp_size) return TAWC_EINVAL;
 	/* PT_INTERP includes a trailing NUL; sanity-check that it does and

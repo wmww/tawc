@@ -2,8 +2,7 @@
  *
  * Built with the system glibc: ET_DYN with PT_INTERP =
  * "/lib64/ld-linux-x86-64.so.2" (or wherever the host's ld.so lives),
- * DT_NEEDED libc.so.6. Used by tests/unit/test_loader_smoke_dynamic.c
- * to validate that our loader correctly:
+ * DT_NEEDED libc.so.6. Validates that our loader correctly:
  *
  *   - maps the binary as ET_DYN (reservation + MAP_FIXED segments)
  *   - maps ld.so as a separate ET_DYN

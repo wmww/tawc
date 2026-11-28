@@ -29,9 +29,6 @@ extern "C" {
 long tawcroot_shebang_read(int fd, char *line, const char **interp,
                            const char **arg);
 
-/* Production loader I/O vtable, defined in src/loader_io_prod.c. */
-extern const struct tawc_loader_io tawcroot_loader_io_prod;
-
 /* Stash kernel-supplied auxv values for forwarding to the synthesized
  * guest stack. Call once per tawcroot incarnation (production main and
  * --exec-child both, since the kernel rebuilds auxv on each execve).
@@ -67,8 +64,7 @@ struct tawc_loader_exec_args {
  * On failure, calls tawc_exit_group(60..79) directly:
  *
  *   60   open guest failed
- *   61   ehdr read / parse failed
- *   62   phdrs read / parse failed
+ *   61   ELF / program headers unreadable or invalid
  *   63   guest is not ET_EXEC or ET_DYN
  *   64   PT_INTERP path read failed
  *   65   open ld.so failed

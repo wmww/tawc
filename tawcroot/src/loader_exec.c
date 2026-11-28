@@ -77,35 +77,6 @@ size_t tawcroot_host_page_size(void)
 	return g_host_page_size;
 }
 
-/* Stage tag for parse_image so callers can distinguish ehdr vs phdr
- * failure and exit with the correct documented loader code (61 vs 62).
- * Set on failure only; ignored on success. */
-enum parse_image_stage {
-	PARSE_IMAGE_EHDR = 0,
-	PARSE_IMAGE_PHDR = 1,
-};
-
-static long parse_image(int fd, struct tawc_loader_image *img,
-                        uint8_t *ebuf, size_t ebuf_cap,
-                        uint8_t *pbuf, size_t pbuf_cap,
-                        size_t page_size,
-                        enum parse_image_stage *stage_out)
-{
-	*stage_out = PARSE_IMAGE_EHDR;
-	if (ebuf_cap < sizeof(tawc_elf64_ehdr)) return TAWC_EINVAL;
-	long n = tawc_pread64(fd, ebuf, sizeof(tawc_elf64_ehdr), 0);
-	if (n != (long)sizeof(tawc_elf64_ehdr)) return TAWC_EINVAL;
-	long rc = tawc_loader_parse_ehdr(ebuf, sizeof(tawc_elf64_ehdr), img);
-	if (rc) return rc;
-
-	*stage_out = PARSE_IMAGE_PHDR;
-	size_t pbytes = (size_t)img->e_phnum * img->e_phentsize;
-	if (pbytes > pbuf_cap) return TAWC_EINVAL;
-	n = tawc_pread64(fd, pbuf, pbytes, (long)img->e_phoff);
-	if (n != (long)pbytes) return TAWC_EINVAL;
-	return tawc_loader_parse_phdrs(pbuf, pbuf_cap, page_size, img);
-}
-
 long tawcroot_shebang_read(int fd, char *line, const char **interp,
                            const char **arg)
 {
@@ -279,12 +250,9 @@ void tawcroot_loader_exec(const struct tawc_loader_exec_args *args)
 	bin_fd = (int)resolved_fd;
 
 	struct tawc_loader_image bin_img;
-	uint8_t ebuf[sizeof(tawc_elf64_ehdr)];
-	uint8_t pbuf[64 * 64];
-	enum parse_image_stage stage;
-	long rc = parse_image((int)bin_fd, &bin_img, ebuf, sizeof ebuf,
-	                      pbuf, sizeof pbuf, PAGE, &stage);
-	if (rc) LOADER_FAIL(stage == PARSE_IMAGE_EHDR ? 61 : 62);
+	uint8_t pbuf[TAWC_LOADER_PHDR_MAX];
+	if (tawc_loader_read_image((int)bin_fd, PAGE, pbuf, &bin_img) != 0)
+		LOADER_FAIL(61);
 	/* Post-commit backstop for the exec handler's pre-probe: never map
 	 * and jump into a wrong-machine image (TOCTOU replacement, or a
 	 * direct --exec-child invocation that skipped the probe). */
@@ -294,8 +262,7 @@ void tawcroot_loader_exec(const struct tawc_loader_exec_args *args)
 
 	/* --- 2. Map the binary. --- */
 	struct tawc_loader_placement bin_pl;
-	if (tawc_loader_map(&bin_img, (int)bin_fd, 0, PAGE,
-	                    &tawcroot_loader_io_prod, &bin_pl) != 0)
+	if (tawc_loader_map(&bin_img, (int)bin_fd, &bin_pl) != 0)
 		LOADER_FAIL(68);
 	/* phdr_addr == 0 means compute_phdr_addr couldn't produce a sane
 	 * AT_PHDR (no PT_PHDR and phdrs outside the first PT_LOAD) —
@@ -310,8 +277,7 @@ void tawcroot_loader_exec(const struct tawc_loader_exec_args *args)
 		char interp_path[256];
 		/* Read PT_INTERP from bin_fd BEFORE closing it. */
 		if (tawc_loader_read_interp((int)bin_fd, &bin_img, interp_path,
-		                            sizeof interp_path,
-		                            &tawcroot_loader_io_prod) != 0)
+		                            sizeof interp_path) != 0)
 			LOADER_FAIL(64);
 		/* PT_INTERP is a guest-absolute path baked into the ELF
 		 * (typically /lib64/ld-linux-x86-64.so.2). In rootfs mode the
@@ -322,18 +288,14 @@ void tawcroot_loader_exec(const struct tawc_loader_exec_args *args)
 		if (ld_fd < 0) LOADER_FAIL(65);
 
 		struct tawc_loader_image ld_img;
-		enum parse_image_stage ld_stage;
-		(void)ld_stage;
-		if (parse_image((int)ld_fd, &ld_img, ebuf, sizeof ebuf,
-		                pbuf, sizeof pbuf, PAGE, &ld_stage) != 0)
+		if (tawc_loader_read_image((int)ld_fd, PAGE, pbuf, &ld_img) != 0)
 			LOADER_FAIL(66);
 		if (ld_img.e_machine != TAWC_EM_HOST ||
 		    ld_img.e_type != TAWC_ET_DYN || ld_img.interp_present)
 			LOADER_FAIL(67);
 
 		struct tawc_loader_placement ld_pl;
-		if (tawc_loader_map(&ld_img, (int)ld_fd, 0, PAGE,
-		                    &tawcroot_loader_io_prod, &ld_pl) != 0)
+		if (tawc_loader_map(&ld_img, (int)ld_fd, &ld_pl) != 0)
 			LOADER_FAIL(69);
 		tawc_close((int)ld_fd);
 

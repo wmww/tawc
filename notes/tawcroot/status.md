@@ -43,10 +43,8 @@ not a to-do list** — live work lives in `issues/` and `plans/`.
    host.** The manual loader (parser, PT_LOAD mapper with BSS partial-
    page zero and anonymous extension, stack synth with full auxv +
    `AT_RANDOM`, per-arch trampoline) is implemented and runs static
-   and dynamic guests through to exit. `tawcroot/tests/integration/test_prod_exec`
-   exercises `/bin/true`, `tawcroot/tests/unit/test_loader_smoke_dynamic`
-   exercises `/bin/ls`, `tawcroot/tests/integration/test_exec_child` and
-   `test_exec_via_handler` round-trip the full memfd handoff. argv,
+   and dynamic guests through to exit. `tawcroot/tests/integration/test_exec_child`
+   and `test_exec_via_handler` round-trip the full memfd handoff. argv,
    envp, and auxv all survive intact (verified in
    `dynamic_argv_check.c`).
 

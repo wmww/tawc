@@ -8,9 +8,6 @@
  *   4. Running a host glibc startup-shape check: AT_RANDOM points
  *      at 16 readable bytes, AT_PHDR/PHENT/PHNUM/ENTRY/BASE/EXECFN/
  *      PLATFORM are all present, AT_NULL terminates.
- *
- * The integration test (test_loader_smoke.c, phase 2.4) uses the
- * synth to actually launch a static binary.
  */
 
 #include <cleat/test.h>

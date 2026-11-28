@@ -94,10 +94,8 @@ static inline long tawc_readlinkat(int dirfd, const char *path,
 static inline long tawc_getdents64(int fd, void *buf, size_t n)
 { return TAWC_RAW(TAWC_SYS_getdents64, fd, (long)buf, (long)n, 0, 0, 0); }
 
-/* mmap / mprotect / munmap / pread / getrandom — used by the manual
- * ELF loader (loader_io_prod.c) and elsewhere as needed. The loader
- * doesn't include raw_sys.h directly; it goes through a vtable so it
- * stays unit-testable from the cleat orchestrator. */
+/* mmap / mprotect / munmap / pread / getrandom — the ELF loader and
+ * elsewhere. */
 static inline long tawc_mmap(void *addr, size_t len, int prot, int flags,
                              int fd, long offset)
 { return TAWC_RAW(TAWC_SYS_mmap, (long)addr, (long)len, prot, flags, fd, offset); }
