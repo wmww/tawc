@@ -8,6 +8,7 @@
 
 #include <fcntl.h>
 #include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -965,6 +966,37 @@ test(hosted_proc_own_fd_links_not_contained)
 	test_int_eq(close((int)fd), 0);
 	test_int_eq(close(hfd), 0);
 
+	th_teardown(&v);
+}
+
+/* The per-thread fd dir lists the same table as /proc/self/fd and must
+ * hide tawcroot's reserved fds the same way. */
+test(hosted_getdents64_hides_reserved_fds_in_task_fd_dir)
+{
+	th_view v;
+	th_setup(&v, "proc-taskfd");
+	char dir[64];
+	snprintf(dir, sizeof dir, "/proc/self/task/%ld/fd", (long)gettid());
+	int dfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	test_true(dfd >= 0);
+
+	int saw_self = 0;
+	unsigned char buf[4096];
+	long n;
+	while ((n = th_sys(TAWC_SYS_getdents64, dfd, buf, sizeof buf,
+			   0, 0, 0)) > 0) {
+		for (long i = 0; i < n;) {
+			uint16_t reclen;
+			memcpy(&reclen, buf + i + 16, 2);
+			int fd = atoi((const char *)buf + i + 19);
+			test_false(tawcroot_fd_is_reserved(fd));
+			saw_self |= fd == dfd;
+			i += reclen;
+		}
+	}
+	test_int_eq(n, 0);
+	test_true(saw_self);
+	test_int_eq(close(dfd), 0);
 	th_teardown(&v);
 }
 

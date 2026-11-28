@@ -9,7 +9,7 @@
  * closefrom — but if the getdents64 stream still mentions them, the
  * "close, retry, close, retry" loop never terminates. The filter
  * compacts those entries out of the dirent buffer when the dirfd
- * resolves to /proc/self/fd or /proc/<pid>/fd. Pacman/gpgme under
+ * resolves to /proc/<pid>/fd. Pacman/gpgme under
  * the in-app installer hangs at 100% CPU without this filter.
  *
  * Pure-function helpers tested here:
@@ -30,183 +30,67 @@
 
 #include "dirent_filter.h"
 
-/* --- is_proc_fd_link ------------------------------------------------ */
-
-test(is_proc_fd_link_self_fd_matches)
+test(is_proc_fd_link_table)
 {
-	const char s[] = "/proc/self/fd";
-	test_int_eq(tawcroot_dirent_filter_is_proc_fd_link(s, sizeof s - 1), 1);
+	static const struct { const char *link; int want; } T[] = {
+		{ "/proc/12345/fd",          1 },
+		{ "/proc/1/fd",              1 },
+		{ "/proc/12/task/34/fd",     1 },
+		/* The kernel never spells a dirfd's link "self". */
+		{ "/proc/self/fd",           0 },
+		{ "/proc/self",              0 },
+		{ "/proc/1/fd/3",            0 },
+		{ "/proc/123/fdinfo",        0 },
+		{ "/proc/12/task/34/fdinfo", 0 },
+		{ "/proc/12/task//fd",       0 },
+		{ "/proc/12/task/fd",        0 },
+		{ "/proc/12a3/fd",           0 },
+		{ "/proc/1/status",          0 },
+		{ "/proc",                   0 },
+		{ "/proc/1/f",               0 },
+		{ "/etc/passwd",             0 },
+		{ "",                        0 },
+	};
+	for (size_t i = 0; i < sizeof T / sizeof T[0]; i++)
+		test_int_eq(tawcroot_dirent_filter_is_proc_fd_link(
+				    T[i].link, (long)strlen(T[i].link)),
+			    T[i].want);
+	/* Length-bounded: trailing bytes past n are ignored. */
+	test_int_eq(tawcroot_dirent_filter_is_proc_fd_link("/proc/1/fd/3", 10), 1);
 }
 
-test(is_proc_fd_link_pid_fd_matches)
+/* --- dname_to_fd / dname_is_reserved ------------------------------- */
+/* close_range emulation turns each /proc/self/fd d_name back into an
+ * fd number; the getdents filter matches it against the reserved set. */
+
+test(dname_to_fd_and_is_reserved_table)
 {
-	const char s[] = "/proc/12345/fd";
-	test_int_eq(tawcroot_dirent_filter_is_proc_fd_link(s, sizeof s - 1), 1);
-}
-
-test(is_proc_fd_link_single_digit_pid_matches)
-{
-	const char s[] = "/proc/1/fd";
-	test_int_eq(tawcroot_dirent_filter_is_proc_fd_link(s, sizeof s - 1), 1);
-}
-
-test(is_proc_fd_link_self_alone_does_not_match)
-{
-	const char s[] = "/proc/self";
-	test_int_eq(tawcroot_dirent_filter_is_proc_fd_link(s, sizeof s - 1), 0);
-}
-
-test(is_proc_fd_link_self_fd_extra_path_does_not_match)
-{
-	/* /proc/self/fd/3 names a specific fd, not the directory. */
-	const char s[] = "/proc/self/fd/3";
-	test_int_eq(tawcroot_dirent_filter_is_proc_fd_link(s, sizeof s - 1), 0);
-}
-
-test(is_proc_fd_link_pid_fdinfo_does_not_match)
-{
-	const char s[] = "/proc/123/fdinfo";
-	test_int_eq(tawcroot_dirent_filter_is_proc_fd_link(s, sizeof s - 1), 0);
-}
-
-test(is_proc_fd_link_self_status_does_not_match)
-{
-	const char s[] = "/proc/self/status";
-	test_int_eq(tawcroot_dirent_filter_is_proc_fd_link(s, sizeof s - 1), 0);
-}
-
-test(is_proc_fd_link_non_proc_does_not_match)
-{
-	const char s[] = "/etc/passwd";
-	test_int_eq(tawcroot_dirent_filter_is_proc_fd_link(s, sizeof s - 1), 0);
-}
-
-test(is_proc_fd_link_proc_alone_does_not_match)
-{
-	const char s[] = "/proc";
-	test_int_eq(tawcroot_dirent_filter_is_proc_fd_link(s, sizeof s - 1), 0);
-}
-
-test(is_proc_fd_link_truncated_does_not_match)
-{
-	const char s[] = "/proc/self/f";
-	test_int_eq(tawcroot_dirent_filter_is_proc_fd_link(s, sizeof s - 1), 0);
-}
-
-test(is_proc_fd_link_zero_length_does_not_match)
-{
-	test_int_eq(tawcroot_dirent_filter_is_proc_fd_link("", 0), 0);
-}
-
-test(is_proc_fd_link_pid_with_letters_does_not_match)
-{
-	/* Pids are pure digits; /proc/12a3/fd shouldn't match. */
-	const char s[] = "/proc/12a3/fd";
-	test_int_eq(tawcroot_dirent_filter_is_proc_fd_link(s, sizeof s - 1), 0);
-}
-
-/* --- dname_to_fd ---------------------------------------------------- */
-/* The close_range emulation walks /proc/self/fd and turns each d_name
- * back into an fd number with this. */
-
-test(dname_to_fd_basics)
-{
-	int fd = -1;
-	test_int_eq(tawcroot_dirent_filter_dname_to_fd("0", &fd), 1);
-	test_int_eq(fd, 0);
-	test_int_eq(tawcroot_dirent_filter_dname_to_fd("1007", &fd), 1);
-	test_int_eq(fd, 1007);
-	test_int_eq(tawcroot_dirent_filter_dname_to_fd("2147483647", &fd), 1);
-	test_int_eq(fd, 2147483647);
-}
-
-test(dname_to_fd_rejects_non_numeric)
-{
-	int fd = -1;
-	test_int_eq(tawcroot_dirent_filter_dname_to_fd(".", &fd), 0);
-	test_int_eq(tawcroot_dirent_filter_dname_to_fd("..", &fd), 0);
-	test_int_eq(tawcroot_dirent_filter_dname_to_fd("", &fd), 0);
-	test_int_eq(tawcroot_dirent_filter_dname_to_fd("12a", &fd), 0);
-	test_int_eq(tawcroot_dirent_filter_dname_to_fd("+3", &fd), 0);
-	test_int_eq(tawcroot_dirent_filter_dname_to_fd("-3", &fd), 0);
-	test_int_eq(fd, -1);  /* untouched on rejection */
-}
-
-test(dname_to_fd_rejects_past_int_max)
-{
-	int fd = -1;
-	test_int_eq(tawcroot_dirent_filter_dname_to_fd("2147483648", &fd), 0);
-	test_int_eq(tawcroot_dirent_filter_dname_to_fd(
-		"999999999999999999999", &fd), 0);
-	test_int_eq(fd, -1);
-}
-
-/* --- dname_is_reserved ---------------------------------------------- */
-
-test(dname_is_reserved_match)
-{
-	int reserved[] = {1000, 1001, 1002};
-	test_int_eq(tawcroot_dirent_filter_dname_is_reserved("1001", reserved, 3), 1);
-}
-
-test(dname_is_reserved_no_match)
-{
-	int reserved[] = {1000, 1001, 1002};
-	test_int_eq(tawcroot_dirent_filter_dname_is_reserved("3", reserved, 3), 0);
-}
-
-test(dname_is_reserved_empty_name)
-{
-	int reserved[] = {1000};
-	test_int_eq(tawcroot_dirent_filter_dname_is_reserved("", reserved, 1), 0);
-}
-
-test(dname_is_reserved_non_digit_rejected)
-{
-	int reserved[] = {1000};
-	test_int_eq(tawcroot_dirent_filter_dname_is_reserved(".", reserved, 1), 0);
-	test_int_eq(tawcroot_dirent_filter_dname_is_reserved("..", reserved, 1), 0);
-	test_int_eq(tawcroot_dirent_filter_dname_is_reserved("1000a", reserved, 1), 0);
-	test_int_eq(tawcroot_dirent_filter_dname_is_reserved("a1000", reserved, 1), 0);
-}
-
-test(dname_is_reserved_no_leading_sign)
-{
-	int reserved[] = {1000};
-	test_int_eq(tawcroot_dirent_filter_dname_is_reserved("+1000", reserved, 1), 0);
-	test_int_eq(tawcroot_dirent_filter_dname_is_reserved("-1000", reserved, 1), 0);
-}
-
-test(dname_is_reserved_empty_set)
-{
-	test_int_eq(tawcroot_dirent_filter_dname_is_reserved("1000", NULL, 0), 0);
-}
-
-test(dname_is_reserved_overflow_safe)
-{
-	/* Astronomical numeric name shouldn't crash; should return 0.
-	 * Regression for signed-overflow UB in the accumulator: the
-	 * walk must cap before any *10 wraps. */
-	int reserved[] = {1000};
-	test_int_eq(tawcroot_dirent_filter_dname_is_reserved(
-	    "999999999999999999999", reserved, 1), 0);
-}
-
-test(dname_is_reserved_just_above_int_max)
-{
-	/* INT_MAX = 2147483647. "2147483648" is one past — must not
-	 * match, must not crash, and the multiply leading up to it
-	 * (214748364 * 10) must not have wrapped int. */
-	int reserved[] = {2147483647};
-	test_int_eq(tawcroot_dirent_filter_dname_is_reserved(
-	    "2147483648", reserved, 1), 0);
-}
-
-test(dname_is_reserved_int_max_matches)
-{
-	int reserved[] = {0x7fffffff};
-	test_int_eq(tawcroot_dirent_filter_dname_is_reserved(
-	    "2147483647", reserved, 1), 1);
+	static const int reserved[] = { 0, 1001, 0x7fffffff };
+	static const struct { const char *name; int ok, fd, reserved; } T[] = {
+		{ "0",          1, 0,          1 },
+		{ "1001",       1, 1001,       1 },
+		{ "1007",       1, 1007,       0 },
+		{ "2147483647", 1, 0x7fffffff, 1 },
+		{ "2147483648", 0, 0, 0 },
+		/* No signed-overflow UB on the way. */
+		{ "999999999999999999999", 0, 0, 0 },
+		{ ".",          0, 0, 0 },
+		{ "..",         0, 0, 0 },
+		{ "",           0, 0, 0 },
+		{ "12a",        0, 0, 0 },
+		{ "a1001",      0, 0, 0 },
+		{ "+3",         0, 0, 0 },
+		{ "-3",         0, 0, 0 },
+	};
+	for (size_t i = 0; i < sizeof T / sizeof T[0]; i++) {
+		int fd = -1;
+		test_int_eq(tawcroot_dirent_filter_dname_to_fd(T[i].name, &fd),
+			    T[i].ok);
+		test_int_eq(fd, (T[i].ok ? T[i].fd : -1));
+		test_int_eq(tawcroot_dirent_filter_dname_is_reserved(
+				    T[i].name, reserved, 3), T[i].reserved);
+	}
+	test_int_eq(tawcroot_dirent_filter_dname_is_reserved("0", NULL, 0), 0);
 }
 
 /* --- compact: build a synthetic linux_dirent64 buffer and verify ---- */
