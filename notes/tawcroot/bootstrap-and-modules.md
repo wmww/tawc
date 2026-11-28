@@ -126,7 +126,8 @@ unless noted.
   trap predicates), `arch.h` + `include/arch/<arch>.h` (register
   access), `sysnr.h`, `raw_sys.h` (`tawc_<syscall>` wrappers),
   `errno_neg.h`, `tawc_uapi.h` (kernel ABI constants), `usercopy`
-  (EFAULT-safe guest copies), `stack_budget.h`, `seqlock.h`.
+  (EFAULT-safe guest copies), `stack_budget.h`, `seqlock` (u32
+  seqlock with fork repair).
 - **Freestanding support:** `io` (`tawc_io_*` to stderr; declares the
   `strings.c` helpers), `strings.c`, `tawc_string.h` (memcpy & co.,
   freestanding or hosted).
@@ -137,8 +138,9 @@ unless noted.
   shadows, maps rewriter), `dirent_filter` (getdents filters, pure).
 - **Handlers:** `syscalls_fs` (open, access, cwd, mkdir, …) with
   `syscalls_stat.c`, `syscalls_link.c`, `syscalls_xattr.c`,
-  `syscalls_ioctl.c`, `syscalls_legacy_x86.c` sharing
-  `syscalls_fs_internal.h`; `syscalls_fd.c` (implements `fdtab.h`);
+  `syscalls_legacy_x86.c` sharing `syscalls_fs_internal.h`;
+  `syscalls_fd.c` (implements `fdtab.h`) with `syscalls_ioctl.c`
+  (its trapped-cmd table in `ioctl_cmds.h`);
   `syscalls_control` (signals, seccomp, prctl, misc); `syscalls_socket`
   + `rtnl_emu` (AF_UNIX translation, netlink stubs); `identity` (fake
   root); `signal_shadow` + `sigalt` (SIGSYS and altstack

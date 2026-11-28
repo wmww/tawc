@@ -9,7 +9,9 @@
 #include <stddef.h>
 
 /* Current root: O_PATH | O_DIRECTORY, reserved (guest can't close it).
- * Replaced by chroot(2) emulation. */
+ * Replaced by chroot(2) emulation. The view globals here are read
+ * directly only by path.c, chroot.c's write section and single-threaded
+ * init; handlers use the tawcroot_view_* accessors. */
 extern int tawcroot_rootfs_fd;
 
 /* chroot.c's root-view swap: between these, every view-reading entry
