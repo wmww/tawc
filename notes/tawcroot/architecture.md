@@ -121,9 +121,17 @@ title pieces `tN` size the kernel arg region to exactly the guest's
 NUL-joined argv, so the loader can overwrite it in place before the jump
 and `/proc/<pid>/cmdline` (and `comm`, via `PR_SET_NAME`) are
 kernel-truthful (`include/proctitle.h`). `classify_entry` only reads
-`argv[1]`/`argv[2]`. The re-exec envp is the guest's envp (pointers into
-the state), so `/proc/<pid>/environ` shows the guest environment; the
-state copy is what the loader puts on the guest stack.
+`argv[1]`/`argv[2]`. The re-exec envp is the guest's own envp array, so
+`/proc/<pid>/environ` shows the guest environment; the state copy is
+what the loader puts on the guest stack.
+
+**Nothing per exec outlives a successful `execveat`.** A `CLONE_VM`
+child (vfork, posix_spawn) execs in its parent's memory and never runs
+again there, so the exec scratch and the state mapping are unmapped
+before the re-exec (the child reads the memfd, not the mapping), the
+argv pointer array is on the handler stack, and every title piece points
+into one per-process buffer of spaces. `dynamic_spawn_cleanup` checks
+that 400 spawns leave `/proc/self/maps` unchanged.
 
 **Environment rule.** tawcroot never reads its own configuration from
 `environ`. Internal state travels through the initial CLI or the

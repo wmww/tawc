@@ -20,9 +20,6 @@ Real gaps, not deliberate choices. The bigger ones have issue files:
   `/dev/shm` fidelity gaps are listed in
   [bootstrap-and-modules.md](bootstrap-and-modules.md) §"`/dev/shm`
   emulation".
-- **Exec mappings leak into the parent of a vfork/posix_spawn child**
-  ([issue](../../issues/tawcroot-exec-mappings-leak-in-vfork-parent.md)):
-  about 2× argv+envp bytes per successful spawn.
 - **cwd-relative `/proc` spellings miss the shadows.** The classifier
   matches absolute guest paths (after a lexical fold) and dirfd-relative
   ones it can compose, so `cd /proc; cat version` still reaches the
