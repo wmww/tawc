@@ -35,27 +35,6 @@
 # define PATH_MAX 4096
 #endif
 
-#ifndef TAWCROOT_PROD_BIN
-# error "TAWCROOT_PROD_BIN must be defined by the build"
-#endif
-#ifndef TAWCROOT_STATIC_EXIT42_BIN
-# error "TAWCROOT_STATIC_EXIT42_BIN must be defined"
-#endif
-#ifndef TAWCROOT_STATIC_ARGC_RANDOM_BIN
-# error "TAWCROOT_STATIC_ARGC_RANDOM_BIN must be defined"
-#endif
-#ifndef TAWCROOT_STATIC_EXECVE_EXIT42_BIN
-# error "TAWCROOT_STATIC_EXECVE_EXIT42_BIN must be defined"
-#endif
-#ifndef TAWCROOT_STATIC_DROP_IDS_EXECVE_BIN
-# error "TAWCROOT_STATIC_DROP_IDS_EXECVE_BIN must be defined"
-#endif
-#ifndef TAWCROOT_STATIC_CHECK_IDS_EXIT42_BIN
-# error "TAWCROOT_STATIC_CHECK_IDS_EXIT42_BIN must be defined"
-#endif
-#ifndef TAWCROOT_STATIC_OPEN_RDONLY_ARGV1_BIN
-# error "TAWCROOT_STATIC_OPEN_RDONLY_ARGV1_BIN must be defined"
-#endif
 
 #ifndef TAWCROOT_TEST_TMPDIR
 # define TAWCROOT_TEST_TMPDIR "/tmp"
@@ -64,43 +43,17 @@
 #define FAKE_ROOTFS  TAWCROOT_TEST_TMPDIR "/tawcroot-test-rootfs-prod"
 #define FAKE_BINDSRC TAWCROOT_TEST_TMPDIR "/tawcroot-test-rootfs-prod-bindsrc"
 
-/* Build a minimal fake rootfs:
- *   <root>/bin/static_exit42        copy of the static fixture
- *   <root>/bin/static_argc_random   copy of the argv-checking fixture
- *   <root>/etc/probe                "from-rootfs"
- */
 static bool build_rootfs(void)
 {
-	char p[PATH_MAX];
-
-	if (!rh_mkdir_p(FAKE_ROOTFS, 0755)) return false;
-	snprintf(p, sizeof p, "%s/bin", FAKE_ROOTFS);
-	if (!rh_mkdir_p(p, 0755)) return false;
-	snprintf(p, sizeof p, "%s/etc", FAKE_ROOTFS);
-	if (!rh_mkdir_p(p, 0755)) return false;
-
-	snprintf(p, sizeof p, "%s/bin/static_exit42", FAKE_ROOTFS);
-	if (!rh_copy_file(TAWCROOT_STATIC_EXIT42_BIN, p, 0755)) return false;
-
-	snprintf(p, sizeof p, "%s/bin/static_argc_random", FAKE_ROOTFS);
-	if (!rh_copy_file(TAWCROOT_STATIC_ARGC_RANDOM_BIN, p, 0755)) return false;
-
-	snprintf(p, sizeof p, "%s/bin/static_execve_exit42", FAKE_ROOTFS);
-	if (!rh_copy_file(TAWCROOT_STATIC_EXECVE_EXIT42_BIN, p, 0755)) return false;
-
-	snprintf(p, sizeof p, "%s/bin/static_execve_proc_self_exe", FAKE_ROOTFS);
-	if (!rh_copy_file(TAWCROOT_STATIC_EXECVE_PROC_SELF_EXE_BIN, p, 0755)) return false;
-
-	snprintf(p, sizeof p, "%s/bin/static_drop_ids_execve", FAKE_ROOTFS);
-	if (!rh_copy_file(TAWCROOT_STATIC_DROP_IDS_EXECVE_BIN, p, 0755)) return false;
-
-	snprintf(p, sizeof p, "%s/bin/static_check_ids_exit42", FAKE_ROOTFS);
-	if (!rh_copy_file(TAWCROOT_STATIC_CHECK_IDS_EXIT42_BIN, p, 0755)) return false;
-
-	snprintf(p, sizeof p, "%s/etc/probe", FAKE_ROOTFS);
-	if (!rh_write_text(p, "from-rootfs\n")) return false;
-
-	return true;
+	static const char *const bins[] = {
+		TAWCROOT_STATIC_EXIT42_BIN, TAWCROOT_STATIC_ARGC_RANDOM_BIN,
+		TAWCROOT_STATIC_EXECVE_EXIT42_BIN,
+		TAWCROOT_STATIC_EXECVE_PROC_SELF_EXE_BIN,
+		TAWCROOT_STATIC_DROP_IDS_EXECVE_BIN,
+		TAWCROOT_STATIC_CHECK_IDS_EXIT42_BIN, NULL,
+	};
+	return rh_build_rootfs(FAKE_ROOTFS, bins) &&
+	       rh_write_text(FAKE_ROOTFS "/etc/probe", "from-rootfs\n");
 }
 
 static bool build_bindsrc(void)
@@ -111,23 +64,6 @@ static bool build_bindsrc(void)
 	return rh_copy_file(TAWCROOT_STATIC_EXIT42_BIN, p, 0755);
 }
 
-/* Run TAWCROOT_PROD_BIN with the supplied argv and return the exit
- * status (or negative on signal). Caller passes a NULL-terminated
- * extra_args list, identical shape to test_prod_exec.c::run. */
-static int run_with(const char *const *extra_args)
-{
-	VecStr cmd = c_init(vec_str, {TAWCROOT_PROD_BIN});
-	for (const char *const *p = extra_args; *p; p++) {
-		vec_str_push(&cmd, *p);
-	}
-	int rc = -1;
-	FailableResult res = run_subproc((SubprocArgs){
-		.vec_cmd = cmd, .exit_code = &rc
-	});
-	failable_result_drop(&res);
-	return rc;
-}
-
 test(prod_rootfs_static_exit42)
 {
 	rh_rmrf(FAKE_ROOTFS);
@@ -136,7 +72,7 @@ test(prod_rootfs_static_exit42)
 	const char *args[] = {
 		"-r", FAKE_ROOTFS, "--", "/bin/static_exit42", NULL
 	};
-	test_int_eq(run_with(args), 42);
+	test_int_eq(rh_run(TAWCROOT_PROD_BIN, args), 42);
 
 	rh_rmrf(FAKE_ROOTFS);
 }
@@ -156,7 +92,7 @@ test(prod_rootfs_bind_overrides_rootfs)
 		"-b", FAKE_BINDSRC ":opt",
 		"--", "/opt/static_exit42", NULL
 	};
-	test_int_eq(run_with(args), 42);
+	test_int_eq(rh_run(TAWCROOT_PROD_BIN, args), 42);
 
 	rh_rmrf(FAKE_ROOTFS);
 	rh_rmrf(FAKE_BINDSRC);
@@ -166,7 +102,7 @@ test(prod_rootfs_no_args_prints_usage)
 {
 	/* `tawcroot` with no argv tail at all: argc < 2 → usage(2). */
 	const char *args[] = { NULL };
-	test_int_eq(run_with(args), 2);
+	test_int_eq(rh_run(TAWCROOT_PROD_BIN, args), 2);
 }
 
 test(prod_rootfs_missing_double_dash_is_usage)
@@ -176,7 +112,7 @@ test(prod_rootfs_missing_double_dash_is_usage)
 	const char *args[] = {
 		"-r", FAKE_ROOTFS, "/bin/static_exit42", NULL
 	};
-	test_int_eq(run_with(args), 2);
+	test_int_eq(rh_run(TAWCROOT_PROD_BIN, args), 2);
 }
 
 test(prod_rootfs_missing_r_is_usage)
@@ -186,7 +122,7 @@ test(prod_rootfs_missing_r_is_usage)
 	const char *args[] = {
 		"--", "/bin/static_exit42", NULL
 	};
-	test_int_eq(run_with(args), 2);
+	test_int_eq(rh_run(TAWCROOT_PROD_BIN, args), 2);
 }
 
 test(prod_rootfs_relative_rootfs_is_usage)
@@ -195,7 +131,7 @@ test(prod_rootfs_relative_rootfs_is_usage)
 	const char *args[] = {
 		"-r", "tmp/relative", "--", "/bin/x", NULL
 	};
-	test_int_eq(run_with(args), 80);
+	test_int_eq(rh_run(TAWCROOT_PROD_BIN, args), 80);
 }
 
 test(prod_rootfs_nonexistent_guest_returns_loader_code)
@@ -207,7 +143,7 @@ test(prod_rootfs_nonexistent_guest_returns_loader_code)
 		"-r", FAKE_ROOTFS, "--", "/this/does/not/exist", NULL
 	};
 	/* loader_exec.h: 60 = open guest failed. */
-	test_int_eq(run_with(args), 60);
+	test_int_eq(rh_run(TAWCROOT_PROD_BIN, args), 60);
 
 	rh_rmrf(FAKE_ROOTFS);
 }
@@ -240,7 +176,7 @@ test(prod_rootfs_guest_does_execve)
 	const char *args[] = {
 		"-r", FAKE_ROOTFS, "--", "/bin/static_execve_exit42", NULL
 	};
-	test_int_eq(run_with(args), 42);
+	test_int_eq(rh_run(TAWCROOT_PROD_BIN, args), 42);
 
 	rh_rmrf(FAKE_ROOTFS);
 }
@@ -261,7 +197,7 @@ test(prod_rootfs_execve_proc_self_exe_is_self)
 	const char *args[] = {
 		"-r", FAKE_ROOTFS, "--", "/bin/static_execve_proc_self_exe", NULL
 	};
-	test_int_eq(run_with(args), 42);
+	test_int_eq(rh_run(TAWCROOT_PROD_BIN, args), 42);
 
 	rh_rmrf(FAKE_ROOTFS);
 }
@@ -281,7 +217,7 @@ test(prod_rootfs_identity_survives_execve)
 	const char *args[] = {
 		"-r", FAKE_ROOTFS, "--", "/bin/static_drop_ids_execve", NULL
 	};
-	test_int_eq(run_with(args), 42);
+	test_int_eq(rh_run(TAWCROOT_PROD_BIN, args), 42);
 
 	rh_rmrf(FAKE_ROOTFS);
 }
@@ -300,7 +236,7 @@ test(prod_rootfs_dotdot_clamps_at_root)
 		"-r", FAKE_ROOTFS, "--",
 		"/../../../bin/static_exit42", NULL
 	};
-	test_int_eq(run_with(args), 42);
+	test_int_eq(rh_run(TAWCROOT_PROD_BIN, args), 42);
 
 	rh_rmrf(FAKE_ROOTFS);
 }
@@ -380,7 +316,7 @@ test(prod_rootfs_cross_bind_abs_symlink)
 		"-b", bb_spec,
 		"--", "/bin/static_open_rdonly_argv1", guest_link, NULL
 	};
-	test_int_eq(run_with(args), 0);
+	test_int_eq(rh_run(TAWCROOT_PROD_BIN, args), 0);
 
 	rh_rmrf(bind_a);
 	rh_rmrf(bind_b);
@@ -449,7 +385,7 @@ test(prod_rootfs_cross_bind_abs_symlink_different_paths)
 		"-b", bb_spec,
 		"--", "/bin/static_open_rdonly_argv1", "/dst_a/link.txt", NULL
 	};
-	test_int_eq(run_with(args), 0);
+	test_int_eq(rh_run(TAWCROOT_PROD_BIN, args), 0);
 
 	rh_rmrf(bind_a);
 	rh_rmrf(bind_b);
@@ -480,7 +416,7 @@ test(prod_rootfs_ro_bind_write_is_erofs)
 		"-b", FAKE_BINDSRC ":opt:ro",
 		"--", "/bin/static_expect_erofs_argv1", "/opt/marker", NULL
 	};
-	test_int_eq(run_with(args), 42);
+	test_int_eq(rh_run(TAWCROOT_PROD_BIN, args), 42);
 
 	/* Nothing may have been created host-side. */
 	char marker[PATH_MAX];
@@ -505,7 +441,7 @@ test(prod_rootfs_ro_bind_exec_still_works)
 		"-b", FAKE_BINDSRC ":opt:ro",
 		"--", "/opt/static_exit42", NULL
 	};
-	test_int_eq(run_with(args), 42);
+	test_int_eq(rh_run(TAWCROOT_PROD_BIN, args), 42);
 
 	rh_rmrf(FAKE_ROOTFS);
 	rh_rmrf(FAKE_BINDSRC);
@@ -535,7 +471,7 @@ test(prod_rootfs_ro_bind_survives_execve)
 		"--", "/bin/static_fork_exec_argv1",
 		"/bin/static_expect_erofs_argv1", "/opt/marker", NULL
 	};
-	test_int_eq(run_with(args), 42);
+	test_int_eq(rh_run(TAWCROOT_PROD_BIN, args), 42);
 
 	rh_rmrf(FAKE_ROOTFS);
 	rh_rmrf(FAKE_BINDSRC);
@@ -566,7 +502,7 @@ test(prod_rootfs_guest_execs_exec_only_binary)
 		"-r", FAKE_ROOTFS, "--", "/bin/static_fork_exec_argv1",
 		"/bin/exec_only_exit42", NULL
 	};
-	test_int_eq(run_with(args), 42);
+	test_int_eq(rh_run(TAWCROOT_PROD_BIN, args), 42);
 
 	/* The guest's mode is unchanged: widen and restore, not widen. */
 	struct stat st;
@@ -588,7 +524,7 @@ test(prod_rootfs_bad_bind_ro_spec_exits_84)
 		"-b", FAKE_BINDSRC ":opt:rw",
 		"--", "/bin/static_exit42", NULL
 	};
-	test_int_eq(run_with(args), 84);
+	test_int_eq(rh_run(TAWCROOT_PROD_BIN, args), 84);
 
 	rh_rmrf(FAKE_ROOTFS);
 }

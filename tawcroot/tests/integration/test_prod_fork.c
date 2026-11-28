@@ -64,27 +64,6 @@
 # define PATH_MAX 4096
 #endif
 
-#ifndef TAWCROOT_PROD_BIN
-# error "TAWCROOT_PROD_BIN must be defined by the build"
-#endif
-#ifndef TAWCROOT_STATIC_EXIT42_BIN
-# error "TAWCROOT_STATIC_EXIT42_BIN must be defined"
-#endif
-#ifndef TAWCROOT_STATIC_FORK_OPEN_ARGV1_BIN
-# error "TAWCROOT_STATIC_FORK_OPEN_ARGV1_BIN must be defined"
-#endif
-#ifndef TAWCROOT_STATIC_FORK_EXEC_ARGV1_BIN
-# error "TAWCROOT_STATIC_FORK_EXEC_ARGV1_BIN must be defined"
-#endif
-#ifndef TAWCROOT_STATIC_FORK_CLOSEFROM_EXEC_ARGV1_BIN
-# error "TAWCROOT_STATIC_FORK_CLOSEFROM_EXEC_ARGV1_BIN must be defined"
-#endif
-#ifndef TAWCROOT_STATIC_CHECK_PROC_EXE_ARGV0_BIN
-# error "TAWCROOT_STATIC_CHECK_PROC_EXE_ARGV0_BIN must be defined"
-#endif
-#ifndef TAWCROOT_STATIC_VFORK_EXEC_THEN_FORK_EXEC_ARGV1_BIN
-# error "TAWCROOT_STATIC_VFORK_EXEC_THEN_FORK_EXEC_ARGV1_BIN must be defined"
-#endif
 
 #ifndef TAWCROOT_TEST_TMPDIR
 # define TAWCROOT_TEST_TMPDIR "/tmp"
@@ -92,52 +71,19 @@
 
 #define FAKE_ROOTFS  TAWCROOT_TEST_TMPDIR "/tawcroot-test-rootfs-fork"
 
-/* Build a minimal rootfs containing all three fork fixtures plus the
- * static_exit42 child binary used by the fork+exec / closefrom+exec
- * tests. */
 static bool build_rootfs(void)
 {
-	char p[PATH_MAX];
-
-	if (!rh_mkdir_p(FAKE_ROOTFS, 0755)) return false;
-	snprintf(p, sizeof p, "%s/bin", FAKE_ROOTFS);
-	if (!rh_mkdir_p(p, 0755)) return false;
-
-	struct { const char *src; const char *name; } fixtures[] = {
-		{ TAWCROOT_STATIC_FORK_OPEN_ARGV1_BIN,
-		  "static_fork_open_argv1" },
-		{ TAWCROOT_STATIC_FORK_EXEC_ARGV1_BIN,
-		  "static_fork_exec_argv1" },
-		{ TAWCROOT_STATIC_FORK_CLOSEFROM_EXEC_ARGV1_BIN,
-		  "static_fork_closefrom_exec_argv1" },
-		{ TAWCROOT_STATIC_EXIT42_BIN,
-		  "static_exit42" },
-		{ TAWCROOT_STATIC_CHECK_PROC_EXE_ARGV0_BIN,
-		  "static_check_proc_exe_argv0" },
-		{ TAWCROOT_STATIC_VFORK_EXEC_THEN_FORK_EXEC_ARGV1_BIN,
-		  "static_vfork_exec_then_fork_exec_argv1" },
+	static const char *const bins[] = {
+		TAWCROOT_STATIC_FORK_OPEN_ARGV1_BIN,
+		TAWCROOT_STATIC_FORK_EXEC_ARGV1_BIN,
+		TAWCROOT_STATIC_FORK_CLOSEFROM_EXEC_ARGV1_BIN,
+		TAWCROOT_STATIC_EXIT42_BIN,
+		TAWCROOT_STATIC_CHECK_PROC_EXE_ARGV0_BIN,
+		TAWCROOT_STATIC_VFORK_EXEC_THEN_FORK_EXEC_ARGV1_BIN, NULL,
 	};
-	for (size_t i = 0; i < sizeof fixtures / sizeof fixtures[0]; i++) {
-		snprintf(p, sizeof p, "%s/bin/%s",
-		         FAKE_ROOTFS, fixtures[i].name);
-		if (!rh_copy_file(fixtures[i].src, p, 0755)) return false;
-	}
-	return true;
+	return rh_build_rootfs(FAKE_ROOTFS, bins);
 }
 
-static int run_with(const char *const *extra_args)
-{
-	VecStr cmd = c_init(vec_str, {TAWCROOT_PROD_BIN});
-	for (const char *const *p = extra_args; *p; p++) {
-		vec_str_push(&cmd, *p);
-	}
-	int rc = -1;
-	FailableResult res = run_subproc((SubprocArgs){
-		.vec_cmd = cmd, .exit_code = &rc
-	});
-	failable_result_drop(&res);
-	return rc;
-}
 
 /* Runs the fork+open fixture and verifies BOTH the exit code (parent
  * forwards child's success code 42) AND the marker file's existence
@@ -162,7 +108,7 @@ test(prod_fork_child_opens_marker_in_rootfs)
 		"-r", FAKE_ROOTFS, "--",
 		"/bin/static_fork_open_argv1", guest_marker, NULL
 	};
-	int rc = run_with(args);
+	int rc = rh_run(TAWCROOT_PROD_BIN, args);
 
 	/* Exit 42 — fork worked, child opened, parent reaped. */
 	test_int_eq(rc, 42);
@@ -186,7 +132,7 @@ test(prod_fork_then_execve_in_child)
 		"-r", FAKE_ROOTFS, "--",
 		"/bin/static_fork_exec_argv1", "/bin/static_exit42", NULL
 	};
-	test_int_eq(run_with(args), 42);
+	test_int_eq(rh_run(TAWCROOT_PROD_BIN, args), 42);
 
 	rh_rmrf(FAKE_ROOTFS);
 }
@@ -201,7 +147,7 @@ test(prod_fork_closefrom_then_execve_in_child)
 		"/bin/static_fork_closefrom_exec_argv1",
 		"/bin/static_exit42", NULL
 	};
-	test_int_eq(run_with(args), 42);
+	test_int_eq(rh_run(TAWCROOT_PROD_BIN, args), 42);
 
 	rh_rmrf(FAKE_ROOTFS);
 }
@@ -227,7 +173,7 @@ test(prod_fork_then_execve_with_bind)
 		"--",
 		"/bin/static_fork_exec_argv1", "/bin/static_exit42", NULL
 	};
-	test_int_eq(run_with(args), 42);
+	test_int_eq(rh_run(TAWCROOT_PROD_BIN, args), 42);
 
 	rh_rmrf(FAKE_ROOTFS);
 }
@@ -259,7 +205,7 @@ test(prod_fork_exec_proc_self_exe_correct_in_child)
 		"/bin/static_fork_exec_argv1",
 		"/bin/static_check_proc_exe_argv0", NULL
 	};
-	test_int_eq(run_with(args), 42);
+	test_int_eq(rh_run(TAWCROOT_PROD_BIN, args), 42);
 
 	rh_rmrf(FAKE_ROOTFS);
 }
@@ -285,7 +231,7 @@ test(prod_vfork_exec_then_fork_exec_no_lock_leak)
 		"/bin/static_vfork_exec_then_fork_exec_argv1",
 		"/bin/static_exit42", NULL
 	};
-	test_int_eq(run_with(args), 42);
+	test_int_eq(rh_run(TAWCROOT_PROD_BIN, args), 42);
 
 	rh_rmrf(FAKE_ROOTFS);
 }
@@ -309,7 +255,7 @@ test(prod_fork_closefrom_then_execve_with_bind)
 		"/bin/static_fork_closefrom_exec_argv1",
 		"/bin/static_exit42", NULL
 	};
-	test_int_eq(run_with(args), 42);
+	test_int_eq(rh_run(TAWCROOT_PROD_BIN, args), 42);
 
 	rh_rmrf(FAKE_ROOTFS);
 }

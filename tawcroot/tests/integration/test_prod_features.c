@@ -52,36 +52,6 @@
 # define PATH_MAX 4096
 #endif
 
-#ifndef TAWCROOT_PROD_BIN
-# error "TAWCROOT_PROD_BIN must be defined by the build"
-#endif
-#ifndef TAWCROOT_STATIC_EXIT42_BIN
-# error "TAWCROOT_STATIC_EXIT42_BIN must be defined"
-#endif
-#ifndef TAWCROOT_STATIC_FORK_OPEN_ARGV1_BIN
-# error "TAWCROOT_STATIC_FORK_OPEN_ARGV1_BIN must be defined"
-#endif
-#ifndef TAWCROOT_STATIC_SMALL_STACK_OPEN_ARGV1_BIN
-# error "TAWCROOT_STATIC_SMALL_STACK_OPEN_ARGV1_BIN must be defined"
-#endif
-#ifndef TAWCROOT_STATIC_FEXECVE_ARGV1_BIN
-# error "TAWCROOT_STATIC_FEXECVE_ARGV1_BIN must be defined"
-#endif
-#ifndef TAWCROOT_STATIC_OPEN_CREAT_ARGV1_BIN
-# error "TAWCROOT_STATIC_OPEN_CREAT_ARGV1_BIN must be defined"
-#endif
-#ifndef TAWCROOT_STATIC_UNIX_BIND_ARGV1_BIN
-# error "TAWCROOT_STATIC_UNIX_BIND_ARGV1_BIN must be defined"
-#endif
-#ifndef TAWCROOT_STATIC_CHECK_PROC_SELF_FD_BIN
-# error "TAWCROOT_STATIC_CHECK_PROC_SELF_FD_BIN must be defined"
-#endif
-#ifndef TAWCROOT_STATIC_GETDENTS_LEGACY_CHECK_BIN
-# error "TAWCROOT_STATIC_GETDENTS_LEGACY_CHECK_BIN must be defined"
-#endif
-#ifndef TAWCROOT_STATIC_IO_URING_DENY_BIN
-# error "TAWCROOT_STATIC_IO_URING_DENY_BIN must be defined"
-#endif
 
 #ifndef TAWCROOT_TEST_TMPDIR
 # define TAWCROOT_TEST_TMPDIR "/tmp"
@@ -91,63 +61,23 @@
 
 static bool build_rootfs(void)
 {
-	char p[PATH_MAX];
-
-	if (!rh_mkdir_p(FAKE_ROOTFS, 0755)) return false;
-	snprintf(p, sizeof p, "%s/bin", FAKE_ROOTFS);
-	if (!rh_mkdir_p(p, 0755)) return false;
-	snprintf(p, sizeof p, "%s/run", FAKE_ROOTFS);
-	if (!rh_mkdir_p(p, 0755)) return false;
-
-	struct { const char *src; const char *name; } fixtures[] = {
-		{ TAWCROOT_STATIC_EXIT42_BIN,
-		  "static_exit42" },
-		{ TAWCROOT_STATIC_UNIX_BIND_ARGV1_BIN,
-		  "static_unix_bind_argv1" },
-		{ TAWCROOT_STATIC_CHECK_PROC_SELF_FD_BIN,
-		  "static_check_proc_self_fd" },
-		{ TAWCROOT_STATIC_GETDENTS_LEGACY_CHECK_BIN,
-		  "static_getdents_legacy_check" },
-		{ TAWCROOT_STATIC_FORK_OPEN_ARGV1_BIN,
-		  "static_fork_open_argv1" },
-		{ TAWCROOT_STATIC_SMALL_STACK_OPEN_ARGV1_BIN,
-		  "static_small_stack_open_argv1" },
-		{ TAWCROOT_STATIC_SIGALTSTACK_OPEN_ARGV1_BIN,
-		  "static_sigaltstack_open_argv1" },
-		{ TAWCROOT_STATIC_SIGALTSTACK_SMALL_OPEN_ARGV1_BIN,
-		  "static_sigaltstack_small_open_argv1" },
-		{ TAWCROOT_STATIC_SIGALTSTACK_SWAP_ARGV1_BIN,
-		  "static_sigaltstack_swap_argv1" },
-		{ TAWCROOT_STATIC_FEXECVE_ARGV1_BIN,
-		  "static_fexecve_argv1" },
-		{ TAWCROOT_STATIC_OPEN_CREAT_ARGV1_BIN,
-		  "static_open_creat_argv1" },
-		{ TAWCROOT_STATIC_IO_URING_DENY_BIN,
-		  "static_io_uring_deny" },
-		{ TAWCROOT_STATIC_UNMAPPED_STACK_EXIT_BIN,
-		  "static_unmapped_stack_exit" },
+	static const char *const bins[] = {
+		TAWCROOT_STATIC_EXIT42_BIN, TAWCROOT_STATIC_UNIX_BIND_ARGV1_BIN,
+		TAWCROOT_STATIC_CHECK_PROC_SELF_FD_BIN,
+		TAWCROOT_STATIC_GETDENTS_LEGACY_CHECK_BIN,
+		TAWCROOT_STATIC_FORK_OPEN_ARGV1_BIN,
+		TAWCROOT_STATIC_SMALL_STACK_OPEN_ARGV1_BIN,
+		TAWCROOT_STATIC_SIGALTSTACK_OPEN_ARGV1_BIN,
+		TAWCROOT_STATIC_SIGALTSTACK_SMALL_OPEN_ARGV1_BIN,
+		TAWCROOT_STATIC_SIGALTSTACK_SWAP_ARGV1_BIN,
+		TAWCROOT_STATIC_FEXECVE_ARGV1_BIN,
+		TAWCROOT_STATIC_OPEN_CREAT_ARGV1_BIN,
+		TAWCROOT_STATIC_IO_URING_DENY_BIN,
+		TAWCROOT_STATIC_UNMAPPED_STACK_EXIT_BIN, NULL,
 	};
-	for (size_t i = 0; i < sizeof fixtures / sizeof fixtures[0]; i++) {
-		snprintf(p, sizeof p, "%s/bin/%s",
-		         FAKE_ROOTFS, fixtures[i].name);
-		if (!rh_copy_file(fixtures[i].src, p, 0755)) return false;
-	}
-	return true;
+	return rh_build_rootfs(FAKE_ROOTFS, bins);
 }
 
-static int run_with(const char *const *extra_args)
-{
-	VecStr cmd = c_init(vec_str, {TAWCROOT_PROD_BIN});
-	for (const char *const *p = extra_args; *p; p++) {
-		vec_str_push(&cmd, *p);
-	}
-	int rc = -1;
-	FailableResult res = run_subproc((SubprocArgs){
-		.vec_cmd = cmd, .exit_code = &rc
-	});
-	failable_result_drop(&res);
-	return rc;
-}
 
 /* AF_UNIX bind translates a guest sun_path to inside the rootfs.
  * Without sun_path translation the fixture would either bind on the
@@ -174,7 +104,7 @@ test(prod_unix_bind_translates_sun_path)
 		"-r", FAKE_ROOTFS, "--",
 		"/bin/static_unix_bind_argv1", guest_sock, NULL
 	};
-	test_int_eq(run_with(args), 42);
+	test_int_eq(rh_run(TAWCROOT_PROD_BIN, args), 42);
 
 	/* The bound socket must exist as a socket inode at the
 	 * translated host path. */
@@ -225,7 +155,7 @@ test(prod_unix_bind_over_budget_sun_path)
 		"-r", root, "--",
 		"/bin/static_unix_bind_argv1", guest_short, NULL
 	};
-	test_int_eq(run_with(args_short), 42);
+	test_int_eq(rh_run(TAWCROOT_PROD_BIN, args_short), 42);
 	snprintf(p, sizeof p, "%s%s", root, guest_short);
 	struct stat st = {0};
 	test_int_eq(stat(p, &st), 0);
@@ -246,7 +176,7 @@ test(prod_unix_bind_over_budget_sun_path)
 		"-r", root, "--",
 		"/bin/static_unix_bind_argv1", guest_deep, NULL
 	};
-	test_int_eq(run_with(args_deep), 42);
+	test_int_eq(rh_run(TAWCROOT_PROD_BIN, args_deep), 42);
 	snprintf(p, sizeof p, "%s%s", root, guest_deep);
 	memset(&st, 0, sizeof st);
 	test_int_eq(stat(p, &st), 0);
@@ -272,7 +202,7 @@ test(prod_proc_self_fd_hides_reserved)
 		"--",
 		"/bin/static_check_proc_self_fd", NULL
 	};
-	test_int_eq(run_with(args), 42);
+	test_int_eq(rh_run(TAWCROOT_PROD_BIN, args), 42);
 
 	rh_rmrf(FAKE_ROOTFS);
 }
@@ -295,7 +225,7 @@ test(prod_legacy_getdents_hides_reserved_and_repacks)
 		"--",
 		"/bin/static_getdents_legacy_check", NULL
 	};
-	test_int_eq(run_with(args), 42);
+	test_int_eq(rh_run(TAWCROOT_PROD_BIN, args), 42);
 
 	rh_rmrf(FAKE_ROOTFS);
 }
@@ -310,7 +240,7 @@ test(prod_execveat_empty_path_execs_fd)
 		"-r", FAKE_ROOTFS, "--",
 		"/bin/static_fexecve_argv1", "/bin/static_exit42", NULL
 	};
-	test_int_eq(run_with(args), 42);
+	test_int_eq(rh_run(TAWCROOT_PROD_BIN, args), 42);
 
 	rh_rmrf(FAKE_ROOTFS);
 }
@@ -339,7 +269,7 @@ test(prod_memoized_relative_symlink_anchors_at_parent)
 		"-r", root, "--",
 		"/usr/sbin/static_exit42", NULL
 	};
-	test_int_eq(run_with(args), 42);
+	test_int_eq(rh_run(TAWCROOT_PROD_BIN, args), 42);
 
 	rh_rmrf(root);
 }
@@ -417,7 +347,7 @@ test(prod_path_trap_from_small_stack_thread)
 		"-r", FAKE_ROOTFS, "--",
 		"/bin/static_small_stack_open_argv1", guest_marker, NULL
 	};
-	test_int_eq(run_with(args), 42);
+	test_int_eq(rh_run(TAWCROOT_PROD_BIN, args), 42);
 	test_int_eq(access(host_marker, F_OK), 0);
 
 	(void)unlink(host_marker);
@@ -436,7 +366,7 @@ static int sigaltstack_case(const char *bin, const char *guest_marker)
 	         "%s%s", FAKE_ROOTFS, guest_marker);
 
 	const char *args[] = { "-r", FAKE_ROOTFS, "--", bin, guest_marker, NULL };
-	int rc = run_with(args);
+	int rc = rh_run(TAWCROOT_PROD_BIN, args);
 	if (rc == 42 && access(host_marker, F_OK) != 0) rc = -2;
 
 	rh_rmrf(FAKE_ROOTFS);
@@ -473,7 +403,7 @@ test(prod_exit_on_unmapped_stack)
 	const char *args[] = {
 		"-r", FAKE_ROOTFS, "--", "/bin/static_unmapped_stack_exit", NULL
 	};
-	test_int_eq(run_with(args), 42);
+	test_int_eq(rh_run(TAWCROOT_PROD_BIN, args), 42);
 	rh_rmrf(FAKE_ROOTFS);
 }
 
@@ -522,7 +452,7 @@ test(prod_long_path_over_1024_still_translates)
 		"/bin/static_open_creat_argv1", guest_path, NULL
 	};
 	test_true(strlen(guest_path) > 1024);
-	test_int_eq(run_with(args), 0);
+	test_int_eq(rh_run(TAWCROOT_PROD_BIN, args), 0);
 	test_int_eq(access(host_path, F_OK), 0);
 
 	rh_rmrf(FAKE_ROOTFS);
@@ -567,7 +497,7 @@ test(prod_legacy_open_translates_path)
 		"-r", FAKE_ROOTFS, "--",
 		"/bin/static_open_creat_argv1", guest_marker, NULL
 	};
-	test_int_eq(run_with(args), 0);
+	test_int_eq(rh_run(TAWCROOT_PROD_BIN, args), 0);
 
 	test_int_eq(access(host_marker, F_OK), 0);
 
@@ -598,7 +528,7 @@ test(prod_open_creat_symlink_leaf_stays_in_view)
 		"-r", FAKE_ROOTFS, "--",
 		"/bin/static_open_creat_argv1", "/etc/resolv.conf", NULL
 	};
-	test_int_eq(run_with(args), 0);
+	test_int_eq(rh_run(TAWCROOT_PROD_BIN, args), 0);
 
 	/* The write must land at <rootfs>/run/resolv.conf. */
 	snprintf(p, sizeof p, "%s/run/resolv.conf", FAKE_ROOTFS);
@@ -621,7 +551,7 @@ test(prod_io_uring_all_three_deny)
 		"-r", FAKE_ROOTFS, "--",
 		"/bin/static_io_uring_deny", NULL
 	};
-	test_int_eq(run_with(args), 42);
+	test_int_eq(rh_run(TAWCROOT_PROD_BIN, args), 42);
 
 	rh_rmrf(FAKE_ROOTFS);
 }
