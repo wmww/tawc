@@ -224,6 +224,32 @@ test(prod_rootfs_execve_proc_self_exe_is_self)
 	rh_rmrf(FAKE_ROOTFS);
 }
 
+/* The same with and without a /proc bind (the app has one), and as
+ * execveat(open("/proc/self"), "exe"): the re-exec'd image must also
+ * read its own exe back as the guest binary. exec_handler's own swap
+ * of the literal spellings is what makes these pass; translation
+ * alone would not (issues/tawcroot-exec-via-proc-self-exe-symlink.md:
+ * a symlink to /proc/self/exe still misnames the exe). */
+static int run_self_exe(const char *mode, int proc_bind)
+{
+	const char *args[] = {
+		"-b", "/proc:proc", "-r", FAKE_ROOTFS, "--",
+		"/bin/static_execve_proc_self_exe", mode,
+		"/bin/static_execve_proc_self_exe", NULL
+	};
+	return rh_run(TAWCROOT_PROD_BIN, proc_bind ? args : args + 2);
+}
+
+test(prod_rootfs_execve_proc_self_exe_spellings)
+{
+	rh_rmrf(FAKE_ROOTFS);
+	test_true(build_rootfs());
+	test_int_eq(run_self_exe("plain", 1), 42);
+	test_int_eq(run_self_exe("dirfd", 1), 42);
+	test_int_eq(run_self_exe("plain", 0), 42);
+	rh_rmrf(FAKE_ROOTFS);
+}
+
 /* Virtual identity survives execve: the fixture drops to uid/gid 994
  * with groups {994} (sshd's preauth shape), asserts the drop is
  * irreversible (setuid(0) EPERMs), then execve's
