@@ -141,6 +141,20 @@ long tawc_guest_read_string(struct tawc_guest_reader *r, char *dst,
 	return TAWC_ENAMETOOLONG;
 }
 
+const unsigned char *tawc_guest_peek(struct tawc_guest_reader *r,
+				     const void *guest_src, size_t *avail)
+{
+	if (!guest_src) return (const unsigned char *)0;
+	uintptr_t p = (uintptr_t)guest_src;
+	size_t av = reader_avail(r, p);
+	if (av == 0) {
+		if (reader_fill(r, guest_src) < 0) return (const unsigned char *)0;
+		av = reader_avail(r, p);
+	}
+	*avail = av;
+	return r->page + (p - r->base);
+}
+
 long tawc_copy_from_guest(void *dst, size_t n, const void *guest_src)
 {
 	if (!dst || !guest_src) return TAWC_EFAULT;

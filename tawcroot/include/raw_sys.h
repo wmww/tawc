@@ -120,6 +120,8 @@ static inline long tawc_getrlimit64(int res, void *out)
 
 static inline long tawc_pread64(int fd, void *buf, size_t n, long off)
 { return TAWC_RAW(TAWC_SYS_pread64, fd, (long)buf, (long)n, off, 0, 0); }
+static inline long tawc_pwrite64(int fd, const void *buf, size_t n, long off)
+{ return TAWC_RAW(TAWC_SYS_pwrite64, fd, (long)buf, (long)n, off, 0, 0); }
 
 static inline long tawc_getrandom(void *buf, size_t n, unsigned flags)
 { return TAWC_RAW(TAWC_SYS_getrandom, (long)buf, (long)n, flags, 0, 0, 0); }

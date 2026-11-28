@@ -27,15 +27,20 @@ size_t tawcroot_exec_state_extras_bytes(const tawcroot_exec_state_extras *ex)
 	return s;
 }
 
+void tawcroot_exec_state_init(tawcroot_exec_state_header *h)
+{
+	memset(h, 0, sizeof *h);
+	h->magic   = TAWCROOT_EXEC_STATE_MAGIC;
+	h->version = TAWCROOT_EXEC_STATE_VERSION;
+	h->exec_fd = -1;
+}
+
 long tawcroot_exec_state_begin(void *buf, size_t cap, size_t *len,
                                const char *path)
 {
 	if (!buf || !path) return TAWC_EINVAL;
 	if (cap < HDR) return TAWC_ENOSPC;
-	tawcroot_exec_state_header *h = (tawcroot_exec_state_header *)buf;
-	memset(h, 0, sizeof *h);
-	h->magic   = TAWCROOT_EXEC_STATE_MAGIC;
-	h->version = TAWCROOT_EXEC_STATE_VERSION;
+	tawcroot_exec_state_init((tawcroot_exec_state_header *)buf);
 	size_t n = strlen(path) + 1;
 	if (cap - HDR < n) return TAWC_ENOSPC;
 	memcpy((uint8_t *)buf + HDR, path, n);
@@ -56,22 +61,27 @@ void tawcroot_exec_state_set_args(void *buf, size_t argv_off,
 	h->envp_bytes    = (uint32_t)envp_bytes;
 }
 
-/* Append an optional string; returns its strings-relative offset, or 0
- * (absent) for NULL. Capacity was checked up front by finish. */
-static uint32_t emit_opt(uint8_t *base, size_t *len, const char *str)
+/* Emit an optional string; returns its strings-relative offset, or 0
+ * (absent) for NULL. */
+static long emit_opt(tawcroot_exec_state_emit emit, void *ctx,
+                     size_t *len, const char *str, uint32_t *at)
 {
+	*at = 0;
 	if (!str) return 0;
-	uint32_t at = (uint32_t)(*len - HDR);
 	size_t n = strlen(str) + 1;
-	memcpy(base + *len, str, n);
+	long r = emit(ctx, str, n);
+	if (r < 0) return r;
+	*at = (uint32_t)(*len - HDR);
 	*len += n;
-	return at;
+	return 0;
 }
 
-long tawcroot_exec_state_finish(void *buf, size_t cap, size_t *len,
-                                const tawcroot_exec_state_extras *ex)
+long tawcroot_exec_state_put_extras(tawcroot_exec_state_header *h,
+                                    size_t *len,
+                                    const tawcroot_exec_state_extras *ex,
+                                    tawcroot_exec_state_emit emit,
+                                    void *ctx)
 {
-	tawcroot_exec_state_header *h = (tawcroot_exec_state_header *)buf;
 	if (ex && ex->n_binds > TAWCROOT_EXEC_STATE_MAX_BINDS) return TAWC_E2BIG;
 	if (ex && ex->n_shm   > TAWCROOT_EXEC_STATE_MAX_SHM)   return TAWC_E2BIG;
 	/* Bind and shm strings are required (the reader has no absent
@@ -82,25 +92,27 @@ long tawcroot_exec_state_finish(void *buf, size_t cap, size_t *len,
 		for (uint32_t i = 0; i < ex->n_shm; i++)
 			if (!ex->shm_name[i]) return TAWC_EINVAL;
 	}
-	size_t need = tawcroot_exec_state_extras_bytes(ex);
-	if (*len > cap || cap - *len < need) return TAWC_ENOSPC;
-
-	uint8_t *base = (uint8_t *)buf;
+	long r = 0;
 	h->exec_fd = -1;
 	if (ex) {
-		h->exec_fd         = ex->exec_fd;
-		h->rootfs_host_off = emit_opt(base, len, ex->rootfs_host);
-		h->store_host_off  = emit_opt(base, len, ex->store_host);
+		h->exec_fd = ex->exec_fd;
+		r = emit_opt(emit, ctx, len, ex->rootfs_host,
+		             &h->rootfs_host_off);
+		if (!r) r = emit_opt(emit, ctx, len, ex->store_host,
+		                     &h->store_host_off);
 		h->n_binds = ex->n_binds;
-		for (uint32_t i = 0; i < ex->n_binds; i++) {
-			h->bind_src_off[i] = emit_opt(base, len, ex->bind_src[i]);
-			h->bind_dst_off[i] = emit_opt(base, len, ex->bind_dst[i]);
+		for (uint32_t i = 0; i < ex->n_binds && !r; i++) {
+			r = emit_opt(emit, ctx, len, ex->bind_src[i],
+			             &h->bind_src_off[i]);
+			if (!r) r = emit_opt(emit, ctx, len, ex->bind_dst[i],
+			                     &h->bind_dst_off[i]);
 			h->bind_ro[i] = ex->bind_ro ? ex->bind_ro[i] : 0;
 		}
 		h->root_ro = ex->root_ro ? 1 : 0;
 		h->n_shm = ex->n_shm;
-		for (uint32_t i = 0; i < ex->n_shm; i++) {
-			h->shm_name_off[i] = emit_opt(base, len, ex->shm_name[i]);
+		for (uint32_t i = 0; i < ex->n_shm && !r; i++) {
+			r = emit_opt(emit, ctx, len, ex->shm_name[i],
+			             &h->shm_name_off[i]);
 			h->shm_fd[i] = (uint32_t)ex->shm_fd[i];
 		}
 		if (ex->identity) {
@@ -109,8 +121,29 @@ long tawcroot_exec_state_finish(void *buf, size_t cap, size_t *len,
 		}
 		h->sigmask = ex->sigmask;
 	}
+	if (r < 0) return r;
 	h->string_bytes = (uint32_t)(*len - HDR);
 	return 0;
+}
+
+struct buf_emit { uint8_t *at; };
+
+static long buf_emit(void *ctx, const char *s, size_t n)
+{
+	struct buf_emit *b = (struct buf_emit *)ctx;
+	memcpy(b->at, s, n);
+	b->at += n;
+	return 0;
+}
+
+long tawcroot_exec_state_finish(void *buf, size_t cap, size_t *len,
+                                const tawcroot_exec_state_extras *ex)
+{
+	size_t need = tawcroot_exec_state_extras_bytes(ex);
+	if (*len > cap || cap - *len < need) return TAWC_ENOSPC;
+	struct buf_emit b = { (uint8_t *)buf + *len };
+	return tawcroot_exec_state_put_extras(
+		(tawcroot_exec_state_header *)buf, len, ex, buf_emit, &b);
 }
 
 /* Region [off, off+bytes) within `n_strings` bytes must hold exactly

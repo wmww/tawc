@@ -109,8 +109,9 @@ translated `openat`.
 
 **Re-exec state handoff.** The exec handler writes the request into a
 memfd (`include/exec_state.h`): a fixed versioned header,
-then a string pool with the exec path, the final argv and envp back to
-back (regions, so nothing caps argc/envc), and the extras — rootfs and
+then a string pool with the exec path, a zero hole the shebang argv
+prefix is written back into, the final argv and envp back to back
+(regions, so nothing caps argc/envc), and the extras — rootfs and
 store host paths, every bind (src, dst, ro), the `/dev/shm` table, the
 virtual identity, the probed ELF fd, and the guest's signal mask with
 SIGSYS as a shadow bit. Writer and reader are the same binary, so there
@@ -131,11 +132,19 @@ what the loader puts on the guest stack.
 
 **Nothing per exec outlives a successful `execveat`.** A `CLONE_VM`
 child (vfork, posix_spawn) execs in its parent's memory and never runs
-again there, so the exec scratch and the state mapping are unmapped
-before the re-exec (the child reads the memfd, not the mapping), the
-argv pointer array is on the handler stack, and every title piece points
-into one per-process buffer of spaces. `dynamic_spawn_cleanup` checks
+again there, so the exec scratch slot is released before the re-exec,
+the argv pointer array is on the handler stack, and every title piece
+points into one static buffer of spaces. `dynamic_spawn_cleanup` checks
 that 400 spawns leave `/proc/self/maps` unchanged.
+
+**An exec maps nothing before the re-exec.** A guest may set
+`RLIMIT_AS` below its current size before `execve` (glycin does, from
+available RAM, before spawning `bwrap`); native exec only charges the
+new mm. So the scratch comes from two static CAS-claimed slots
+(an `mmap` only when both are busy, or leaked claimed into a fork
+child), the state is `pwrite`n into the memfd from a small buffer, and
+the title buffer is static. Checked by `exec_limits_match_kernel`'s
+`glycin_as*` cases.
 
 **Environment rule.** tawcroot never reads its own configuration from
 `environ`. Internal state travels through the initial CLI or the

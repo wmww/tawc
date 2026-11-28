@@ -26,6 +26,7 @@
 #include <string.h>
 #include <sys/auxv.h>
 #include <sys/syscall.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -71,6 +72,47 @@ static const char *errname(int e)
 	return buf;
 }
 
+static long vm_size(void)
+{
+	long vm = 0;
+	FILE *f = fopen("/proc/self/status", "r");
+	char line[256];
+	while (f && fgets(line, sizeof line, f))
+		if (sscanf(line, "VmSize: %ld", &vm) == 1) break;
+	if (f) fclose(f);
+	return vm * 1024;
+}
+
+/* `as` sentinel: glycin's sandbox limit (glycin-core/src/sandbox.rs
+ * set_memory_limit) in a child whose address space is already past
+ * it, like a big GTK app's: 80% of min(MemAvailable + SwapFree,
+ * 20 GiB) - 200 MiB. */
+#define AS_GLYCIN ((rlim_t)1)
+
+static rlim_t glycin_as(void)
+{
+	unsigned long long kb = 0, v;
+	int seen = 0;
+	FILE *f = fopen("/proc/meminfo", "r");
+	char line[256];
+	while (f && fgets(line, sizeof line, f))
+		if (sscanf(line, "MemAvailable: %llu", &v) == 1 ||
+		    sscanf(line, "SwapFree: %llu", &v) == 1) {
+			kb += v;
+			seen = 1;
+		}
+	if (f) fclose(f);
+	unsigned long long avail = seen ? kb * 1024 : 1ULL << 30;
+	if (avail > 20ULL << 30) avail = 20ULL << 30;
+	avail = avail > 200ULL << 20 ? avail - (200ULL << 20) : 0;
+	rlim_t lim = (rlim_t)((double)avail * 0.8);
+	long vm = vm_size();
+	if ((rlim_t)vm < lim + (64u << 20))
+		mmap(NULL, lim + (64u << 20) - (rlim_t)vm, PROT_NONE,
+		     MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+	return lim;
+}
+
 /* Fork, optionally set RLIMIT_STACK / RLIMIT_AS, execve, and describe
  * the result. */
 static void try_exec(const char *name, const char *path, char **argv,
@@ -82,6 +124,7 @@ static void try_exec(const char *name, const char *path, char **argv,
 	if (pid == 0) {
 		struct rlimit rl = { stack, stack };
 		if (stack) setrlimit(RLIMIT_STACK, &rl);
+		if (as == AS_GLYCIN) as = glycin_as();
 		struct rlimit al = { as, as };
 		if (as) setrlimit(RLIMIT_AS, &al);
 		/* Only fake root can drop: natively this is skipped as "ok". */
@@ -332,14 +375,19 @@ static void report(void)
 	try_exec("argv_bad_array", self, (char **)8, noenv, 8 * MiB, 0);
 
 	/* A small exec still works under a tight address-space limit. */
-	long vm = 0;
-	FILE *f = fopen("/proc/self/status", "r");
-	char line[256];
-	while (f && fgets(line, sizeof line, f))
-		if (sscanf(line, "VmSize: %ld", &vm) == 1) break;
-	if (f) fclose(f);
 	try_exec("small_exec_tight_as", self, plain, noenv, 8 * MiB,
-	         (rlim_t)vm * 1024 + 48 * MiB);
+	         (rlim_t)vm_size() + 48 * MiB);
+	/* And under one already below the caller's size (native exec
+	 * needs no room in the old mm): glycin's, before it spawns bwrap. */
+	/* tawcroot's own image and the guest stack fit a small one. */
+	try_exec("exec_as_16m", self, plain, noenv, 8 * MiB, 16 * MiB);
+	try_exec("glycin_as", self, plain, noenv, 8 * MiB, AS_GLYCIN);
+	char *gcmd[] = { "x", "cmdline", filled(100000, 'g'),
+	                 filled(100000, 'h'), filled(100000, 'i'), NULL };
+	try_exec("glycin_as_cmdline", self, gcmd, e_ok, 8 * MiB, AS_GLYCIN);
+	char *gsb = write_script("glycin-as", "ok");
+	try_exec("glycin_as_shebang", gsb, plain, noenv, 8 * MiB, AS_GLYCIN);
+	unlink(gsb);
 
 	/* The blocked mask and pending signals survive execve. */
 	sigemptyset(&pre_block);
