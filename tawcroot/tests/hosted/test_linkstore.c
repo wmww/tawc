@@ -1635,3 +1635,83 @@ ls_test(linkstore_tmpfile_sweep_age_gated)
 			   AT_FDCWD, "/run/kept", AT_EMPTY_PATH, 0), 0);
 	test_int_eq(close((int)live), 0);
 }
+/* ------------------------------------------------------------------ */
+/* Probe cost                                                          */
+
+/* Real syscalls issued, usercopy (gettid + process_vm_*) aside. */
+static int g_raw_calls;
+static bool count_raw_hook(long nr, const long args[6], long *ret)
+{
+	(void)args; (void)ret;
+	if (nr != SYS_gettid && nr != SYS_process_vm_readv &&
+	    nr != SYS_process_vm_writev)
+		g_raw_calls++;
+	return false;
+}
+
+static int raw_calls_of(TestCtx *test_ctx, long nr, long a, long b, long c,
+			long d, long e)
+{
+	g_raw_calls = 0;
+	tawcroot_test_raw_hook = count_raw_hook;
+	long rv = th_sys(nr, a, b, c, d, e, 0);
+	tawcroot_test_raw_hook = NULL;
+	test_true(rv >= 0);
+	return g_raw_calls;
+}
+
+/* A LATENT process learns of a sibling's store from what it reads, so
+ * only reads that can meet a token probe: a listing without a symlink
+ * costs its getdents alone; a symlink leaf one readlinkat. */
+ls_test(linkstore_latent_probe_cost)
+{
+	char buf[4096];
+	struct stat st;
+	write_file(test_ctx, "/run/f", "x\n");
+	test_int_eq(th_sys(TAWC_SYS_symlinkat, "f", AT_FDCWD, "/run/sl", 0, 0,
+			   0), 0);
+	int rfd = open(v->root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	char etc[4400];
+	snprintf(etc, sizeof etc, "%s/etc", v->root);
+	int efd = open(etc, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	test_true(rfd >= 0 && efd >= 0);
+	test_int_eq(raw_calls_of(test_ctx, TAWC_SYS_getdents64, efd, (long)buf,
+				 sizeof buf, 0, 0), 1);
+	/* "/" holds the lib symlink: readlink of the dirfd, store probe. */
+	test_int_eq(raw_calls_of(test_ctx, TAWC_SYS_getdents64, rfd, (long)buf,
+				 sizeof buf, 0, 0), 3);
+	/* Walk "run", the stat, the leaf token check. */
+	test_int_eq(raw_calls_of(test_ctx, TAWC_SYS_fstatat, AT_FDCWD,
+				 (long)"/run/sl", (long)&st, AT_SYMLINK_NOFOLLOW,
+				 0), 3);
+	test_int_eq(raw_calls_of(test_ctx, TAWC_SYS_unlinkat, AT_FDCWD,
+				 (long)"/run/sl", 0, 0, 0), 3);
+	test_int_eq(tawcroot_linkstore_state(), TAWCROOT_STORE_LATENT);
+	close(rfd);
+	close(efd);
+}
+
+/* A guest signal handler re-entering the upgrade on the thread that is
+ * mid-upgrade must not self-deadlock on the store mutex. */
+static int g_nested_rv = 99;
+static bool nested_upgrade_hook(long nr, const long args[6], long *ret)
+{
+	(void)ret;
+	if (nr == TAWC_SYS_mkdirat && g_nested_rv == 99 &&
+	    strcmp((const char *)args[1], g_store) == 0)
+		g_nested_rv = tawcroot_linkstore_latent_upgrade();
+	return false;
+}
+
+ls_test(linkstore_latent_upgrade_reentry_is_bounded)
+{
+	write_file(test_ctx, "/run/f", "x\n");
+	mint_pair_in_sibling(test_ctx, "/run/f", "/run/l");
+	g_nested_rv = 99;
+	tawcroot_test_raw_hook = nested_upgrade_hook;
+	int fd = tawcroot_linkstore_latent_upgrade();
+	tawcroot_test_raw_hook = NULL;
+	test_int_eq(g_nested_rv, -1);
+	test_true(fd >= 0);
+	test_int_eq(tawcroot_linkstore_state(), TAWCROOT_STORE_READY);
+}

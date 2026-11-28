@@ -218,40 +218,37 @@ static long handle_linkat(const tawcroot_syscall_args *args, ucontext_t *uc)
 	 * divergence (path-translation.md "Read-only binds"). */
 	if (told.ro) return TAWC_EXDEV;
 
-	/* A process started before the store existed opens it now, or an
-	 * existing token name would be linked as a plain symlink. */
-	if (tawcroot_linkstore_latent_upgrade() >= 0) {
-		char tok[TAWCROOT_LINK_TOKEN_MAX];
-		long rv;
-		if (told.fd == tawcroot_store_link_fd) {
-			/* The resolver followed a token; a residual '/'
-			 * used it as a directory. */
-			for (const char *q = told.path; *q; q++)
-				if (*q == '/') return TAWC_ENOTDIR;
-			return link_add(told.path, &tnew, npath);
-		}
-		if (!follow && tawcroot_fs_emulated_leaf(&told, tok))
-			return link_add(tok, &tnew, npath);
-		if (follow) {
-			/* Spellings the resolver never sees (/proc/self/fd/N
-			 * goes through the /proc bind) can still reach the
-			 * store: open the source and check its host path. */
-			long pfd = tawc_openat(told.fd, opath,
-					       O_PATH | O_CLOEXEC, 0);
-			if (pfd >= 0) {
-				char *hostp = scratch->buf[0];
-				long hn = tawcroot_proc_fd_to_host_path(
-					(int)pfd, hostp,
-					TAWCROOT_PATH_SCRATCH_SIZE);
-				tawc_close((int)pfd);
-				if (hn > 0 && link_store_source(hostp, &tnew,
-								npath, &rv))
-					return rv;
-			}
+	/* Token sources, detected before the host attempt. A process
+	 * started before the store existed opens it on the way (the walk
+	 * and emulated_leaf upgrade), or a token name would be linked as a
+	 * plain symlink. */
+	char tok[TAWCROOT_LINK_TOKEN_MAX];
+	long rv;
+	if (told.fd == tawcroot_store_link_fd && told.fd >= 0) {
+		/* The resolver followed a token; a residual '/' used it
+		 * as a directory. */
+		for (const char *q = told.path; *q; q++)
+			if (*q == '/') return TAWC_ENOTDIR;
+		return link_add(told.path, &tnew, npath);
+	}
+	if (!follow && tawcroot_fs_emulated_leaf(&told, tok))
+		return link_add(tok, &tnew, npath);
+	if (follow && tawcroot_linkstore_latent_upgrade() >= 0) {
+		/* Spellings the resolver never sees (/proc/self/fd/N goes
+		 * through the /proc bind) can still reach the store: open
+		 * the source and check its host path. */
+		long pfd = tawc_openat(told.fd, opath, O_PATH | O_CLOEXEC, 0);
+		if (pfd >= 0) {
+			char *hostp = scratch->buf[0];
+			long hn = tawcroot_proc_fd_to_host_path(
+				(int)pfd, hostp, TAWCROOT_PATH_SCRATCH_SIZE);
+			tawc_close((int)pfd);
+			if (hn > 0 && link_store_source(hostp, &tnew, npath, &rv))
+				return rv;
 		}
 	}
 
-	long rv = TAWC_RAW(TAWC_SYS_linkat, told.fd, (long)opath,
+	rv = TAWC_RAW(TAWC_SYS_linkat, told.fd, (long)opath,
 			   tnew.fd, (long)npath, flags, 0);
 	if (rv != TAWC_EACCES && rv != TAWC_EPERM) return rv;
 	/* Emulating a directory "link" would rename it away. */

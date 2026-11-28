@@ -113,6 +113,23 @@ malformed:
 	return out == in ? n : out;
 }
 
+int tawcroot_dirent_filter_may_filter(const void *buf, long n)
+{
+	if (!buf || n <= 0) return 0;
+	const unsigned char *p = (const unsigned char *)buf;
+	long in = 0;
+	while (in < n) {
+		unsigned short reclen;
+		__builtin_memcpy(&reclen, p + in + DIRENT64_RECLEN_OFF, 2);
+		if (reclen < DIRENT64_NAME_OFF + 1 || in + (long)reclen > n)
+			return 1;
+		unsigned char t = p[in + DIRENT64_TYPE_OFF];
+		if (t == TAWC_DT_LNK || t == TAWC_DT_UNKNOWN) return 1;
+		in += reclen;
+	}
+	return 0;
+}
+
 long tawcroot_dirent_filter_delink_types(void *buf, long n)
 {
 	if (!buf || n <= 0) return n;

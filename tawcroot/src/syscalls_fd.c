@@ -298,7 +298,9 @@ static long handle_fcntl(const tawcroot_syscall_args *args, ucontext_t *uc)
  * for them, so glibc's closefrom fallback (close, rewind, repeat until
  * a pass closes nothing) would spin forever on a listing that keeps
  * showing them (pacman-key at 100% CPU). Other dirs get the d_type
- * rewrite. Classification costs one readlink per call. */
+ * rewrite. A batch with no DT_LNK/DT_UNKNOWN record needs neither and
+ * costs nothing; else classification is one readlink, plus a store
+ * probe (fstatat) while the store is LATENT. */
 static long handle_getdents64(const tawcroot_syscall_args *args,
 			      ucontext_t *uc)
 {
@@ -309,7 +311,9 @@ static long handle_getdents64(const tawcroot_syscall_args *args,
 
 	long n = TAWC_RAW(TAWC_SYS_getdents64, fd, (long)buf,
 	                  (long)count, 0, 0, 0);
-	if (n <= 0 || tawcroot_n_reserved_fds == 0) return n;
+	if (n <= 0 || tawcroot_n_reserved_fds == 0 ||
+	    !tawcroot_dirent_filter_may_filter(buf, n))
+		return n;
 
 	char self_path[32];
 	if (tawc_proc_fd_path(self_path, sizeof self_path, fd, 0) < 0)
