@@ -796,14 +796,18 @@ static long getname_with_reverse(int nr, long a, long guest_addr_l,
 	 * semantics — the guest learns the real size even when truncated). */
 	uint32_t copy = (uint32_t)kern_len;
 	if (copy > guest_cap) copy = guest_cap;
-	if (copy > 0) {
-		long ce = tawc_copy_to_guest(guest_addr, &kbuf, copy);
-		if (ce < 0) return TAWC_EFAULT;
-	}
 	uint32_t report = (uint32_t)kern_len;
-	long le = tawc_copy_to_guest(guest_lenp, &report, sizeof report);
-	if (le < 0) return TAWC_EFAULT;
-	return rv;
+	long e2 = 0;
+	if ((int32_t)guest_cap < 0)
+		e2 = TAWC_EINVAL;
+	else if ((copy && tawc_copy_to_guest(guest_addr, &kbuf, copy) < 0) ||
+		 tawc_copy_to_guest(guest_lenp, &report, sizeof report) < 0)
+		e2 = TAWC_EFAULT;
+	if (e2 == 0) return rv;
+	/* Like the kernel: an accepted connection whose address can't be
+	 * returned is dropped, not left open under an fd nobody knows. */
+	if (nr == TAWC_SYS_accept4) tawc_close((int)rv);
+	return e2;
 }
 
 static long handle_getsockname(const tawcroot_syscall_args *args,
