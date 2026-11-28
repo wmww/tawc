@@ -12,7 +12,9 @@
  *
  * Untrapped numbers reach ALLOW having loaded only arch and nr, which
  * is what lets the kernel's seccomp action cache (5.11+) skip the
- * filter for them; older kernels walk ~2 log2(n) instructions.
+ * filter for them; older kernels walk the tree, about 2 log2(n)
+ * instructions (19 at most for x86_64's 120 traps; test_filter.c
+ * prints the current figures).
  *
  * Inner nodes and matches jump with BPF_JA (32-bit offset), so jt/jf
  * stay tiny constants however large the trap set grows. */

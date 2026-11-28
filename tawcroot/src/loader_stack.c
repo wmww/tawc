@@ -1,8 +1,7 @@
 /* Initial-stack synthesizer. See include/loader_stack.h.
  *
- * Pure data construction — no syscalls. Compile into both
- * production and PROD_C_FOR_TESTS so the unit tests exercise the
- * same code that runs in the guest exec path. */
+ * Pure data construction — no syscalls, so the unit tests run it
+ * directly. */
 
 #include <stddef.h>
 #include <stdint.h>

@@ -134,11 +134,6 @@ static long check_regular(int fd, int need_x)
 	return 0;
 }
 
-static long probe_check_executable(int fd)
-{
-	return check_regular(fd, 1);
-}
-
 /* A noexec mount is EACCES (path_noexec), not a PROT_EXEC mmap
  * failure after commit. Applied to what the loader maps; scripts
  * are only read. */
@@ -238,7 +233,7 @@ static long classify_loadable(struct exec_scratch *s, int *fdp,
 		if (ifd < 0) return ifd;
 		tawc_close(*fdp);
 		*fdp = (int)ifd;
-		long ck = probe_check_executable(*fdp);
+		long ck = check_regular(*fdp, 1);
 		if (ck < 0) return ck;
 	}
 }
@@ -398,7 +393,7 @@ static long prepare(struct exec_scratch *s, const char *path,
 		path = s->path;
 	}
 	if (probe < 0) return probe;
-	long r = probe_check_executable((int)probe);
+	long r = check_regular((int)probe, 1);
 	if (r < 0) { tawc_close((int)probe); return r; }
 
 	/* (2) Count, then check the pointer budget (bprm_stack_limits). */
