@@ -786,6 +786,30 @@ test(hosted_utimensat_null_path_reserved_dirfd_ebadf)
 	th_teardown(&v);
 }
 
+/* Kernel buffer contracts: getcwd's length includes the NUL and a
+ * short buffer is ERANGE; readlink truncates silently, bufsiz <= 0 is
+ * EINVAL before anything else. */
+test(hosted_getcwd_readlink_buffer_shapes)
+{
+	th_view v;
+	th_setup(&v, "fs-bufs");
+	test_int_eq(th_sys(TAWC_SYS_chdir, "/etc", 0, 0, 0, 0, 0), 0);
+	char buf[16];
+	test_int_eq(th_sys(TAWC_SYS_getcwd, buf, sizeof buf, 0, 0, 0, 0), 5);
+	test_str_eq(buf, "/etc");
+	test_int_eq(th_sys(TAWC_SYS_getcwd, buf, 4, 0, 0, 0, 0), TAWC_ERANGE);
+	test_int_eq(th_sys(TAWC_SYS_getcwd, buf, 0, 0, 0, 0, 0), TAWC_ERANGE);
+	memset(buf, 'x', sizeof buf);
+	test_int_eq(th_sys(TAWC_SYS_readlinkat, AT_FDCWD, "/lib", buf, 3,
+			   0, 0), 3);
+	test_true(memcmp(buf, "usrx", 4) == 0);
+	test_int_eq(th_sys(TAWC_SYS_readlinkat, AT_FDCWD, "/lib", buf, 0,
+			   0, 0), TAWC_EINVAL);
+	test_int_eq(th_sys(TAWC_SYS_readlinkat, AT_FDCWD, WILD_PTR, buf, 0,
+			   0, 0), TAWC_EINVAL);
+	th_teardown(&v);
+}
+
 /* faccessat2 flags can't be honoured (Android traps NR 439): ENOSYS
  * sends libc to its own emulation; flags 0 behaves as faccessat. */
 test(hosted_faccessat2_flags)
