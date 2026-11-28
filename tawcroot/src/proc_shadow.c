@@ -683,11 +683,7 @@ long tawcroot_proc_shadow_stat(int kind, struct stat *out)
 	out->st_ino = (__typeof__(out->st_ino))shadow_ino(kind);
 	out->st_mode = S_IFREG | 0444;
 	out->st_nlink = 1;
-	out->st_uid = 0;
-	out->st_gid = 0;
-	out->st_size = 0;
 	out->st_blksize = 1024;
-	out->st_blocks = 0;
 	out->st_atim.tv_sec = sec; out->st_atim.tv_nsec = nsec;
 	out->st_mtim.tv_sec = sec; out->st_mtim.tv_nsec = nsec;
 	out->st_ctim.tv_sec = sec; out->st_ctim.tv_nsec = nsec;
@@ -697,28 +693,10 @@ long tawcroot_proc_shadow_stat(int kind, struct stat *out)
 long tawcroot_proc_shadow_statx(int kind, unsigned int mask,
 				struct statx *out)
 {
-	if (kind <= TAWCROOT_PROC_SHADOW_NONE ||
-	    kind > TAWCROOT_PROC_SHADOW_KIND_MAX)
-		return TAWC_EINVAL;
-	proc_dev_probe();
-	long sec, nsec;
-	realtime_now(&sec, &nsec);
-
-	memset(out, 0, sizeof *out);
-	out->stx_dev_major = proc_dev_major_cache;
-	out->stx_dev_minor = proc_dev_minor_cache;
-	out->stx_ino = shadow_ino(kind);
-	out->stx_mode = (uint16_t)(S_IFREG | 0444);
-	out->stx_nlink = 1;
-	out->stx_uid = 0;
-	out->stx_gid = 0;
-	out->stx_size = 0;
-	out->stx_blksize = 1024;
-	out->stx_blocks = 0;
-	out->stx_atime.tv_sec = sec; out->stx_atime.tv_nsec = (uint32_t)nsec;
-	out->stx_mtime.tv_sec = sec; out->stx_mtime.tv_nsec = (uint32_t)nsec;
-	out->stx_ctime.tv_sec = sec; out->stx_ctime.tv_nsec = (uint32_t)nsec;
-	out->stx_mask = STATX_BASIC_STATS;
+	struct stat st;
+	long e = tawcroot_proc_shadow_stat(kind, &st);
+	if (e) return e;
+	tawcroot_stat_to_statx(&st, out);
 	/* Mount id: no backing fd for the synthetic file, but it claims to
 	 * live on the procfs mount, so an O_PATH fd of /proc answers for
 	 * it. Same reason the shm synthesizers fill one — systemd's
