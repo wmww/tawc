@@ -77,53 +77,53 @@ test(tawc_parse_long_basics)
 	test_int_eq(tawc_parse_long("  42"), 0);
 }
 
-test(tawc_int_to_str_basics)
+test(tawc_long_to_str_int_range)
 {
 	char buf[32];
 	int n;
 
-	n = tawc_int_to_str(buf, sizeof buf, 0);
+	n = tawc_long_to_str(buf, sizeof buf, 0);
 	test_int_eq(n, 1);
 	test_str_eq(buf, "0");
 
-	n = tawc_int_to_str(buf, sizeof buf, 1);
+	n = tawc_long_to_str(buf, sizeof buf, 1);
 	test_int_eq(n, 1);
 	test_str_eq(buf, "1");
 
-	n = tawc_int_to_str(buf, sizeof buf, 42);
+	n = tawc_long_to_str(buf, sizeof buf, 42);
 	test_int_eq(n, 2);
 	test_str_eq(buf, "42");
 
-	n = tawc_int_to_str(buf, sizeof buf, -1);
+	n = tawc_long_to_str(buf, sizeof buf, -1);
 	test_int_eq(n, 2);
 	test_str_eq(buf, "-1");
 
-	n = tawc_int_to_str(buf, sizeof buf, -42);
+	n = tawc_long_to_str(buf, sizeof buf, -42);
 	test_int_eq(n, 3);
 	test_str_eq(buf, "-42");
 
-	n = tawc_int_to_str(buf, sizeof buf, 2147483647);  /* INT_MAX */
+	n = tawc_long_to_str(buf, sizeof buf, 2147483647);  /* INT_MAX */
 	test_str_eq(buf, "2147483647");
 
-	n = tawc_int_to_str(buf, sizeof buf, -2147483647);
+	n = tawc_long_to_str(buf, sizeof buf, -2147483647);
 	test_str_eq(buf, "-2147483647");
 
-	n = tawc_int_to_str(buf, sizeof buf, INT32_MIN); /* negation must not overflow */
+	n = tawc_long_to_str(buf, sizeof buf, INT32_MIN); /* negation must not overflow */
 	test_str_eq(buf, "-2147483648");
 }
 
-test(tawc_int_to_str_buffer_too_small)
+test(tawc_long_to_str_buffer_too_small)
 {
 	char buf[4];
 
 	/* buflen == 0 returns 0 without touching buf. We can't directly verify
 	 * "untouched" without a sentinel, so just check the documented return. */
-	int n = tawc_int_to_str(buf, 0, 42);
+	int n = tawc_long_to_str(buf, 0, 42);
 	test_int_eq(n, 0);
 
 	/* Tight fit: "42" + NUL takes 3 bytes. */
 	buf[0] = buf[1] = buf[2] = buf[3] = 'X';
-	n = tawc_int_to_str(buf, 3, 42);
+	n = tawc_long_to_str(buf, 3, 42);
 	test_str_eq(buf, "42");
 	test_int_eq(n, 2);
 
@@ -131,17 +131,17 @@ test(tawc_int_to_str_buffer_too_small)
 	 * the writer reserves a slot for the trailing NUL. (Documenting
 	 * current behavior; callers in tawcroot give plenty of room.) */
 	buf[0] = buf[1] = buf[2] = buf[3] = 'X';
-	n = tawc_int_to_str(buf, 3, 12345);
+	n = tawc_long_to_str(buf, 3, 12345);
 	test_int_eq(buf[3], 'X');                  /* never wrote past the end */
 	test_int_eq(buf[(int)tawc_strlen(buf)], 0); /* always NUL-terminated */
 }
 
-test(tawc_int_to_str_round_trip_with_parse_long)
+test(tawc_long_to_str_round_trip_with_parse_long)
 {
 	char buf[32];
 	int values[] = { 0, 1, -1, 42, -42, 12345, -12345, 2147483647, -2147483647 };
 	for (size_t i = 0; i < sizeof values / sizeof values[0]; i++) {
-		tawc_int_to_str(buf, sizeof buf, values[i]);
+		tawc_long_to_str(buf, sizeof buf, values[i]);
 		long parsed = tawc_parse_long(buf);
 		test_int_eq(parsed, (long)values[i]);
 	}

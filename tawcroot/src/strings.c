@@ -99,11 +99,6 @@ long tawc_parse_long(const char *s)
 	return neg ? -v : v;
 }
 
-int tawc_int_to_str(char *buf, size_t buflen, int v)
-{
-	return tawc_long_to_str(buf, buflen, v);
-}
-
 int tawc_long_to_str(char *buf, size_t buflen, long v)
 {
 	if (buflen == 0) return 0;

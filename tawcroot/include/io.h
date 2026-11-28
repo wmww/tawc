@@ -30,7 +30,6 @@ size_t tawc_strlen(const char *s);
 int    tawc_streq(const char *a, const char *b);
 int    tawc_starts_with(const char *s, const char *prefix);
 long   tawc_parse_long(const char *s);
-int    tawc_int_to_str(char *buf, size_t buflen, int v);   /* returns length */
 int    tawc_long_to_str(char *buf, size_t buflen, long v); /* returns length */
 
 /* Bounded string building. `tawc_str_append*` append to `dst` at offset
