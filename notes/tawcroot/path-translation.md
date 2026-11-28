@@ -128,7 +128,7 @@ Then apply these rules to the guest-absolute path `P`:
    the leaf verbatim and apply the slash to it (`unlink("l/")` →
    ENOTDIR, `mkdir("l/")` → EEXIST). The lexical fold erases those
    bytes, so translate detects them on the raw guest string
-   (`has_trailing_dir_marker`, path_orchestrate.c), upgrades the
+   (`has_trailing_dir_marker`, path_walk.c), upgrades the
    leaf walk from NOFOLLOW to FOLLOW (keeping absolute targets
    clamped by the resolver), and re-appends one `/` to the final
    suffix so the kernel-side syscall enforces the directory
@@ -169,21 +169,27 @@ Then apply these rules to the guest-absolute path `P`:
    for a trusted guest. proot does the same canonicalize-and-clamp;
    we want feature parity.
 
-   **Symlink-aware canonicalization cost.** Modern glibc rootfs
-   has `/lib`, `/lib64`, `/bin`, `/sbin` as symlinks (typically
-   into `/usr`); ld.so opens libraries through these on every
-   program startup. Naively each `openat` does several
-   `readlinkat`s walking the symlink chain. **Memoize the
-   canonical form of well-known directory paths at init**
-   (`/lib`, `/lib64`, `/usr/lib`, `/bin`, `/sbin`, `/etc` is the
-   typical hit set), so the per-syscall canonicalization cost
-   stays near zero on the hot path. This memoization is essential
-   for performance — it's not optional. The cache has no
-   invalidation — if rootfs symlinks change mid-session (e.g.
-   `pacman` replaces `/lib`), the stale entry will silently
-   misdirect opens. Acceptable for now: these symlinks are
-   effectively immutable in ALARM. If it bites, invalidate on
-   `symlinkat`/`rename`/`unlinkat` of cached prefixes.
+   **The walk** (`tawcroot_path_walk`, `src/path_walk.c`): fold →
+   bind routing → rootfs symlink walk → final bind routing → the
+   central RO check. Binds route first: they replace a subtree, so the
+   rootfs walk never steers a path a bind owns, and the walk itself
+   stops when a splice lands on a bind dst (the rootfs's own entries
+   under a mount point are shadowed). The walk readlinks each prefix
+   left to right; after splicing a target it resumes after the longest
+   already-walked prefix the new path still starts with, so a leaf
+   chain like `libfoo.so -> libfoo.so.1 -> libfoo.so.1.2` re-probes
+   only the new leaf. Paths routed into a bind are left to the kernel.
+
+   **Well-known-link memo.** The readlink targets of `lib`, `lib64`,
+   `usr/lib64`, `bin`, `sbin`, `usr/sbin`, `var/run` are read once
+   per root view and answered by the walk without a syscall. Measured
+   on host (uninstrumented build, Arch layout): stat/open of a
+   `/lib/...` or `/bin/...` path is ~5–6% slower without it; paths not
+   starting with such a link and exec startup are unaffected. The memo
+   has no invalidation: replacing one of those links mid-process
+   leaves later lookups in that process on the old target (accepted;
+   each exec and chroot rebuilds it). Rebuilds publish a fresh set by
+   pointer, so a concurrent walk never reads a half-written entry.
 
 ### DAC override
 
@@ -272,12 +278,12 @@ translates more), 1024 bytes per route, 40 widened inodes per call.
 
 Known limits:
 
-- **No owner search bit.** The symlink walker propagates EACCES from
-  `readlinkat` (`path_resolve.c`), so a directory the app cannot
-  *search* fails inside translation, before a complete route exists —
-  nothing to rescue. Directories with x but no w (the `/` case, and
-  the ALARM bootstrap's 0500 `/etc/ca-certificates/extracted/cadir`)
-  are the only ones seen in practice.
+- **Unsearchable directories** fail the walk's own `readlinkat`
+  before a complete route exists. The walk records the prefix whose
+  lookup was denied (its components are verified symlink-free, so the
+  widening can't follow a link out of the view) and the retry widens
+  it. One retry per call: parent-only syscalls (stat family, mkdir,
+  unlink, ...) behind two nested unsearchable directories still fail.
 - **Renaming a directory across parents** needs `w` on the directory
   itself (the `..` update). Rename does not widen leaves, so a u-w
   directory still fails to move. Not seen in practice; fixing it means
@@ -856,16 +862,15 @@ of that host path translated to nothing inside the view.
 
 ### `getcwd` reverse translation
 
-After a successful `chdir("<rootfs-rel>/foo/bar")` the kernel's CWD
-is `<host-prefix>/<rootfs-rel>/foo/bar`. `getcwd` returns that. We
-intercept, strip the host prefix, return the rootfs-relative form.
-If the path matches a bind-source prefix, we map back to the
-bind-destination.
-
-If the host prefix doesn't match (the guest somehow `chdir`'d
-outside the rootfs), we return `-ENOENT` rather than leaking host
-paths. proot returns the host path unchanged in that case which is
-a small info leak.
+Every host→guest conversion — `getcwd`, relative-path cwd resolution,
+dirfd lifts, fd readlinks, the `/proc/self/maps` shadow — goes through
+one function, `tawcroot_host_path_to_guest_abs` (path.c): longest
+prefix over the rootfs host path and the active bind srcs, the same
+precedence forward translation uses (ties go to the rootfs). So
+`getcwd` after `cd /host/etc` under `-b /:/host` answers `/host/etc`,
+and a bind src that is an ancestor of the rootfs never shadows the
+rootfs's own files. A cwd outside the view is `-ENOENT` rather than a
+host path (proot leaks it).
 
 `readlink("/proc/self/cwd")` synthesizes its answer through the same
 function (`tawcroot_cwd_to_guest_abs`), including the -ENOENT
@@ -873,10 +878,8 @@ outside-view stance, so the two surfaces can't drift apart.
 
 ### `/proc` magic-link containment
 
-`/proc` is bound RW into every rootfs, and a path matching a bind
-takes the early return in `tawcroot_path_translate_with_ctx` ("Bind
-first … skip memo and resolver"), so the suffix reaches the kernel
-with no symlink resolution at all. The kernel then resolves
+`/proc` is bound RW into every rootfs, and a path routed into a bind
+reaches the kernel with no symlink resolution of ours. The kernel then resolves
 `/proc/<pid>/root` to the real **host** root — tawcroot never
 `chroot`s — and the guest lands anywhere on the host fs, read and
 write. `cwd`, `fd/<n>` and `map_files/<n>` are the same shape. No
@@ -1014,11 +1017,11 @@ resulting fd's access mode comes from the openat flags, and a real
 So RO is emulated at the translation layer, structured so a missing
 check can't happen silently:
 
-- **One enforcement point, in pure code.** Every path-bearing
-  syscall funnels through `tawcroot_path_translate_with_ctx`
-  (path_orchestrate.c); the EROFS refusal lives there, once, after
-  the final bind route is known (a memo/symlink walk may route into
-  and back out of a bind — only the final base matters; an RW bind
+- **One enforcement point.** Every path-bearing syscall funnels
+  through `tawcroot_path_walk` (path_walk.c); the EROFS refusal lives
+  there, once, after the final bind route is known (a symlink walk
+  may route into and back out of a bind — only the final base
+  matters; an RW bind
   nested under an RO dst wins by longest-prefix, like an RW mount
   under an RO mount). Handlers only *declare* intent
   (`tawcroot_path_intent`, a new parameter on the translate
@@ -1060,15 +1063,14 @@ check can't happen silently:
   checked in `tawcroot_path_translate` (path.c) — the impure
   production wrapper every handler translation passes through
   (fs handlers, socket bind, chroot, exec/loader), so a future call
-  site can't skip it; the pure `_with_ctx` orchestrator stays
-  kernel-probe-free for unit tests. It's the one check that can't
-  live in the orchestrator (only the kernel knows the link
-  target): match `(self|thread-self|<pid>)/(task/<tid>/)?
-  (fd|map_files/<n>|cwd|root)` via `tawcroot_proc_magic_link_prefix`
-  (proc_shadow.c, sharing the shadow classifiers' pid/task grammar so
-  two matchers can't drift), readlink exactly the link, join the
-  resolve-through remainder, and RO-prefix-check the final host path
-  (so an RW bind nested under an RO src still wins).
+  site can't skip it. Only the kernel knows the link target: match
+  `(self|thread-self|<pid>)/(task/<tid>/)?(fd|map_files/<n>|cwd|root)`
+  via `tawcroot_proc_magic_link_classify` (proc_shadow.c, sharing the
+  shadow classifiers' pid/task grammar), readlink exactly the link,
+  join the resolve-through remainder, and RO-prefix-check the final
+  host path (so an RW bind nested under an RO src still wins). The
+  same single readlink serves containment (`check_magic_link`), and
+  pid ownership is only resolved when the link is traversed.
 
 Intent per call site: stats/readlink/getxattr/listxattr/access
 without W_OK/chdir/exec/statfs/open-for-read/chroot-target and

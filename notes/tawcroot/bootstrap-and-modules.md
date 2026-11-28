@@ -152,12 +152,9 @@ tawcroot/                            # everything tawcroot-specific lives here
 │   ├── loader_map.h    # mmap/mprotect of PT_LOADs, AT_PHDR computation
 │   ├── loader_stack.h  # synthesize argv/envp/auxv on a fresh stack
 │   ├── path.h          # translator, modes, bind table, open_in_view
-│   ├── path_oracle.h   # readlink oracle interface used by resolver
-│   ├── path_orchestrate.h # fold→bind→memo→resolve→bind ctx + memo struct
-│   ├── path_resolve.h  # symlink walker — operates against an oracle
 │   ├── path_scratch.h  # handler-safe PATH_MAX scratch-buffer pool
-│   ├── proc_rewrite.h  # /proc/self/maps reverse-translation — pure
-│   ├── proc_shadow.h   # /proc shadow fd+metadata synthesis, /proc/self classify
+│   ├── path_walk.h     # one translation pass + the symlink walk
+│   ├── proc_shadow.h   # /proc shadows, maps rewriter, /proc link classify
 │   ├── raw_sys.h       # tawc_<syscall> wrappers
 │   ├── shm.h           # /dev/shm emulation (memfd-backed name table)
 │   ├── signal_shadow.h # guest SIGSYS sigaction/sigmask virtualization
@@ -184,14 +181,11 @@ tawcroot/                            # everything tawcroot-specific lives here
 │   ├── strings.c       # pure libc-free str/mem helpers + bounded builders —
 │   │                   #   also linked into the cleat test runner under hosted
 │   │                   #   glibc (tawcroot/tests/unit/test_strings.c)
-│   ├── path.c          # translate(), reverse-translate, bind table, memo,
-│   │                   #   open_in_view
-│   ├── path_fold.c     # absolute-path folder (`.`/`..`/empty/`//`) — pure
-│   ├── path_orchestrate.c # fold→bind→memo→resolve→bind staging, binds_reanchor — pure
-│   ├── path_resolve.c  # symlink walker — pure, oracle-driven
+│   ├── path.c          # translate() + /proc magic-link policy, view state,
+│   │                   #   binds, reverse translation, open_in_view
 │   ├── path_scratch.c  # scratch-buffer pool (CAS acquire/release)
-│   ├── proc_rewrite.c  # /proc/self/maps line rewriter — pure
-│   ├── proc_shadow.c   # /proc shadow memfds + stat/statx/access, one classifier
+│   ├── path_walk.c     # fold → bind → symlink walk (+ memo) → RO check
+│   ├── proc_shadow.c   # /proc shadow memfds + stat/statx/access, maps rewriter
 │   ├── shm.c           # /dev/shm emulation
 │   ├── signal_shadow.c # SIGSYS sigaction/sigmask shadow state
 │   ├── sigalt.c        # undersized-altstack substitution slab
