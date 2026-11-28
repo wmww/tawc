@@ -166,9 +166,12 @@ we do the same only on the error path (`src/rescue.c`):
   `tawcroot_rescue_restore()` before its commit `execveat`. In the
   `--exec-child`, the PT_INTERP re-open goes through
   `tawcroot_rescue_open_in_view()`.
-- Re-running a handler that hit EACCES partway is safe: the link-store
-  mutations are the only multi-syscall ones, and they over-count at
-  worst (link-emulation.md).
+- Re-running a handler that hit EACCES partway is safe because every
+  multi-step mutation rolls back before returning it: link NEW/ADD/DEL,
+  clobbering rename and the v1 fallback undo their earlier steps
+  (`linkstore_rescue_rerun_*` fail each rename step once), O_TMPFILE
+  scratch fails before creating anything, and the `mknodat` placeholder
+  only returns EACCES when it created nothing.
 
 Caps, all degrading to "no rescue" rather than a wrong answer: 16
 threads rescuing at once, two routes per run, 1024 bytes per route, 40
@@ -222,7 +225,8 @@ virtual `euid == 0`.
 - `mknodat`: FIFOs and sockets go to the kernel. A refused char/block
   device at euid 0 becomes an empty regular-file placeholder (proot's
   fake_id0; makedev/postinst proceed and use fails later); if even that
-  is refused (a host-`/dev` bind), plain success.
+  is refused (a host-`/dev` bind), plain success — except an EACCES in
+  an app-owned dir, which the DAC rescue lifts.
 - `getsockopt(SO_PEERCRED)` reports uid/gid 0 for peers whose kernel
   uid is ours (tmux, dbus peer-cred checks). `SCM_CREDENTIALS` is not
   rewritten (that would mean trapping `recvmsg`).
