@@ -138,7 +138,7 @@ static long classify_loadable(int fd, int depth, struct shebang_acct *a)
 	char line[TAWC_SHEBANG_BUF];
 	const char *interp;
 	const char *sarg;
-	long pe = tawcroot_shebang_read(fd, line, sizeof line, &interp, &sarg);
+	long pe = tawcroot_shebang_read(fd, line, &interp, &sarg);
 	if (pe < 0) return pe;
 	size_t add = tawc_strlen(interp) + 1 + (sarg ? tawc_strlen(sarg) + 1 : 0);
 	/* Level 0 swaps argv[0] for the path; deeper levels swap the
@@ -152,6 +152,8 @@ static long classify_loadable(int fd, int depth, struct shebang_acct *a)
 	a->left  -= add;
 	a->extra += add;
 
+	/* The kernel opens "" as the cwd: a directory, so EACCES. */
+	if (!*interp) return TAWC_EACCES;
 	long ifd = tawcroot_open_in_view(interp);
 	if (ifd < 0) return ifd;  /* missing interpreter → ENOENT, etc. */
 	long ck = probe_check_executable((int)ifd);

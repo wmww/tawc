@@ -86,6 +86,9 @@ test(exec_limits_match_kernel)
 		"argv_bad_ptr: EFAULT", "argv_bad_array: EFAULT",
 		"small_exec_tight_as: ok",
 		"sigmask_kept: ok", "sigmask_sigsys_kept: ok",
+		"shebang_long_arg: ok", "shebang_long_interp: ENOEXEC",
+		"shebang_empty: EACCES", "shebang_blank_line: ENOEXEC",
+		"shebang_depth_5: ok", "shebang_depth_6: ELOOP",
 	};
 	for (size_t i = 0; i < sizeof expect / sizeof expect[0]; i++) {
 		if (!has_line(&native, expect[i]))

@@ -287,6 +287,23 @@ void tawc_loader_seg_layout(uint64_t p_vaddr, uint64_t p_filesz,
                             size_t page_size,
                             struct tawc_loader_seg *seg);
 
+/* ---- "#!" scripts (fs/binfmt_script.c) ----
+ *
+ * BUF is BINPRM_BUF_SIZE. MAX_DEPTH is how many scripts may chain
+ * before the kernel's ELOOP (fs/exec.c exec_binprm: 6 binfmt levels). */
+#define TAWC_SHEBANG_BUF       256
+#define TAWC_SHEBANG_MAX_DEPTH 5
+
+/* Parse the first `n` bytes of a file (`buf` holds TAWC_SHEBANG_BUF
+ * bytes; the parser zero-fills past `n`, as the kernel's read does).
+ * The caller has checked the "#!" magic. Tokenizes `buf` in place:
+ * *interp is the interpreter, *arg the single optional argument (NULL
+ * when absent). -ENOEXEC when there is no interpreter or it may be
+ * truncated (no newline and no terminator after it); an over-long
+ * argument is cut at the buffer end, like the kernel. */
+long tawc_shebang_parse(char *buf, size_t n, const char **interp,
+                        const char **arg);
+
 #ifdef __cplusplus
 }
 #endif

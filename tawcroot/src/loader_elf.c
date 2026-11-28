@@ -280,3 +280,52 @@ long tawc_loader_parse_phdrs(const void *phdr_buf, size_t phdr_buf_len,
 	img->addr_max = hi;
 	return 0;
 }
+
+static int spacetab(char c) { return c == ' ' || c == '\t'; }
+
+/* Same scan shape as binfmt_script.c: [first, last] inclusive. */
+static char *next_non_spacetab(char *first, char *last)
+{
+	for (; first <= last; first++)
+		if (!spacetab(*first)) return first;
+	return 0;
+}
+
+static char *next_terminator(char *first, char *last)
+{
+	for (; first <= last; first++)
+		if (spacetab(*first) || !*first) return first;
+	return 0;
+}
+
+long tawc_shebang_parse(char *buf, size_t n, const char **interp,
+                        const char **arg)
+{
+	if (n > TAWC_SHEBANG_BUF) n = TAWC_SHEBANG_BUF;
+	for (size_t i = n; i < TAWC_SHEBANG_BUF; i++) buf[i] = 0;
+
+	char *buf_end = buf + TAWC_SHEBANG_BUF - 1;
+	char *i_end = 0;
+	for (char *p = buf; p <= buf_end; p++)
+		if (*p == '\n') { i_end = p; break; }
+	if (!i_end) {
+		i_end = next_non_spacetab(buf + 2, buf_end);
+		if (!i_end) return TAWC_ENOEXEC;
+		/* No terminator after it: the interpreter may be truncated. */
+		if (!next_terminator(i_end, buf_end)) return TAWC_ENOEXEC;
+		i_end = buf_end;
+	}
+	while (spacetab(i_end[-1])) i_end--;
+
+	char *i_name = next_non_spacetab(buf + 2, i_end);
+	if (!i_name || i_name == i_end) return TAWC_ENOEXEC;
+
+	char *i_arg = 0;
+	char *i_sep = next_terminator(i_name, i_end);
+	if (i_sep && *i_sep) i_arg = next_non_spacetab(i_sep, i_end);
+	*i_end = 0;
+	if (i_arg) *i_sep = 0;
+	*interp = i_name;
+	if (arg) *arg = i_arg;
+	return 0;
+}

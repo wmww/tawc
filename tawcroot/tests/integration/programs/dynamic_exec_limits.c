@@ -10,7 +10,8 @@
  * rewriting): "ok" exits 0; "count N" exits 0 iff argc == N; "cmdline"
  * exits 0 iff /proc/self/cmdline is exactly the NUL-joined argv;
  * "sigmask [sys]" exits 0 iff SIGUSR1+SIGCHLD (+SIGSYS) are blocked
- * and SIGUSR1 is pending.
+ * and SIGUSR1 is pending; "arglen ..." (a shebang argument) prints its
+ * length.
  *
  * Outcomes: "ok", "exit N", "signal N", or the execve errno name.
  */
@@ -58,6 +59,7 @@ static const char *errname(int e)
 	case EACCES:       return "EACCES";
 	case ENOEXEC:      return "ENOEXEC";
 	case ENOMEM:       return "ENOMEM";
+	case ELOOP:        return "ELOOP";
 	}
 	snprintf(buf, sizeof buf, "errno %d", e);
 	return buf;
@@ -119,15 +121,62 @@ static char **budget_argv(const char *path, const char *mode, size_t lim,
 	}
 }
 
-static char *write_script(const char *tag, const char *mode)
+static char *write_file(const char *tag, const char *text)
 {
 	char *p = malloc(1200);
 	snprintf(p, 1200, "%s/exec-limits-%d-%s", tmpdir, (int)getpid(), tag);
 	FILE *f = fopen(p, "w");
-	fprintf(f, "#!%s %s\n", self, mode);
+	fputs(text, f);
 	fclose(f);
 	chmod(p, 0755);
 	return p;
+}
+
+static char *write_script(const char *tag, const char *mode)
+{
+	char line[1200];
+	snprintf(line, sizeof line, "#!%s %s\n", self, mode);
+	return write_file(tag, line);
+}
+
+/* "#!" parsing and chain depth, as binfmt_script / exec_binprm do. */
+static void shebang_cases(void)
+{
+	char *noenv[] = { NULL };
+	char *plain[] = { "x", NULL };
+	char line[1200];
+	struct { const char *name, *text; } c[] = {
+		{ "shebang_long_arg", NULL },
+		{ "shebang_long_interp", NULL },
+		{ "shebang_empty", "#!" },
+		{ "shebang_blank_line", "#!  \n" },
+	};
+	snprintf(line, sizeof line, "#!%s arglen %0300d\n", self, 0);
+	c[0].text = line;
+	char interp[400];
+	snprintf(interp, sizeof interp, "#!/%0300d\n", 0);
+	c[1].text = interp;
+	for (size_t i = 0; i < sizeof c / sizeof c[0]; i++) {
+		char *p = write_file(c[i].name, c[i].text);
+		try_exec(c[i].name, p, plain, noenv, 8 << 20, 0);
+		unlink(p);
+	}
+
+	/* s1 -> s2 -> ... -> sN -> self. */
+	for (int n = 5; n <= 6; n++) {
+		char *s[7];
+		for (int k = n; k >= 1; k--) {
+			char tag[16];
+			snprintf(tag, sizeof tag, "chain%d", k);
+			if (k == n) snprintf(line, sizeof line, "#!%s ok\n", self);
+			else snprintf(line, sizeof line, "#!%s\n", s[k + 1]);
+			s[k] = write_file(tag, line);
+		}
+		char name[32];
+		snprintf(name, sizeof name, "shebang_depth_%d", n);
+		try_exec(name, s[1], plain, noenv, 8 << 20, 0);
+		for (int k = 1; k <= n; k++) unlink(s[k]);
+	}
 }
 
 static void report(void)
@@ -223,6 +272,8 @@ static void report(void)
 	char *sms[] = { "x", "sigmask", "sys", NULL };
 	try_exec("sigmask_sigsys_kept", self, sms, noenv, 8 * MiB, 0);
 	sigemptyset(&pre_block);
+
+	shebang_cases();
 }
 
 static int check_sigmask(int argc, char **argv)
@@ -278,6 +329,10 @@ int main(int argc, char **argv)
 		return argc >= 3 && argc == atoi(argv[2]) ? 0 : 3;
 	if (!strcmp(argv[1], "cmdline")) return check_cmdline(argc, argv);
 	if (!strcmp(argv[1], "sigmask")) return check_sigmask(argc, argv);
+	if (!strncmp(argv[1], "arglen ", 7)) {
+		printf("  arglen %zu\n", strlen(argv[1]));
+		return 0;
+	}
 	if (!strcmp(argv[1], "report") && argc == 4) {
 		self = argv[2];
 		snprintf(tmpdir, sizeof tmpdir, "%s", argv[3]);

@@ -20,6 +20,7 @@
 #include <string.h>
 #include <stdio.h>
 
+#include "errno_neg.h"
 #include "loader_elf.h"
 
 /* Build a syntactically valid ELF header in `buf`. Caller can mutate
@@ -594,4 +595,62 @@ test(seg_layout_pure_bss_unaligned_vaddr_maps_no_file_bytes)
 	test_int_eq((int)(seg.bss_anon_hi), 0x407000);
 	/* No partial-page memset slice either (nothing file-backed). */
 	test_true(seg.bss_partial_hi <= seg.bss_partial_lo);
+}
+
+/* "#!" parsing against fs/binfmt_script.c. `n` 0 = strlen(in); bytes
+ * past `n` read as zero, like the kernel's short-file buffer. */
+test(shebang_parse_matches_binfmt_script)
+{
+	static char long_arg[400], long_interp[400], edge_interp[400];
+	static char want_arg[300], want_edge[300];
+	snprintf(long_arg, sizeof long_arg, "#!/bin/sh %0290d\n", 0);
+	memset(want_arg, '0', 245);
+	snprintf(long_interp, sizeof long_interp, "#!/%0297d\n", 0);
+	/* Interpreter fills bytes 2..254, its terminator is byte 255. */
+	memset(edge_interp, 'x', 300);
+	memcpy(edge_interp, "#!/", 3);
+	edge_interp[255] = ' ';
+	edge_interp[300] = 0;
+	memset(want_edge, 'x', 253);
+	want_edge[0] = '/';
+
+	static const struct {
+		const char *in;
+		size_t      n;
+		long        rc;
+		const char *interp, *arg;
+	} cases[] = {
+		{ "#!/bin/sh\n", 0, 0, "/bin/sh", NULL },
+		{ "#!/bin/sh", 0, 0, "/bin/sh", NULL },
+		{ "#! /bin/sh -e  \t\n", 0, 0, "/bin/sh", "-e" },
+		{ "#!\t/x a b c\nrest", 0, 0, "/x", "a b c" },
+		{ "#!/a\tb\n", 0, 0, "/a", "b" },
+		{ "#!/bin/sh\r\n", 0, 0, "/bin/sh\r", NULL },
+		/* EOF ends the line, and the zero padding stops the trim. */
+		{ "#!/bin/sh -x  ", 0, 0, "/bin/sh", "-x  " },
+		{ "#!/bin/sh\0junk -e\n", 18, 0, "/bin/sh", NULL },
+		{ "#!/bin/sh -e\0x y\n", 17, 0, "/bin/sh", "-e" },
+		{ "#!\n", 0, TAWC_ENOEXEC, NULL, NULL },
+		{ "#!   \t\n", 0, TAWC_ENOEXEC, NULL, NULL },
+		/* Without a newline the zero padding is the "interpreter":
+		 * "" (the kernel then fails the open with ENOENT). */
+		{ "#!", 0, 0, "", NULL },
+		{ "#!     ", 0, 0, "", NULL },
+		{ long_arg, 0, 0, "/bin/sh", want_arg },
+		{ long_interp, 0, TAWC_ENOEXEC, NULL, NULL },
+		{ edge_interp, 0, 0, want_edge, NULL },
+	};
+	for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+		char buf[TAWC_SHEBANG_BUF];
+		size_t n = cases[i].n ? cases[i].n : strlen(cases[i].in);
+		if (n > sizeof buf) n = sizeof buf;
+		memcpy(buf, cases[i].in, n);
+		const char *interp = NULL, *arg = (const char *)1;
+		long rc = tawc_shebang_parse(buf, n, &interp, &arg);
+		test_int_eq(rc, cases[i].rc);
+		if (rc) continue;
+		test_str_eq(interp, cases[i].interp);
+		if (cases[i].arg) test_str_eq(arg, cases[i].arg);
+		else test_true(arg == NULL);
+	}
 }
