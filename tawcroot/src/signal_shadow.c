@@ -51,18 +51,7 @@
  * every thread and the OS reclaims everything, so per-slot cleanup
  * would be wasted work.
  *
- * Process-global sigaction — classic seqlock. Even sequence = stable,
- * odd = writer in progress. Writers CAS(seq, even, even+1) to claim,
- * publish the bytes via per-byte relaxed atomic stores, then store
- * seq=even+2 with release. Readers snapshot seq, copy via per-byte
- * relaxed atomic loads, acquire-fence, snapshot seq again, retry on
- * disagreement or odd intermediate. Per-byte atomic access on
- * g_action (rather than a plain memcpy) is what keeps this race-free
- * under the C memory model: the seqlock lets us *discard* a torn
- * read, but the load itself must still be a well-defined atomic op.
- * Multi-writer safe via the CAS-claim spin. Action size is small
- * (24/32 bytes) so the inline copy beats a pointer-publish scheme
- * that would need a slab.
+ * Process-global sigaction: a seqlock (seqlock.h).
  *
  * The "guest ever set sigaction" flag is omitted on purpose: an
  * unset shadow is BSS-zero, and a kernel SIG_DFL action is also all
@@ -72,7 +61,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "seqlock.h"
 #include "signal_shadow.h"
+#include "tawc_string.h"
 
 /* If any of these widths ever require a libgcc outline atomic call
  * (e.g. on a 32-bit ARM port where 8-byte CAS isn't lock-free), the
@@ -256,76 +247,24 @@ void tawc_sigshadow_blocked_clear(int tid)
 
 /* ---------- process-global sigaction shadow ---------- */
 
-static uint32_t      g_action_seq;                        /* even=stable, odd=writing */
-static unsigned char g_action[TAWC_KERN_SIGACTION_SIZE];  /* protected by seq */
+#define ACTION_WORDS (TAWC_KERN_SIGACTION_SIZE / sizeof(uint32_t))
 
-/* Per-byte relaxed atomic copy. The seqlock guards us from torn
- * VALUES, but each individual load/store must still be a well-defined
- * atomic op or the C memory model considers it a data race. RELAXED
- * is enough — ordering across the buffer is established by the
- * acquire/release pair on g_action_seq. */
-static void copy_bytes_atomic_load(unsigned char *dst, const unsigned char *src,
-				   size_t n)
+static uint32_t g_action_seq;
+static uint32_t g_action[ACTION_WORDS];
+
+void tawc_sigshadow_action_get(void *out)
 {
-	for (size_t i = 0; i < n; i++)
-		dst[i] = __atomic_load_n(&src[i], __ATOMIC_RELAXED);
+	uint32_t w[ACTION_WORDS];
+	tawc_seq_read(&g_action_seq, w, g_action, ACTION_WORDS);
+	memcpy(out, w, sizeof w);
 }
 
-static void copy_bytes_atomic_store(unsigned char *dst, const unsigned char *src,
-				    size_t n)
+void tawc_sigshadow_action_set(const void *in)
 {
-	for (size_t i = 0; i < n; i++)
-		__atomic_store_n(&dst[i], src[i], __ATOMIC_RELAXED);
-}
-
-static void zero_bytes_atomic(unsigned char *dst, size_t n)
-{
-	for (size_t i = 0; i < n; i++)
-		__atomic_store_n(&dst[i], 0, __ATOMIC_RELAXED);
-}
-
-void tawc_sigshadow_action_get(unsigned char *out)
-{
-	for (;;) {
-		uint32_t s1 = __atomic_load_n(&g_action_seq, __ATOMIC_ACQUIRE);
-		if (s1 & 1) continue;  /* writer in progress, retry */
-		copy_bytes_atomic_load(out, g_action, TAWC_KERN_SIGACTION_SIZE);
-		__atomic_thread_fence(__ATOMIC_ACQUIRE);
-		uint32_t s2 = __atomic_load_n(&g_action_seq, __ATOMIC_RELAXED);
-		if (s1 == s2) return;
-		/* writer landed mid-copy, retry */
-	}
-}
-
-static void action_writer_acquire(uint32_t *out_s)
-{
-	uint32_t s;
-	for (;;) {
-		s = __atomic_load_n(&g_action_seq, __ATOMIC_RELAXED);
-		if (s & 1) continue;  /* another writer holds the lock */
-		uint32_t expected = s;
-		if (__atomic_compare_exchange_n(&g_action_seq, &expected,
-						s + 1, 0,
-						__ATOMIC_ACQUIRE,
-						__ATOMIC_RELAXED))
-			break;
-	}
-	/* Order the odd-seq claim store before the caller's data stores
-	 * (the seqlock write barrier — see identity.c's
-	 * ident_writer_release). Without it a reader can observe fresh
-	 * action bytes while both its seq reads still return the stale
-	 * even value, accepting a torn copy. x86_64 TSO hides this;
-	 * aarch64 does not. */
-	__atomic_thread_fence(__ATOMIC_RELEASE);
-	*out_s = s;
-}
-
-void tawc_sigshadow_action_set(const unsigned char *in)
-{
-	uint32_t s;
-	action_writer_acquire(&s);
-	copy_bytes_atomic_store(g_action, in, TAWC_KERN_SIGACTION_SIZE);
-	__atomic_store_n(&g_action_seq, s + 2, __ATOMIC_RELEASE);
+	uint32_t w[ACTION_WORDS];
+	memcpy(w, in, sizeof w);
+	uint32_t s = tawc_seq_write_begin(&g_action_seq);
+	tawc_seq_write_end(&g_action_seq, s, g_action, w, ACTION_WORDS);
 }
 
 void tawc_sigshadow_reset(void)
@@ -334,10 +273,8 @@ void tawc_sigshadow_reset(void)
 		__atomic_store_n(&g_slots[i].tid, 0, __ATOMIC_RELAXED);
 		__atomic_store_n(&g_slots[i].blocked, 0, __ATOMIC_RELAXED);
 	}
-	uint32_t s;
-	action_writer_acquire(&s);
-	zero_bytes_atomic(g_action, TAWC_KERN_SIGACTION_SIZE);
-	__atomic_store_n(&g_action_seq, s + 2, __ATOMIC_RELEASE);
+	static const uint32_t zero[ACTION_WORDS];
+	tawc_sigshadow_action_set(zero);
 }
 
 unsigned tawc_sigshadow_capacity(void)

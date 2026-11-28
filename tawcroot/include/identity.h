@@ -1,14 +1,8 @@
-/* Stateful virtual identity — tracked fake uid/gid.
- *
- * Replaces the phase-1 stateless fake root (get*id → 0, set*id → 0)
- * with a process-wide tracked identity, the way proot's fake_id0
- * extension works. Daemons that drop privileges and *verify the drop*
- * (sshd's permanently_set_uid) see rule-accurate Linux semantics:
- * after a drop, restoring the old ids fails with EPERM and the getters
- * report the target user. Identity is cosmetic-consistent only — file
- * access remains whatever the app uid can do. See identity.c and
- * notes/tawcroot/path-translation.md "Virtual identity and metadata".
- */
+/* Tracked virtual uid/gid, the way proot's fake_id0 works: daemons that
+ * drop privileges and verify the drop (sshd's permanently_set_uid) see
+ * Linux's set*id rules. Cosmetic only — file access stays whatever the
+ * app uid can do. See notes/tawcroot/path-translation.md "Virtual
+ * identity and metadata". */
 
 #pragma once
 

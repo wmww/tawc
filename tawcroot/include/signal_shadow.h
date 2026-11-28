@@ -57,8 +57,8 @@ void tawc_sigshadow_blocked_clear(int tid);
  * default — also matches a kernel SIG_DFL action, which is what the
  * guest expects to read back as the pre-call disposition). _set
  * publishes a new TAWC_KERN_SIGACTION_SIZE-byte snapshot. */
-void tawc_sigshadow_action_get(unsigned char *out);
-void tawc_sigshadow_action_set(const unsigned char *in);
+void tawc_sigshadow_action_get(void *out);
+void tawc_sigshadow_action_set(const void *in);
 
 /* Reset all state to "fresh process" — empty TID table, action unset.
  * For tests; not called from production. */
