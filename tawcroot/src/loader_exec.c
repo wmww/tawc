@@ -213,20 +213,12 @@ void tawcroot_loader_exec(const struct tawc_loader_exec_args *args)
 	 * of slot 0 — that silently broke all of the above; the script path
 	 * now travels as an explicit parameter.) argc == 0 seeds "" — the
 	 * kernel since 5.18 similarly forces argc ≥ 1, with "". */
-	static char path_storage[TAWC_LDR_PATH_MAX];
-	(void)tawc_str_copy(path_storage, sizeof path_storage,
-	                    args->guest_path);
 	eff_argc = args->argc > 0 ? args->argc : 1;
 	eff_argv[0] = (args->argc > 0 && args->argv[0]) ? args->argv[0] : "";
 	for (int i = 1; i < args->argc; i++) eff_argv[i] = args->argv[i];
 	eff_argv[eff_argc] = 0;
 
-	/* NOTE: path_storage must not be mutated after this point. After a
-	 * shebang resolve that pointer lives on as the script-path argv
-	 * entry — overwriting it would silently change the interpreter's
-	 * argument under us (exactly what bit pacman-key). AT_EXECFN uses
-	 * args->guest_path directly, which is unaffected. */
-	long resolved_fd = resolve_shebangs((int)bin_fd, path_storage,
+	long resolved_fd = resolve_shebangs((int)bin_fd, args->guest_path,
 	                                    eff_argv, eff_cap, &eff_argc);
 	if (resolved_fd < 0) LOADER_FAIL(75);
 	bin_fd = (int)resolved_fd;
