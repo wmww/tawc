@@ -3,7 +3,7 @@
 ## Seccomp filter
 
 Generated cBPF (`filter_build.c`). The list of trapped syscalls is the
-runtime dispatch table: `prod_rootfs_init` walks it via
+runtime dispatch table: `tawcroot_rootfs_init` walks it via
 `tawcroot_dispatch_trap_list`, `filter.c` adds each number's argument
 predicates (`tawcroot_dispatch_trap_if`) and installs the program. The
 dispatch table is the single source of truth shared between handler
@@ -88,7 +88,7 @@ Key interactions with Android's filter:
 `CAP_SYS_ADMIN`, and no SELinux hook in the path (confirmed from
 `untrusted_app`). The top-level entry sets it and installs the filter
 once, after `tawcroot_supervisor_init` has the handler up
-(`prod_rootfs_init` in `main.c`). Both are kernel state inherited across
+(`tawcroot_rootfs_init` in `supervisor.c`). Both are kernel state inherited across
 `fork` and `execve`, so every guest descendant is filtered.
 `--exec-child` never installs another filter: the inherited one is
 still correct because the stub's address is a link-time constant

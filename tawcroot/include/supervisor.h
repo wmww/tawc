@@ -1,5 +1,5 @@
 /* Per-process supervisor bootstrap, shared by the top-level entry
- * (main.c prod_rootfs_init) and --exec-child (loader_exec.c): rootfs
+ * (tawcroot_rootfs_init) and --exec-child (loader_exec.c): rootfs
  * view, bind table, shm table, linkstore, dispatch table, SIGSYS
  * handler, signal mask, /proc/self/exe stash. The top-level entry also
  * sets no_new_privs and installs the seccomp filter afterwards; both
@@ -48,3 +48,17 @@ struct tawcroot_supervisor_args {
  *   95  shm register failed (some entry)
  */
 void tawcroot_supervisor_init(const struct tawcroot_supervisor_args *args);
+
+/* The top-level entry's bootstrap (main.c, and the testhost rootfs
+ * smoke): parse the -b specs, derive the link store next to `rootfs`,
+ * tawcroot_supervisor_init, sweep stray link-store temps, then
+ * no_new_privs and the dispatch-derived seccomp filter (both carry over
+ * execve). Exits 80 (-r not absolute), 84 (bad -b), 86 (no_new_privs),
+ * 88 (filter install), 89 (too many traps), or as above. */
+void tawcroot_rootfs_init(const char *rootfs,
+                          const char *const *bind_specs, size_t n_binds);
+
+/* Parse a `-b` spec "src:dst[:ro]" into NUL-terminated src and dst
+ * buffers and the read-only flag. Returns 0 / -EINVAL. */
+long tawcroot_parse_bind_spec(const char *spec, char *src_buf, size_t src_cap,
+                              char *dst_buf, size_t dst_cap, int *ro_out);

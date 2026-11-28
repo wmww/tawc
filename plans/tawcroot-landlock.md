@@ -126,7 +126,7 @@ kernels deny all cross-dir refer even within a granted tree). On ABI 1,
 
 ## Integration point
 
-Install in `prod_rootfs_init` (main.c), in the top-level prod path only,
+Install in `tawcroot_rootfs_init` (supervisor.c), in the top-level path only,
 sequenced:
 
 ```
@@ -203,7 +203,7 @@ aarch64 and x86_64 (they live in the post-5.11 shared block):
 
 - CLI flag on the **initial** invocation, e.g. `--landlock=auto|off`
   (default `auto` = enable iff probe supports). Plumbed like `-r` through
-  `prod_rootfs_init`; it configures the one-shot top-level apply and is
+  `tawcroot_rootfs_init`; it configures the one-shot top-level apply and is
   inherited, so it never needs to travel in the exec-state fd and never
   violates the "`--exec-child` doesn't read config from env" rule.
 - **Do not** source this from an env var read by `--exec-child`

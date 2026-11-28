@@ -905,62 +905,18 @@ static int run_case(const char *name, void (*fn)(void))
 
 int tawcroot_rootfs_smoke_main(int argc, char **argv)
 {
-	static char src[TAWCROOT_MAX_BINDS][1024], dst[TAWCROOT_MAX_BINDS][1024];
-	static const char *srcp[TAWCROOT_MAX_BINDS], *dstp[TAWCROOT_MAX_BINDS];
-	static unsigned char ro[TAWCROOT_MAX_BINDS];
-	static char store[1024];
+	/* The production CLI's -r / -b, then its bootstrap verbatim. */
 	const char *rootfs = 0;
+	const char *specs[TAWCROOT_MAX_BINDS];
 	size_t nb = 0;
-
 	for (int i = 1; i + 1 < argc; i++) {
-		if (tawc_streq(argv[i], "-r")) {
+		if (tawc_streq(argv[i], "-r"))
 			rootfs = argv[++i];
-		} else if (tawc_streq(argv[i], "-b") && nb < TAWCROOT_MAX_BINDS) {
-			/* src:dst[:ro] */
-			const char *s = argv[++i];
-			size_t k = 0, j = 0;
-			while (s[k] && s[k] != ':' && k + 1 < sizeof src[0]) {
-				src[nb][k] = s[k];
-				k++;
-			}
-			if (s[k] == ':') k++;
-			while (s[k] && s[k] != ':' && j + 1 < sizeof dst[0])
-				dst[nb][j++] = s[k++];
-			ro[nb] = tawc_streq(s + k, ":ro");
-			srcp[nb] = src[nb];
-			dstp[nb] = dst[nb];
-			nb++;
-		}
+		else if (tawc_streq(argv[i], "-b") && nb < TAWCROOT_MAX_BINDS)
+			specs[nb++] = argv[++i];
 	}
-	if (!rootfs || rootfs[0] != '/') {
-		check("-r ROOTFS is absolute", 0);
-		return 1;
-	}
-	/* Production layout: the link store is <rootfs>/../tawcroot. */
-	size_t pos = 0;
-	tawc_str_append(store, sizeof store, &pos, rootfs);
-	while (pos > 1 && store[pos - 1] == '/') pos--;
-	while (pos > 1 && store[pos - 1] != '/') pos--;
-	store[pos] = 0;
-	tawc_str_append(store, sizeof store, &pos, "tawcroot");
-
-	struct tawcroot_supervisor_args sa = {
-		.rootfs_host_path = rootfs,
-		.bind_src = srcp, .bind_dst = dstp, .bind_ro = ro, .n_binds = nb,
-		.store_host_path = store,
-	};
-	tawcroot_supervisor_init(&sa);
 	real_root = RAW(TAWC_SYS_geteuid) == 0;
-
-	/* main.c prod_rootfs_init's tail: NNP, then the dispatch-derived
-	 * filter. */
-	check("PR_SET_NO_NEW_PRIVS", tawcroot_set_no_new_privs() == 0);
-	int nrs[256];
-	size_t n = tawcroot_dispatch_trap_list(nrs, sizeof nrs / sizeof nrs[0]);
-	check("trap list fits", n <= sizeof nrs / sizeof nrs[0]);
-	check("install seccomp filter",
-	      n <= sizeof nrs / sizeof nrs[0] && tawcroot_install_filter(nrs, n) == 0);
-	if (fails) return 1;
+	tawcroot_rootfs_init(rootfs, specs, nb);
 
 	int bad = 0;
 	for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++)
