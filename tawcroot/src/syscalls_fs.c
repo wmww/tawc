@@ -1279,9 +1279,8 @@ static long handle_symlinkat(const tawcroot_syscall_args *args,
 					  TAWCROOT_PATH_PARENT_CREATE,
 					  TAWCROOT_PATH_INTENT_WRITE, &t);
 	if (e) return e;
-	if (t.is_root) return TAWC_EINVAL; /* can't create / */
 	return TAWC_RAW(TAWC_SYS_symlinkat, (long)tgt, t.fd,
-			(long)t.path, 0, 0, 0);
+			(long)tawcroot_fs_arg(&t), 0, 0, 0);
 }
 
 /* inotify_add_watch(fd, path, mask): translate the path, then route the

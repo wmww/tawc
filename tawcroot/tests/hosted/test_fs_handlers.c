@@ -504,6 +504,44 @@ test(hosted_truncate_kernel_shapes)
 	th_teardown(&v);
 }
 
+/* Operands naming "/" or a bind root get the kernel's own errnos. */
+test(hosted_root_operand_errnos)
+{
+	th_view v;
+	th_setup(&v, "fs-rootop");
+	th_add_bind(&v, "/usr/share/tawc");
+
+	test_int_eq(th_sys(TAWC_SYS_symlinkat, "x", AT_FDCWD, "/", 0, 0, 0),
+		    TAWC_EEXIST);
+	test_int_eq(th_sys(TAWC_SYS_renameat2, AT_FDCWD, "/", AT_FDCWD,
+			   "/run/x", 0, 0), TAWC_EBUSY);
+	test_int_eq(th_sys(TAWC_SYS_renameat, AT_FDCWD, "/", AT_FDCWD,
+			   "/run/x", 0, 0), TAWC_EBUSY);
+	test_int_eq(th_sys(TAWC_SYS_renameat2, AT_FDCWD, "/etc/probe",
+			   AT_FDCWD, "/", 0, 0), TAWC_EBUSY);
+	test_int_eq(th_sys(TAWC_SYS_renameat2, AT_FDCWD, "/etc/probe",
+			   AT_FDCWD, "/", RENAME_NOREPLACE, 0), TAWC_EEXIST);
+	test_int_eq(th_sys(TAWC_SYS_renameat2, AT_FDCWD, "/usr/share/tawc",
+			   AT_FDCWD, "/run/x", 0, 0), TAWC_EBUSY);
+	test_int_eq(th_sys(TAWC_SYS_linkat, AT_FDCWD, "/", AT_FDCWD,
+			   "/run/x", 0, 0), TAWC_EPERM);
+	test_int_eq(th_sys(TAWC_SYS_linkat, AT_FDCWD, "/etc/probe",
+			   AT_FDCWD, "/", 0, 0), TAWC_EEXIST);
+	test_int_eq(th_sys(TAWC_SYS_linkat, AT_FDCWD, "/etc/probe",
+			   AT_FDCWD, "/usr/share/tawc", 0, 0), TAWC_EEXIST);
+	test_int_eq(th_sys(TAWC_SYS_mkdirat, AT_FDCWD, "/", 0755, 0, 0, 0),
+		    TAWC_EEXIST);
+	test_int_eq(th_sys(TAWC_SYS_unlinkat, AT_FDCWD, "/", 0, 0, 0, 0),
+		    TAWC_EISDIR);
+	test_int_eq(th_sys(TAWC_SYS_unlinkat, AT_FDCWD, "/", AT_REMOVEDIR,
+			   0, 0, 0), TAWC_EBUSY);
+	struct stat st;
+	test_int_eq(th_sys(TAWC_SYS_fstatat, AT_FDCWD, "/run/x", &st,
+			   AT_SYMLINK_NOFOLLOW, 0, 0), TAWC_ENOENT);
+
+	th_teardown(&v);
+}
+
 test(hosted_symlinkat_and_readlinkat)
 {
 	th_view v;

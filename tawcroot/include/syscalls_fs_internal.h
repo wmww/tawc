@@ -24,6 +24,13 @@ struct fs_path {
 	const char *path;
 };
 
+/* The pathname to issue: "." for a root, so the kernel itself answers
+ * EEXIST/EBUSY/EISDIR for operations on "/" or a bind root. */
+static inline const char *tawcroot_fs_arg(const struct fs_path *t)
+{
+	return t->is_root ? "." : t->path;
+}
+
 /* Fetch `guest_path` into scratch->buf[slot], then translate. Uses
  * slots `slot` and `slot + 1`; `out->path` points into `slot + 1`.
  * Honours a non-AT_FDCWD dirfd for relative paths. 0 / -errno. */

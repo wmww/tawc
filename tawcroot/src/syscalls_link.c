@@ -113,7 +113,7 @@ static long linkat_empty_path(struct tawcroot_path_scratch *scratch,
 					  TAWCROOT_PATH_PARENT_CREATE,
 					  TAWCROOT_PATH_INTENT_WRITE, &tnew);
 	if (e) return e;
-	if (tnew.is_root) return TAWC_ENOENT;
+	const char *npath = tawcroot_fs_arg(&tnew);
 
 	/* Same LATENT upgrade as handle_linkat: the host-path compares
 	 * below need the canonical store path only store_open derives. */
@@ -138,15 +138,15 @@ static long linkat_empty_path(struct tawcroot_path_scratch *scratch,
 			return TAWC_EPERM;
 		/* Emulated names never land in binds (fs_path_in_bind). */
 		if (fs_path_in_bind(&tnew)) return TAWC_EXDEV;
-		return tawcroot_link_add(tok, tnew.fd, tnew.path);
+		return tawcroot_link_add(tok, tnew.fd, npath);
 	}
 	/* Linkable O_TMPFILE fd: publish (the idiom this flag exists
 	 * for — linkat(fd, "", dst, AT_EMPTY_PATH)). */
 	if (tawcroot_link_host_path_tmp(hostp, tok, sizeof tok))
-		return tawcroot_link_publish_tmp(tok, tnew.fd, tnew.path);
+		return tawcroot_link_publish_tmp(tok, tnew.fd, npath);
 
 	long rv = TAWC_RAW(TAWC_SYS_linkat, olddirfd, (long)"",
-			   tnew.fd, (long)tnew.path, flags, 0);
+			   tnew.fd, (long)npath, flags, 0);
 	if (rv == 0 ||
 	    (rv != TAWC_EACCES && rv != TAWC_EPERM && rv != TAWC_ENOENT))
 		return rv;
@@ -182,26 +182,26 @@ static long linkat_empty_path(struct tawcroot_path_scratch *scratch,
 					  tawcroot_rootfs_host_path_len);
 	if (fs_path_in_bind(&tnew) || src_in_bind)
 		return link_fallback_v1(AT_FDCWD, hostp,
-					tnew.fd, tnew.path, rv);
+					tnew.fd, npath, rv);
 
 	switch (tawcroot_linkstore_state()) {
 	case TAWCROOT_STORE_READY:
 	case TAWCROOT_STORE_LATENT: {
 		long nrv = tawcroot_link_new(AT_FDCWD, hostp,
-					     tnew.fd, tnew.path);
+					     tnew.fd, npath);
 		if (nrv == TAWC_EPERM &&
 		    tawcroot_linkstore_state() == TAWCROOT_STORE_DEGRADED)
 			return rv;
 		if (nrv == TAWC_EXDEV || nrv == TAWC_EPERM)
 			return link_fallback_v1(AT_FDCWD, hostp,
-						tnew.fd, tnew.path, rv);
+						tnew.fd, npath, rv);
 		return nrv;
 	}
 	case TAWCROOT_STORE_DEGRADED:
 		return rv;
 	default:
 		return link_fallback_v1(AT_FDCWD, hostp,
-					tnew.fd, tnew.path, rv);
+					tnew.fd, npath, rv);
 	}
 }
 
@@ -262,9 +262,9 @@ static long handle_linkat(const tawcroot_syscall_args *args, ucontext_t *uc)
 					   TAWCROOT_PATH_PARENT_CREATE,
 					   TAWCROOT_PATH_INTENT_WRITE, &tnew);
 	if (e2) return e2;
-	/* Kernel: a root/empty operand to link is ENOENT (the empty-name
-	 * lookup), not EINVAL. */
-	if (told.is_root || tnew.is_root) return TAWC_ENOENT;
+	/* Root operands go to the kernel as "." (EPERM / EEXIST). */
+	const char *opath = tawcroot_fs_arg(&told);
+	const char *npath = tawcroot_fs_arg(&tnew);
 
 	/* RO-bind source: refuse with EXDEV, deliberately. Kernel-faithful
 	 * for every cross-fs RO bind (system partitions, shared storage;
@@ -312,7 +312,7 @@ static long handle_linkat(const tawcroot_syscall_args *args, ucontext_t *uc)
 			 * <store>/link/. Guest-authored absolute symlinks
 			 * can't forge this: the resolver folds their
 			 * targets into the guest view before we get here. */
-			long pfd = tawc_openat(told.fd, told.path,
+			long pfd = tawc_openat(told.fd, opath,
 					       O_PATH | O_CLOEXEC, 0);
 			if (pfd >= 0) {
 				char *hostp = scratch->buf[0];
@@ -331,7 +331,7 @@ static long handle_linkat(const tawcroot_syscall_args *args, ucontext_t *uc)
 					 tawcroot_link_host_path_tmp(
 						 hostp, tok, sizeof tok))
 					return tawcroot_link_publish_tmp(
-						tok, tnew.fd, tnew.path);
+						tok, tnew.fd, npath);
 			}
 		}
 		if (add_tok) {
@@ -340,12 +340,12 @@ static long handle_linkat(const tawcroot_syscall_args *args, ucontext_t *uc)
 			/* Emulated names never land in binds (see
 			 * fs_path_in_bind). */
 			if (fs_path_in_bind(&tnew)) return TAWC_EXDEV;
-			return tawcroot_link_add(add_tok, tnew.fd, tnew.path);
+			return tawcroot_link_add(add_tok, tnew.fd, npath);
 		}
 	}
 
-	long rv = TAWC_RAW(TAWC_SYS_linkat, told.fd, (long)told.path,
-			   tnew.fd, (long)tnew.path, flags, 0);
+	long rv = TAWC_RAW(TAWC_SYS_linkat, told.fd, (long)opath,
+			   tnew.fd, (long)npath, flags, 0);
 	if (rv == 0 || (rv != TAWC_EACCES && rv != TAWC_EPERM))
 		return rv;
 
@@ -354,7 +354,7 @@ static long handle_linkat(const tawcroot_syscall_args *args, ucontext_t *uc)
 	 * emulating it would "hardlink" the directory by renaming it
 	 * away. Stat and pass the kernel's error through. */
 	struct stat st;
-	long te = TAWC_RAW(TAWC_SYS_fstatat, told.fd, (long)told.path,
+	long te = TAWC_RAW(TAWC_SYS_fstatat, told.fd, (long)opath,
 			   (long)&st, AT_SYMLINK_NOFOLLOW, 0, 0);
 	if (te || S_ISDIR(st.st_mode)) return rv;
 
@@ -370,14 +370,14 @@ static long handle_linkat(const tawcroot_syscall_args *args, ucontext_t *uc)
 	 * where NEW's token symlinks would be unresolvable (see
 	 * fs_path_in_bind). */
 	if (fs_path_in_bind(&told) || fs_path_in_bind(&tnew))
-		return link_fallback_v1(told.fd, told.path,
-					tnew.fd, tnew.path, rv);
+		return link_fallback_v1(told.fd, opath,
+					tnew.fd, npath, rv);
 
 	switch (tawcroot_linkstore_state()) {
 	case TAWCROOT_STORE_READY:
 	case TAWCROOT_STORE_LATENT: {
-		long nrv = tawcroot_link_new(told.fd, told.path,
-					     tnew.fd, tnew.path);
+		long nrv = tawcroot_link_new(told.fd, opath,
+					     tnew.fd, npath);
 		/* EXDEV: the source cannot reach the store by rename
 		 * (cross-fs bind) — degrade to the v1 emulation, both
 		 * ends stay on the bind's fs. EPERM: the store could not
@@ -388,15 +388,15 @@ static long handle_linkat(const tawcroot_syscall_args *args, ucontext_t *uc)
 		    tawcroot_linkstore_state() == TAWCROOT_STORE_DEGRADED)
 			return rv;
 		if (nrv == TAWC_EXDEV || nrv == TAWC_EPERM)
-			return link_fallback_v1(told.fd, told.path,
-						tnew.fd, tnew.path, rv);
+			return link_fallback_v1(told.fd, opath,
+						tnew.fd, npath, rv);
 		return nrv;
 	}
 	case TAWCROOT_STORE_DEGRADED:
 		return rv;  /* newer store: raw EPERM, zero corruption */
 	default:
-		return link_fallback_v1(told.fd, told.path,
-					tnew.fd, tnew.path, rv);
+		return link_fallback_v1(told.fd, opath,
+					tnew.fd, npath, rv);
 	}
 }
 
@@ -425,7 +425,9 @@ static long do_renameat(int olddirfd, const char *oldpath,
 					   TAWCROOT_PATH_PARENT_CREATE,
 					   TAWCROOT_PATH_INTENT_WRITE, &tnew);
 	if (e2) return e2;
-	if (told.is_root || tnew.is_root) return TAWC_EINVAL;
+	/* Root operands go to the kernel as "." (EBUSY / EEXIST). */
+	const char *opath = tawcroot_fs_arg(&told);
+	const char *npath = tawcroot_fs_arg(&tnew);
 
 	/* Hardlink emulation. Only the plain-replace shape needs work:
 	 *  - both names resolve to the same token → POSIX same-inode
@@ -445,11 +447,11 @@ static long do_renameat(int olddirfd, const char *oldpath,
 			return 0;
 		/* A non-READY store renames plainly inside; the
 		 * clobbered object leaks (overcount, safe). */
-		return tawcroot_link_clobber(told.fd, told.path,
-					     tnew.fd, tnew.path, rflags);
+		return tawcroot_link_clobber(told.fd, opath,
+					     tnew.fd, npath, rflags);
 	}
-	return TAWC_RAW(TAWC_SYS_renameat2, told.fd, (long)told.path,
-			tnew.fd, (long)tnew.path, rflags, 0);
+	return TAWC_RAW(TAWC_SYS_renameat2, told.fd, (long)opath,
+			tnew.fd, (long)npath, rflags, 0);
 }
 
 static long handle_renameat2(const tawcroot_syscall_args *args,
