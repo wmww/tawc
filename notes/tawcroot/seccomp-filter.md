@@ -32,7 +32,8 @@ stay small constants however large the set grows.
 
 Predicates today: `close` traps only for fds at or above
 `TAWCROOT_RESERVED_FD_BASE` (the closefrom loops of fork+exec callers
-stay off the handler; fds reserved after install are covered too).
+stay off the handler; fds reserved after install are covered too), and
+`getsockopt` traps only for option 17 (`SO_PEERCRED`, any level).
 The handler must still accept every argument shape: the stacked
 Android filter can trap ones our predicate lets through.
 

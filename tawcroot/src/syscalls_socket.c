@@ -972,4 +972,8 @@ void tawcroot_socket_register(void)
 	tawcroot_dispatch_install(TAWC_SYS_getsockname, handle_getsockname);
 	tawcroot_dispatch_install(TAWC_SYS_getpeername, handle_getpeername);
 	tawcroot_dispatch_install(TAWC_SYS_getsockopt,  handle_getsockopt);
+	/* Only SO_PEERCRED is rewritten. Other levels' option 17 trap too
+	 * and are forwarded. */
+	tawcroot_dispatch_trap_if(TAWC_SYS_getsockopt, TAWC_TRAP_ARG_EQ, 2,
+				  SO_PEERCRED_OPT);
 }

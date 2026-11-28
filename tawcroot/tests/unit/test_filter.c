@@ -180,6 +180,27 @@ test(filter_untrapped_numbers_are_constant_allow)
 	test_true(max_trapped <= 40);
 }
 
+/* Spot-check the registered predicates themselves. */
+test(filter_registered_predicates)
+{
+	static struct tawcroot_trap t[TAWCROOT_DISPATCH_MAX];
+	size_t n = real_traps(t, TAWCROOT_DISPATCH_MAX);
+	long len = build(t, n, AUDIT_ARCH_X86_64);
+	struct seccomp_data d = { .arch = AUDIT_ARCH_X86_64,
+				  .instruction_pointer = STUB + 2 };
+	d.nr = TAWC_SYS_close;
+	d.args[0] = 999;
+	test_int_eq(run(g_prog, (size_t)len, &d, 0, 0), SECCOMP_RET_ALLOW);
+	d.args[0] = 1000;
+	test_int_eq(run(g_prog, (size_t)len, &d, 0, 0), SECCOMP_RET_TRAP);
+	d.nr = TAWC_SYS_getsockopt;
+	d.args[1] = 1;   /* SOL_SOCKET */
+	d.args[2] = 4;   /* SO_ERROR */
+	test_int_eq(run(g_prog, (size_t)len, &d, 0, 0), SECCOMP_RET_ALLOW);
+	d.args[2] = 17;  /* SO_PEERCRED */
+	test_int_eq(run(g_prog, (size_t)len, &d, 0, 0), SECCOMP_RET_TRAP);
+}
+
 test(filter_x32_numbers_are_enosys)
 {
 	struct tawcroot_trap t[] = { { .nr = TAWC_SYS_openat } };
