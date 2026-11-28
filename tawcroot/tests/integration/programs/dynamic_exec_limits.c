@@ -25,7 +25,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/auxv.h>
-#include <sys/mman.h>
+#include <sys/syscall.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -190,11 +190,11 @@ static void shebang_cases(void)
 
 static void try_fexecve(const char *name, int fd)
 {
-	/* fexecve() is execveat(fd, "", AT_EMPTY_PATH) in glibc. */
 	pid_t pid = fork();
 	if (pid == 0) {
 		char *v[] = { "x", "ok", NULL }, *e[] = { NULL };
-		fexecve(fd, v, e);
+		/* fexecve(3), without libc's /proc fallbacks. */
+		syscall(SYS_execveat, fd, "", v, e, AT_EMPTY_PATH);
 		_exit(100 + errno);
 	}
 	int st;
@@ -222,7 +222,7 @@ static int copy_self(int to)
 
 static void fexecve_cases(void)
 {
-	int m = memfd_create("exec-limits", 0);
+	int m = (int)syscall(SYS_memfd_create, "exec-limits", 0);
 	copy_self(m);
 	try_fexecve("fexecve_memfd", m);
 
