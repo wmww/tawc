@@ -13,7 +13,8 @@
  * and trap the fd-shape syscalls (`close`, `close_range`, `dup`,
  * `dup2`, `dup3`, `fcntl`, `fchdir`, `getdents*`). The trapping
  * handlers make every recorded fd return `-EBADF` from the guest's
- * perspective, exactly as if the fd were never opened.
+ * perspective, as if the fd were never opened (`close` of one fakes
+ * success and leaves it open).
  *
  * The base is a *placement* floor (and a BPF fast-path floor), not a
  * range we own. The guest may legitimately hold fds above it: nothing

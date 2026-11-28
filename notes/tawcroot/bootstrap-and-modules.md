@@ -2,40 +2,38 @@
 
 ## Bootstrap & entry
 
-`tawcroot` is invoked from `TawcrootMethod.startInside`, which
-builds an argv of the rough shape:
+`TawcrootMethod` (`app/.../install/TawcrootMethod.kt`, `rootfsArgv`)
+spawns, roughly:
 
 ```sh
-#!/system/bin/sh
-exec /data/app/~~<hash>/lib/arm64-v8a/libtawcroot.so \
-     -r /data/data/me.phie.tawc/distros/<id>/rootfs \
-     -b /system:/system \
-     -b /vendor:/vendor \
-     -b /apex:/apex \
-     -b /system_ext:/system_ext \
-     -b /dev:/dev \
-     -b /proc:/proc \
-     -b /sys:/sys \
-     -b /dev/binderfs:/dev/binderfs \
-     -b /data/data/me.phie.tawc:/data/data/me.phie.tawc \
-     -w /root \
-     -- /usr/bin/bash -l "$@"
+<nativeLibraryDir>/libtawcroot.so -s -r <appData>/distros/<id>/rootfs \
+    -b /dev:/dev -b /proc:/proc -b /sys:/sys \
+    -b /apex:/apex:ro -b /vendor:/vendor:ro -b /system:/system:ro … \
+    [-b <filesDir>/<asset>:/usr/lib/hybris:ro …] \
+    -b <appData>/share:/usr/share/tawc [ando, X11, external binds] \
+    -- /usr/bin/env -i K=V… /bin/bash -l[c <command>]
 ```
 
-The `-b` set mirrors `ChrootMounter.mountScript`'s mount set + the
-proot-method's mount set (`notes/proot.md`), including `/proc`,
-`/sys`, `/dev`, and the libhybris Android system-library paths.
-Since we don't actually *mount* anything, this is just bind-table
-entries; the host paths get directly aliased into the rootfs view.
-As in `ProotMethod`, bind sources that do not exist on a given
-Android version (`/system_ext`, sometimes `/dev/binderfs`) are
-filtered out when rendering the wrapper rather than making tawcroot
-reject the whole argv. Android's `/linkerconfig` is deliberately *not*
-in the set — the one file libhybris wants from it is copied into the
-rootfs per spawn instead (see [installation.md](../installation.md)
-"The bionic linker config").
+- The libhybris system dirs (`/apex`, `/vendor`, `/system`,
+  `/system_ext`) are filtered to those that exist on the device and
+  bound `:ro`; the app's GPU asset dirs are RO binds rather than copies
+  (notes/installation.md "Copy vs bind"). Nothing is mounted: binds are
+  bind-table entries (path-translation.md §"Translation rules").
+- Android's `/linkerconfig` is not bound; the one file libhybris wants
+  from it is copied into the rootfs per spawn (notes/installation.md
+  "The bionic linker config").
+- There is no cwd flag: the host process starts in `<rootfs>/root` (or
+  `<rootfs>/tmp`), which tawcroot reverse-translates to `/root`.
+  `env -i` gives the guest exactly `RootfsEnv`'s environment.
+- `-s` makes tawcroot `setsid()` itself, upholding the one-session-per-
+  invocation invariant (notes/rootfs-sessions.md) without toybox
+  `setsid`, which forks and exits on Android 11/12.
 
-**`/dev/shm` is emulated in-handler via `memfd_create`** — no host
+What tawcroot does with that argv is architecture.md §"Process layout".
+
+## `/dev/shm` emulation
+
+`/dev/shm` is emulated in-handler via `memfd_create` — no host
 directory bound, no flash-write cost. Path-bearing syscalls under
 `/dev/shm/<name>` are intercepted by the SIGSYS handler and routed
 to a small (name → memfd) table in `src/shm.c`:
@@ -101,11 +99,7 @@ Names are per process tree, not system-wide: only descendants forked
 or exec'd after the `shm_open` see them
 ([issue](../../issues/tawcroot-dev-shm-not-shared.md)).
 
-Known low-value fidelity gaps vs. real `/dev/shm` (the
-program-tripping ones — O_RDONLY access mode, per-open file offsets,
-`.`/`..` classification, bogus STATX_SIZE — were fixed by re-opening
-the internal memfd via `/proc/self/fd/<n>` with the guest's access
-mode):
+Known low-value fidelity gaps vs. real `/dev/shm`:
 
 - `mode` is ignored (`(void)mode` in shm_open) and stat always
   synthesizes 0600 regardless of the creator's mode or later
@@ -117,138 +111,50 @@ mode):
   configure-style probe sees a directory that stats but can't be
   opened.
 
-`-w` sets initial CWD (translated). We also export a small set of
-env vars (`HOME`, `USER`, `TMPDIR`, `PATH`) before exec.
-
 ## Module layout
 
-Actual layout (flat — the `syscalls/` subdir was planned but the file
-count never justified it; fs handlers are split across `syscalls_fs.c`
-and its `syscalls_{stat,link,xattr,legacy_x86}.c` siblings).
+Flat, by subsystem. Headers in `include/` pair with `src/` by name
+unless noted.
 
-```
-tawcroot/                            # everything tawcroot-specific lives here
-├── README.md           # short: "see notes/tawcroot/"
-├── build.sh            # build driver (also stages into APK jniLibs)
-├── test.sh             # runs the cleat orchestrator (host) or pushes
-│                       #   testhost via adb (device)
-├── Makefile            # the build, any ABI (production, testhost, cleat tests, fixtures)
-├── include/                            # production headers — no test scaffolding
-│   ├── tawcroot.h      # entry-point contract (tawcroot_main)
-│   ├── arch.h          # syscall_args struct, includes arch/<arch>.h
-│   ├── arch/{aarch64,x86_64}.h  # arch_read_args / arch_write_return
-│   ├── chroot.h        # chroot(2) emulation registration
-│   ├── dirent_filter.h # getdents64 reserved-fd dirent compaction — pure
-│   ├── dispatch.h      # syscall→handler table API
-│   ├── errno_neg.h     # negated-errno constants (TAWC_EINVAL == -22)
-│   ├── exec_handler.h  # execve handler entry (memfd build + execveat)
-│   ├── exec_state.h    # serialized re-exec state struct + (de)serialize
-│   ├── fdtab.h         # reserved high-fd table + close/dup protection
-│   ├── filter.h        # seccomp filter install API
-│   ├── filter_build.h  # pure cBPF program builder
-│   ├── handler.h       # SIGSYS handler install + observation
-│   ├── identity.h      # virtual identity struct + registration
-│   ├── io.h            # libc-free print helpers + tawc_str_* builders
-│   ├── loader_elf.h    # phdr parsing, image bounds, interp pointer
-│   ├── loader_exec.h   # --exec-child entry + shebang resolution
-│   ├── loader_jump.h   # asm-only stack-pivot + final jump to ld.so/_start
-│   ├── loader_map.h    # mmap/mprotect of PT_LOADs, AT_PHDR computation
-│   ├── loader_stack.h  # synthesize argv/envp/auxv on a fresh stack
-│   ├── path.h          # translator, modes, bind table, open_in_view
-│   ├── path_scratch.h  # handler-safe PATH_MAX scratch-buffer pool
-│   ├── path_walk.h     # one translation pass + the symlink walk
-│   ├── proc_shadow.h   # /proc shadows, maps rewriter, /proc link classify
-│   ├── raw_sys.h       # tawc_<syscall> wrappers
-│   ├── shm.h           # /dev/shm emulation (memfd-backed name table)
-│   ├── signal_shadow.h # guest SIGSYS sigaction/sigmask virtualization
-│   ├── sigalt.h        # guest sigaltstack floor (SA_ONSTACK handler)
-│   ├── supervisor.h    # shared per-process bootstrap (prod + --exec-child)
-│   ├── syscalls_{control,exec,fs,socket}.h # handler registration entries
-│   ├── syscalls_fs_internal.h # fs_path + translate helpers shared by fs handler files
-│   ├── sysnr.h         # per-arch syscall numbers
-│   ├── tawc_string.h   # memcpy/memset/... freestanding-vs-hosted switch
-│   ├── tawc_uapi.h     # kernel ABI constants (O_*, AT_*, struct stat, ...)
-│   └── usercopy.h      # process_vm_readv-based guarded copy
-├── src/                                # production sources — no test scaffolding
-│   ├── main.c          # production entry: CLI parse, --exec-child dispatch
-│   ├── chroot.c        # chroot(2) emulation — root-view swap on guest call
-│   ├── dirent_filter.c # getdents64 compaction — pure
-│   ├── dispatch.c      # syscall→handler table storage
-│   ├── exec_handler.c  # execve guest-side entry (build memfd state + execveat)
-│   ├── exec_state.c    # exec-state (de)serialization — pure
-│   ├── filter.c        # install BPF program (seccomp + stub address)
-│   ├── filter_build.c  # build BPF program — pure
-│   ├── handler.c       # sigsys_handler dispatch, ucontext glue
-│   ├── identity.c      # stateful virtual identity handlers
-│   ├── io.c            # io.h print impl (via tawc_write)
-│   ├── strings.c       # pure libc-free str/mem helpers + bounded builders —
-│   │                   #   also linked into the cleat test runner under hosted
-│   │                   #   glibc (tawcroot/tests/unit/test_strings.c)
-│   ├── path.c          # translate() + /proc magic-link policy, view state,
-│   │                   #   binds, reverse translation, open_in_view
-│   ├── path_scratch.c  # scratch-buffer pool (CAS acquire/release)
-│   ├── path_walk.c     # fold → bind → symlink walk (+ memo) → RO check
-│   ├── proc_shadow.c   # /proc shadow memfds + stat/statx/access, maps rewriter
-│   ├── shm.c           # /dev/shm emulation
-│   ├── signal_shadow.c # SIGSYS sigaction/sigmask shadow state
-│   ├── sigalt.c        # undersized-altstack substitution slab
-│   ├── supervisor.c    # shared bootstrap: rootfs fd, binds, handler, masks
-│   ├── loader_elf.c    # ELF phdr parsing
-│   ├── loader_map.c    # ELF header reads, PT_LOAD mmap/mprotect, AT_PHDR
-│   ├── loader_stack.c  # synthesize argv/envp/auxv on a fresh stack
-│   ├── loader_exec.c   # --exec-child main: load guest + jump, shebang chain
-│   ├── exec_handler.c  # guest execve/execveat: probe, exec_state, re-exec
-│   ├── syscalls_{fs,fd,control,socket}.c # per-syscall handlers
-│   ├── syscalls_{stat,link,xattr}.c # fs handler splits (stat family,
-│   │                   #   link/rename/unlink/symlink, xattr)
-│   ├── syscalls_legacy_x86.c # x86_64 legacy NRs: non-*at aliases, poll & co
-│   ├── syscalls_ioctl.c # termios2 / netdevice ioctl fallbacks
-│   ├── usercopy.c      # process_vm_readv probe + guarded guest copies
-│   └── arch/{aarch64,x86_64}_{stub,loader_jump}.S  # _start, raw syscall stub,
-│                                                   # sigreturn trampoline, loader jump
-└── tests/                              # everything that isn't shipped in production
-    ├── testhost/
-    │   ├── include/
-    │   │   ├── child.h     # --exec-child entry
-    │   │   ├── rootfs_smoke.h # rootfs syscall smoke entry
-    │   │   └── smoke.h        # foundation smoke harness
-    │   └── src/
-    │       ├── testhost_main.c  # argv dispatch (--exec-child / -r ROOTFS / foundation)
-    │       ├── child.c          # --exec-child re-entry
-    │       ├── rootfs_smoke.c   # rootfs syscall smoke (inline-asm probes)
-    │       └── smoke.c          # foundation smoke (trap-contract, raw-syscall exercise)
-    ├── unit/                # cleat-direct pure-function tests (no fork)
-    │   └── test_strings.c   # tawc_strlen/streq/starts_with/parse_long/int_to_str
-    ├── handler/             # cleat tests that fork tawcroot-testhost
-    │   ├── steps.{c,h}      # parse [ok ]/[FAIL] lines from testhost stdout and
-    │   │                    #   register one cleat test per check (dynamic)
-    │   ├── test_foundation_smoke.c # one dynamic test per foundation step
-    │   └── test_rootfs_smoke.c     # fake rootfs, rootfs smoke per filter stack
-    └── integration/         # cleat tests that fork production tawcroot
-        └── programs/        # tiny C guests built by the runner and exec'd under tawcroot
-```
+- **Entry and bootstrap:** `main.c` (CLI, entry dispatch,
+  `prod_rootfs_init`), `supervisor` (shared per-process init),
+  `tawcroot.h` (entry contract), `arch/<arch>_stub.S` (`_start` and the raw
+  syscall stub).
+- **Trap core:** `filter` + `filter_build` (seccomp program), `handler`
+  (SIGSYS entry, ucontext glue), `dispatch` (syscall → handler table,
+  trap predicates), `arch.h` + `include/arch/<arch>.h` (register
+  access), `sysnr.h`, `raw_sys.h` (`tawc_<syscall>` wrappers),
+  `errno_neg.h`, `tawc_uapi.h` (kernel ABI constants), `usercopy`
+  (EFAULT-safe guest copies), `stack_budget.h`, `seqlock.h`.
+- **Freestanding support:** `io` (`tawc_io_*` to stderr; declares the
+  `strings.c` helpers), `strings.c`, `tawc_string.h` (memcpy & co.,
+  freestanding or hosted).
+- **Path layer:** `path` (view state, binds, `tawcroot_path_translate`,
+  reverse translation, magic-link policy), `path_walk` (fold, bind
+  routing, symlink walk, memo), `path_scratch` (handler-safe PATH_MAX
+  pool), `rescue` (DAC override), `chroot`, `proc_shadow` (`/proc`
+  shadows, maps rewriter), `dirent_filter` (getdents filters, pure).
+- **Handlers:** `syscalls_fs` (open, access, cwd, mkdir, …) with
+  `syscalls_stat.c`, `syscalls_link.c`, `syscalls_xattr.c`,
+  `syscalls_ioctl.c`, `syscalls_legacy_x86.c` sharing
+  `syscalls_fs_internal.h`; `syscalls_fd.c` (implements `fdtab.h`);
+  `syscalls_control` (signals, seccomp, prctl, misc); `syscalls_socket`
+  + `rtnl_emu` (AF_UNIX translation, netlink stubs); `identity` (fake
+  root); `signal_shadow` + `sigalt` (SIGSYS and altstack
+  virtualization); `shm` (`/dev/shm`); `linkstore` (link-emulation.md).
+- **Exec and loader:** `exec_handler` (guest execve: probe, state,
+  re-exec), `exec_state` (state format), `loader_exec` (`--exec-child`:
+  load and jump), `loader_elf`, `loader_map`, `loader_stack`,
+  `loader_jump.h` + `arch/<arch>_loader_jump.S`, `proctitle` (cmdline
+  rewrite).
+- **`tests/`:** `unit/`, `hosted/`, `handler/` (+ `androidfilter/wrap.c`),
+  `integration/` (+ `programs/` fixtures), and `testhost/{include,src}`
+  for `tawcroot-testhost` (`testhost_main.c`, `smoke.c`, `child.c`,
+  `rootfs_smoke.c`); see testing.md.
+- Also in `tawcroot/`: `Makefile`, `build.sh`, `test.sh`
+  (build-and-install.md, testing.md), `perf/` (micro-benchmarks),
+  `ando/` (the exec-broker guest client, notes/ando.md).
 
-The directory is laid out so it could be lifted into its own repo (no
-external paths inside `tawcroot/`). The one TAWC-app coupling is in
-`tawcroot/build.sh`, which stages the production binary into
-`app/src/main/jniLibs/<abi>/libtawcroot.so` for APK packaging,
-and in `tawcroot/test.sh --device` which sources `scripts/lib/select-device.sh`
-to pick the adb target — strip those if splitting.
-
-Build artifacts (per `tawcroot/build.sh`):
-- **Production tawcroot** — one static non-PIE ET_EXEC per ABI:
-  `libtawcroot.so` for arm64-v8a / x86_64, `tawcroot` for host.
-  Shipped as a jniLib like `libproot-loader.so` for the same
-  APK-execve reason. No test scaffolding, no `--run-test`, no
-  smoke driver, no third-party deps.
-- **`tawcroot-testhost`** — same source set + `tawcroot/tests/testhost/src/`,
-  compiled with `-DTAWCROOT_TESTHOST`. Built by default for
-  `--abi=host`; built for cross-ABIs only with `--testhost`. Not
-  packaged into the APK.
-- **`tests`** — cleat orchestrator. Built by default for `--abi=host`
-  (hosted glibc); cross-compiled for `aarch64`/`x86_64` against bionic
-  on demand via `tawcroot/build.sh --abi=<abi> --tests`. The Android
-  variant is what `tawcroot/test.sh --device` pushes and runs as adb
-  shell; same four-layer suite, same filter syntax, same exit code as
-  host mode — only the orchestrator binary changes.
-
+`tawcroot/` has no paths outside itself except `build.sh`'s jniLibs
+staging and `test.sh --device`'s use of `scripts/lib/select-device.sh`
+and `scripts/lib/tawc-scratch.sh`.

@@ -14,13 +14,8 @@
  * exits 2.
  *
  * Translation strategy: rebuild the sockaddr on the handler stack with
- * a `/proc/self/fd/<base_fd>/<suffix>` path. The kernel's path resolver
- * handles `/proc/self/fd/N/x/y` correctly — re-rooting the lookup at
- * the directory referenced by fd N. This avoids needing to know the
- * rootfs's host-side prefix and works uniformly for paths that fall
- * through bind-mount sources.
- *
- * `sun_path` is 108 bytes including the trailing NUL, and the
+ * a host path for the translated target. `sun_path` is 108 bytes
+ * including the trailing NUL, and the
  * production install prefix (/data/data/me.phie.tawc/distros/<id>/
  * rootfs, ~45+ bytes) is spent on every translated path — guest paths
  * that are fine natively would fail with ENAMETOOLONG only under long

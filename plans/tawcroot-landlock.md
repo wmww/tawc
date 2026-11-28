@@ -249,7 +249,7 @@ sandbox and must not be described as making tawcroot one:
   be fine — the rootfs is one tree — but watch for a workload that renames
   across a bind boundary.
 - **Resolver bugs are contained, not fixed.** The lexical-`..` and
-  cross-rename corners in notes/tawcroot/status.md "Known gaps" still produce
+  cross-rename corners in notes/tawcroot/status.md "Accepted syscall-fidelity divergences" still produce
   *wrong* (non-kernel-faithful) results inside the allowed tree; Landlock
   only guarantees they can't produce an *escape*. Keep hardening/fuzzing
   the resolver regardless.

@@ -561,8 +561,8 @@ See [proot.md](proot.md) for why we use Termux's fork.
 
 ### tawcroot (systrap proot replacement → ships in APK as jniLib)
 
-Cross-built once per ABI. NDK clang against bionic, static non-PIE
-ET_EXEC, `-nostdlib` freestanding. Output:
+Cross-built once per ABI. NDK clang, static non-PIE ET_EXEC,
+`-nostdlib` freestanding (no bionic). Output:
 `app/src/main/jniLibs/<abi>/libtawcroot.so`. Auto-invoked by
 Gradle's `buildTawcroot<Abi>` task; standalone:
 

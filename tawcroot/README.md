@@ -2,7 +2,7 @@ tawcroot — fast rootless chroot via systrap
 
 Layout:
 - `src/`, `include/`              — production C sources (no libc, freestanding)
-- `tests/{unit,handler,integration}/` — cleat-orchestrated test suite
+- `tests/{unit,hosted,handler,integration}/` — cleat-orchestrated test suite
 - `tests/testhost/`               — sources for the test-driving twin binary
 - `Makefile`                      — the build, for host or an Android ABI
 - `build.sh`                      — build driver (NDK lookup, jniLibs staging)

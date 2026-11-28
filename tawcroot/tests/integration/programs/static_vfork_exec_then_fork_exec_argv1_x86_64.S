@@ -3,14 +3,14 @@
  * whose child execve's argv[1] again. Parent forwards the second
  * child's exit code.
  *
- * Regression surface: syscalls_exec.c's exec_lock leaking through a
- * CLONE_VM child. The vfork child shares the parent's address space,
- * so an exec_lock still held at the execveat commit point stays SET in
- * the parent's memory after the child execs away — and in every later
- * fork snapshot. The stage-2 exec then spins forever inside the SIGSYS
- * handler. This is how Firefox's startup-crash relaunch hung after it
- * posix_spawn'd glxtest. The lock must be dropped before commit
- * (exec_handler.h prepare/commit split).
+ * Regression surface: exec state leaking through a CLONE_VM child.
+ * The vfork child runs the exec handler in the parent's address space,
+ * so anything the handler leaves set at the execveat commit point (a
+ * since-removed global exec lock did) stays in the parent's memory
+ * after the child execs away, and in every later fork snapshot. The
+ * stage-2 exec then spun forever inside the SIGSYS handler; Firefox's
+ * startup-crash relaunch hung this way after posix_spawning glxtest.
+ * Exec state is per-call now (exec_handler.c).
  *
  * The stage-2 parent polls wait4(WNOHANG) for ~10 s instead of
  * blocking, so a regression exits 80 rather than hanging the suite
@@ -76,8 +76,8 @@ _start:
 	cmp     $42, %eax
 	jne     .Lfail_code_a
 
-	/* Stage 2: plain clone(SIGCHLD) + execve. With the leaked lock
-	 * this child inherits exec_lock=1 and spins in the handler. */
+	/* Stage 2: plain clone(SIGCHLD) + execve. With leaked exec
+	 * state this child would spin in the handler. */
 	mov     $17, %edi          /* SIGCHLD */
 	xor     %esi, %esi
 	xor     %edx, %edx
