@@ -3,6 +3,7 @@
 #include <cleat/test.h>
 
 #include <signal.h>
+#include <sys/time.h>
 #include <stdint.h>
 #include <time.h>
 #include <unistd.h>
@@ -50,8 +51,8 @@ test(hosted_legacy_time_routes_to_clock_gettime)
 	th_teardown(&v);
 }
 
-/* Legacy alarm(2) → setitimer(ITIMER_REAL). Returns the whole seconds
- * left on the previous timer (partial second rounded up). Ignore
+/* Legacy alarm(2) → setitimer(ITIMER_REAL), returning what the kernel's
+ * alarm would for the previous timer. Ignore
  * SIGALRM so the armed timer can't kill the test if it ever fires. */
 test(hosted_legacy_alarm_routes_to_setitimer)
 {
@@ -70,6 +71,15 @@ test(hosted_legacy_alarm_routes_to_setitimer)
 	test_int_eq(th_sys(TAWC_SYS_alarm, 1L << 32, 0, 0, 0, 0, 0), 1000);
 	/* Confirm the disarm: no timer left. */
 	test_int_eq(th_sys(TAWC_SYS_alarm, 0, 0, 0, 0, 0, 0), 0);
+
+	/* The kernel rounds to nearest (2.3 s → 2), except that a live
+	 * timer under half a second still reports 1. */
+	struct itimerval it = { .it_value = { 2, 300000 } };
+	test_int_eq(setitimer(ITIMER_REAL, &it, NULL), 0);
+	test_int_eq(th_sys(TAWC_SYS_alarm, 0, 0, 0, 0, 0, 0), 2);
+	it.it_value = (struct timeval){ 0, 200000 };
+	test_int_eq(setitimer(ITIMER_REAL, &it, NULL), 0);
+	test_int_eq(th_sys(TAWC_SYS_alarm, 0, 0, 0, 0, 0, 0), 1);
 
 	sigaction(SIGALRM, &old_sa, NULL);
 	th_teardown(&v);

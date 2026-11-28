@@ -433,9 +433,8 @@ static long handle_time(const tawcroot_syscall_args *args, ucontext_t *uc)
 /* alarm(seconds) → setitimer(ITIMER_REAL). glibc's alarm(3) already
  * routes through setitimer so this only fires for programs issuing the
  * raw legacy NR, but the real filter RET_TRAPs it, so without this it
- * -ENOSYSes. Contract: arm a one-shot ITIMER_REAL for `seconds` (0
- * disarms) and return the whole seconds left on the previous timer,
- * rounding a partial second up as the man page specifies. */
+ * -ENOSYSes. Arms a one-shot ITIMER_REAL for `seconds` (0 disarms)
+ * and returns the seconds left on the previous timer. */
 static long handle_alarm(const tawcroot_syscall_args *args, ucontext_t *uc)
 {
 	(void)uc;
@@ -448,8 +447,11 @@ static long handle_alarm(const tawcroot_syscall_args *args, ucontext_t *uc)
 	long r = TAWC_RAW(TAWC_SYS_setitimer, 0 /*ITIMER_REAL*/,
 	                  (long)&nv, (long)&ov, 0, 0, 0);
 	if (r < 0) return r;
+	/* The kernel's alarm_setitimer rounding: to nearest, but never
+	 * report a live timer as 0. */
 	long rem = ov.value.sec;
-	if (ov.value.usec != 0) rem++;
+	if (ov.value.usec >= 500000 || (rem == 0 && ov.value.usec != 0))
+		rem++;
 	return rem;
 }
 #endif
