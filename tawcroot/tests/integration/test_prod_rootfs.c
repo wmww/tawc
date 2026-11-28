@@ -162,6 +162,43 @@ test(prod_rootfs_bind_overrides_rootfs)
 	rh_rmrf(FAKE_BINDSRC);
 }
 
+/* Every bind survives a guest execve: the second-generation exec of
+ * /b24/static_exit42 resolves against the bind table the first exec
+ * ferried through exec_state (it once kept only the first 16). */
+test(prod_rootfs_many_binds_survive_execve)
+{
+	rh_rmrf(FAKE_ROOTFS);
+	rh_rmrf(FAKE_BINDSRC);
+	test_true(build_rootfs());
+	test_true(build_bindsrc());
+
+	char p[PATH_MAX];
+	snprintf(p, sizeof p, "%s/bin/static_fork_exec_argv1", FAKE_ROOTFS);
+	test_true(rh_copy_file(TAWCROOT_STATIC_FORK_EXEC_ARGV1_BIN, p, 0755));
+
+	enum { NB = 24 };
+	static char specs[NB][PATH_MAX];
+	const char *args[2 * NB + 8];
+	int n = 0;
+	args[n++] = "-r";
+	args[n++] = FAKE_ROOTFS;
+	for (int i = 0; i < NB; i++) {
+		snprintf(specs[i], sizeof specs[i], "%s:/b%d", FAKE_BINDSRC,
+		         i + 1);
+		args[n++] = "-b";
+		args[n++] = specs[i];
+	}
+	args[n++] = "--";
+	args[n++] = "/bin/static_fork_exec_argv1";
+	args[n++] = "/bin/static_fork_exec_argv1";
+	args[n++] = "/b24/static_exit42";
+	args[n] = NULL;
+	test_int_eq(run_with(args), 42);
+
+	rh_rmrf(FAKE_ROOTFS);
+	rh_rmrf(FAKE_BINDSRC);
+}
+
 test(prod_rootfs_no_args_prints_usage)
 {
 	/* `tawcroot` with no argv tail at all: argc < 2 → usage(2). */

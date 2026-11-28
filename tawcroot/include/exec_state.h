@@ -80,9 +80,9 @@ extern "C" {
  * argc/envc caps), and the proctitle string is replaced by
  * cmdline_bytes; commit() builds the title itself. */
 #define TAWCROOT_EXEC_STATE_VERSION 8
-/* Internal, not guest-facing: bind and /dev/shm tables keep small
- * fixed caps. */
-#define TAWCROOT_EXEC_STATE_MAX_BINDS 16
+/* Must hold the whole bind and /dev/shm tables (TAWCROOT_MAX_BINDS,
+ * TAWCROOT_SHM_MAX; asserted in exec_handler.c). */
+#define TAWCROOT_EXEC_STATE_MAX_BINDS 32
 #define TAWCROOT_EXEC_STATE_MAX_SHM   64
 
 typedef struct {

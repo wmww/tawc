@@ -32,6 +32,11 @@
 /* First size of the state mapping; it doubles on demand. */
 #define STATE_INITIAL    (64u * 1024u)
 
+_Static_assert(TAWCROOT_EXEC_STATE_MAX_BINDS == TAWCROOT_MAX_BINDS,
+               "exec_state must carry every bind");
+_Static_assert(TAWCROOT_EXEC_STATE_MAX_SHM == TAWCROOT_SHM_MAX,
+               "exec_state must carry every shm entry");
+
 /* MAX_ARG_STRLEN: 32 pages, NUL included. */
 static size_t max_arg_strlen(void)
 {
@@ -404,8 +409,7 @@ long tawcroot_exec_handler_prepare(const char *path,
 		 * to ""; passing them to --exec-child would trip
 		 * tawcroot_path_add_bind's empty-dst -EINVAL. */
 		uint32_t nb = 0;
-		for (size_t i = 0; i < tawcroot_n_binds &&
-				   nb < TAWCROOT_EXEC_STATE_MAX_BINDS; i++) {
+		for (size_t i = 0; i < tawcroot_n_binds; i++) {
 			if (!tawcroot_binds[i].active) continue;
 			bind_src_arr[nb] = tawcroot_binds[i].src;
 			bind_dst_arr[nb] = tawcroot_binds[i].dst;
