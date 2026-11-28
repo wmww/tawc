@@ -58,12 +58,9 @@ long tawcroot_proc_shadow_statx(int kind, unsigned int mask,
 				struct statx *out);
 long tawcroot_proc_shadow_access(int kind, int mode);
 
-/* One-pass classification of the /proc magic links the readlink
- * handler synthesizes or post-processes. Strips the /proc/<pid> prefix
- * once and resolves pid ownership lazily (a /proc/<n>/status read) only
- * for the kinds that need it — fd links skip it entirely. The
- * single-kind helpers below are thin wrappers; prefer this in handlers
- * that test more than one kind. */
+/* Classification of the /proc links the readlink handler synthesizes or
+ * post-processes. Pid ownership (a /proc/<n>/status read) is resolved
+ * only for the kinds that need it; fd links skip it. */
 #define TAWCROOT_PROC_LINK_NONE      0  /* not a magic link we handle */
 #define TAWCROOT_PROC_LINK_EXE_SELF  1  /* /proc/<own>/exe */
 #define TAWCROOT_PROC_LINK_EXE_OTHER 2  /* /proc/<other-pid>/exe */
@@ -71,63 +68,35 @@ long tawcroot_proc_shadow_access(int kind, int mode);
 #define TAWCROOT_PROC_LINK_FD        4  /* /proc/<any-pid>/fd/<n> */
 int tawcroot_proc_link_classify(const char *path);
 
-/* True iff `path` is /proc/self/exe (or /proc/<own-tid>/exe, with an
- * optional task/<tid>/ segment). Used by the readlink handlers for
- * guest-exe synthesis. */
+/* tawcroot_proc_link_classify(path) == TAWCROOT_PROC_LINK_EXE_SELF. */
 int tawcroot_is_proc_self_exe(const char *path);
-
-/* Finer-grained exe-link classification: distinguishes "/proc/<x>/exe
- * naming OUR process" (synthesize the stashed guest exe path) from
- * "naming some OTHER process" (must NOT be substituted — every tawcroot
- * guest's kernel exe is the same libtawcroot.so, so the readlink-result
- * equality check alone would return the CALLER's guest exe for a
- * different process's link). */
-#define TAWCROOT_PROC_EXE_NONE  0  /* not a /proc/<x>/exe path */
-#define TAWCROOT_PROC_EXE_SELF  1  /* our pid, or a tid of ours */
-#define TAWCROOT_PROC_EXE_OTHER 2  /* a (numeric) pid that isn't ours */
-int tawcroot_proc_exe_classify(const char *path);
-
-/* True iff `path` is /proc/self/cwd (or /proc/<own-tid>/cwd, with an
- * optional task/<tid>/ segment). The readlink handler synthesizes the
- * guest cwd via tawcroot_cwd_to_guest_abs — the kernel's link target is
- * the host path, which the guest's world view doesn't contain. */
-int tawcroot_is_proc_self_cwd(const char *path);
-
-/* True iff `path` is /proc/self/fd/<n> or /proc/<pid>/fd/<n> (optional
- * task/<tid>/ segment), for ANY pid. The kernel resolves these magic
- * links to HOST paths; the readlink handler reverse-translates the
- * result through the rootfs/bind prefix walk so in-view targets come
- * back as guest paths (outside-view targets pass through verbatim). */
-int tawcroot_is_proc_fd_link(const char *path);
 
 /* If `path` is /proc/(self|thread-self|<own pid/tid>)/[task/<tid>/]fd/<n>,
  * returns n; else -1. For triggers that act on the named fd itself. */
 int tawcroot_proc_self_fd_num(const char *path);
 
-/* Byte length of the dir/entry magic-link prefix in a /proc-RELATIVE
- * suffix (no leading "/proc/"): (self|thread-self|<pid>)/(task/<tid>/)?
- * then fd/<entry>, map_files/<entry>, cwd, or root. 0 = no match. Used
- * by the read-only-bind stage-2 check (readlink exactly the prefix,
- * RO-prefix-check the target); shares the pid/task grammar with the
- * shadow classifiers above so two matchers can't disagree. */
-size_t tawcroot_proc_magic_link_prefix(const char *suf);
-
-/* Same match, plus which containment rule the link falls under (see
- * contain_proc_magic_link / rewrite_own_root in path.c):
+/* Byte length of the magic-link prefix of a /proc-RELATIVE suffix (no
+ * leading "/proc/"), 0 if none:
  *
- *   FD_OWN    our own fd/<n> or map_files/<e>. NOT contained: the guest
- *             already holds that fd, so the link grants nothing new —
- *             the same line dirfd resolution draws for out-of-view
- *             dirfds. Also what keeps /dev/stdin and /dev/fd/<n> (pipes,
- *             sockets, process substitution) working.
- *   ROOT_OWN  our own root. The kernel resolves it to the HOST root
- *             (tawcroot never chroots), where a real chroot would give
- *             the guest's root — so it is rewritten, not refused.
- *   CONTAIN   everything else (cwd, any other process's link): resolve
- *             through the kernel, then require the target to be in view.
+ *   (self|thread-self|<pid>)/(task/<tid>/)?(fd|map_files)/<entry>
+ *   (self|thread-self|<pid>)/(task/<tid>/)?(cwd|root)
  *
- * Costs one /proc/<n>/status read for a numeric pid that isn't ours,
- * and only after the grammar has matched. */
+ * These are the shapes where the kernel acts on (or resolves through)
+ * the host inode the link names rather than on a procfs file. Shares
+ * the pid/task grammar with the classifiers above.
+ *
+ * `kind`, if non-NULL, gets the containment rule (path.c):
+ *
+ *   FD_OWN    our own fd/<n> or map_files/<e>: not contained, the guest
+ *             already holds that fd (also what keeps /dev/stdin and
+ *             /dev/fd/<n> working for pipes and sockets).
+ *   ROOT_OWN  our own root: the kernel resolves it to the HOST root, so
+ *             it is rewritten to the guest root instead.
+ *   CONTAIN   anything else (cwd, other processes' links): the kernel
+ *             target must be in view.
+ *
+ * Asking for `kind` costs a /proc/<n>/status read for a numeric pid
+ * that isn't ours. */
 #define TAWCROOT_PROC_MAGIC_NONE      0
 #define TAWCROOT_PROC_MAGIC_FD_OWN    1
 #define TAWCROOT_PROC_MAGIC_ROOT_OWN  2

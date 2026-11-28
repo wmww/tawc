@@ -172,26 +172,10 @@ static int resolve_mine(long tid)
 	return tid < 0 ? 1 : is_my_tid(tid);
 }
 
-/* Byte length of the dir/entry MAGIC LINK prefix in a /proc-relative
- * suffix (no leading "/proc/") — the shapes where a syscall acts on the
- * host inode the link names (or resolves through) rather than on a
- * procfs file:
- *
- *   (self|thread-self|<pid>)/(task/<tid>/)?(fd|map_files)/<entry>
- *   (self|thread-self|<pid>)/(task/<tid>/)?(cwd|root)
- *
- * Callers readlink exactly the returned prefix (kernel ground truth,
- * also right when the path resolves THROUGH the link, e.g.
- * self/fd/3/sub or self/cwd/name). 0 = no match. Lives here, sharing
- * strip_pid_prefix_rel, so the grammar can't drift from the shadow
- * classifiers' (an earlier copy in syscalls_fs.c missed task/<tid>/).
- *
- * `kind` (optional) reports which containment rule the link falls
- * under — see the TAWCROOT_PROC_MAGIC_* comments in proc_shadow.h.
- * Ownership is resolved (one /proc/<n>/status read for a numeric pid
- * that isn't ours) only when the caller asks for a kind AND the grammar
- * already matched, so the prefix-only callers pay nothing. */
-static size_t magic_link_prefix(const char *suf, int *kind)
+/* See proc_shadow.h. Ownership (a /proc/<n>/status read for a numeric
+ * pid that isn't ours) is resolved only when `kind` is asked for and
+ * the grammar matched. */
+size_t tawcroot_proc_magic_link_classify(const char *suf, int *kind)
 {
 	if (kind) *kind = TAWCROOT_PROC_MAGIC_NONE;
 	long tid;
@@ -202,12 +186,12 @@ static size_t magic_link_prefix(const char *suf, int *kind)
 		p = tail + 3;
 	} else if (tawc_starts_with(tail, "map_files/")) {
 		p = tail + 10;
-	} else if (tail[0] == 'c' && tail[1] == 'w' && tail[2] == 'd' &&
+	} else if (tawc_starts_with(tail, "cwd") &&
 		   (tail[3] == 0 || tail[3] == '/')) {
 		if (kind) *kind = TAWCROOT_PROC_MAGIC_CONTAIN;
 		return (size_t)(tail + 3 - suf);
-	} else if (tail[0] == 'r' && tail[1] == 'o' && tail[2] == 'o' &&
-		   tail[3] == 't' && (tail[4] == 0 || tail[4] == '/')) {
+	} else if (tawc_starts_with(tail, "root") &&
+		   (tail[4] == 0 || tail[4] == '/')) {
 		if (kind)
 			*kind = resolve_mine(tid) ? TAWCROOT_PROC_MAGIC_ROOT_OWN
 						  : TAWCROOT_PROC_MAGIC_CONTAIN;
@@ -222,16 +206,6 @@ static size_t magic_link_prefix(const char *suf, int *kind)
 		*kind = resolve_mine(tid) ? TAWCROOT_PROC_MAGIC_FD_OWN
 					  : TAWCROOT_PROC_MAGIC_CONTAIN;
 	return (size_t)(p - suf);
-}
-
-size_t tawcroot_proc_magic_link_prefix(const char *suf)
-{
-	return magic_link_prefix(suf, 0);
-}
-
-size_t tawcroot_proc_magic_link_classify(const char *suf, int *kind)
-{
-	return magic_link_prefix(suf, kind);
 }
 
 /* Compose `dirfd`'s host path (resolved via /proc/self/fd/<n>) with a
@@ -281,28 +255,9 @@ int tawcroot_proc_link_classify(const char *path)
 	return TAWCROOT_PROC_LINK_NONE;
 }
 
-int tawcroot_proc_exe_classify(const char *path)
-{
-	switch (tawcroot_proc_link_classify(path)) {
-	case TAWCROOT_PROC_LINK_EXE_SELF:  return TAWCROOT_PROC_EXE_SELF;
-	case TAWCROOT_PROC_LINK_EXE_OTHER: return TAWCROOT_PROC_EXE_OTHER;
-	default:                           return TAWCROOT_PROC_EXE_NONE;
-	}
-}
-
 int tawcroot_is_proc_self_exe(const char *path)
 {
-	return tawcroot_proc_exe_classify(path) == TAWCROOT_PROC_EXE_SELF;
-}
-
-int tawcroot_is_proc_self_cwd(const char *path)
-{
-	return tawcroot_proc_link_classify(path) == TAWCROOT_PROC_LINK_CWD;
-}
-
-int tawcroot_is_proc_fd_link(const char *path)
-{
-	return tawcroot_proc_link_classify(path) == TAWCROOT_PROC_LINK_FD;
+	return tawcroot_proc_link_classify(path) == TAWCROOT_PROC_LINK_EXE_SELF;
 }
 
 int tawcroot_proc_self_fd_num(const char *path)

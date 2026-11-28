@@ -41,6 +41,7 @@
 #include "raw_sys.h"
 #include "rescue.h"
 #include "sysnr.h"
+#include "tawc_string.h"
 #include "tawc_uapi.h"
 
 int    tawcroot_rootfs_fd               = -1;
@@ -351,130 +352,81 @@ static int fd_is_proc_bind(int fd)
 	return 0;
 }
 
-/* Stage 2, /proc magic links: refuse write-intent translations whose
- * final route is a /proc-bind magic link naming (or resolving through
- * to) an RO part of the view. A guest holding an RO-bind file open
- * O_RDONLY can ask for open("/proc/self/fd/<n>", O_RDWR) and the
- * KERNEL re-opens the inode writable (the host mount is RW, so it
- * won't refuse like a real RO mount); chmod through the same link, or
- * any write through self/cwd/<name> after a cd into an RO bind, walks
- * the same hole. This is the one check that cannot live in the
- * orchestrator — only the kernel knows the link target. Readlink
- * exactly the link prefix, join the resolve-through remainder, and
- * RO-prefix-check the final host path (so an RW bind nested under an
- * RO src still wins by longest prefix). */
-static long ro_check_proc_magic_link(tawcroot_path_mode mode,
-				     tawcroot_path_intent intent,
-				     int base_fd, const char *suffix)
-{
-	if (intent == TAWCROOT_PATH_INTENT_READ &&
-	    mode != TAWCROOT_PATH_PARENT_CREATE &&
-	    mode != TAWCROOT_PATH_PARENT_REMOVE)
-		return 0;
-	if (!tawcroot_view_has_ro() || !fd_is_proc_bind(base_fd))
-		return 0;
-	size_t ml = tawcroot_proc_magic_link_prefix(suffix);
-	char lnk[64];
-	if (ml == 0 || ml >= sizeof lnk) return 0;
-	for (size_t i = 0; i < ml; i++) lnk[i] = suffix[i];
-	lnk[ml] = 0;
-	TAWCROOT_PATH_SCRATCH_AUTO(scratch);
-	char *tgt = scratch->buf[0];
-	long ln = tawc_readlinkat(base_fd, lnk, tgt,
-				  TAWCROOT_PATH_SCRATCH_SIZE);
-	if (ln <= 0 || ln >= (long)TAWCROOT_PATH_SCRATCH_SIZE) return 0;
-	size_t pos = (size_t)ln;
-	if (suffix[ml]) {
-		if (tgt[pos - 1] == '/') pos--;  /* self/root is "/" */
-		size_t joined = pos;
-		if (tawc_str_append(tgt, TAWCROOT_PATH_SCRATCH_SIZE, &joined,
-				    suffix + ml) == 0)
-			pos = joined;
-		/* Overlong join: judge the link target alone. */
-	}
-	return tawcroot_host_path_in_ro_bind(tgt, pos) ? TAWC_EROFS : 0;
-}
-
-/* Does a translation ACT ON what a magic link points at, rather than on
- * the link itself? True when the path resolves THROUGH the link
- * (self/root/etc/hostname) and, for a bare link, when the mode follows
- * the leaf. NOFOLLOW / PARENT_* on a bare link target the link object —
- * readlink and lstat stay kernel-faithful, and unlink/mkdir keep the
- * kernel's own refusals. */
+/* Does the translation act on what a magic link points at, rather than
+ * on the link object? Yes when resolving THROUGH it (self/root/etc/x)
+ * or following it as the leaf; NOFOLLOW / PARENT_* on a bare link keep
+ * readlink, lstat and the kernel's own refusals faithful. */
 static int magic_link_traversed(tawcroot_path_mode mode, const char *suffix,
 				size_t ml)
 {
 	return suffix[ml] != 0 || mode == TAWCROOT_PATH_FOLLOW;
 }
 
-/* Stage 2, containment: a /proc magic link is resolved by the KERNEL,
- * which knows nothing about the guest's view. A path routed into the
- * /proc bind reaches the kernel with no symlink resolution of ours — and `/proc/self/root` is the real HOST root
- * (tawcroot never chroots). `cat /proc/1/root/etc/hostname` then reads
- * the host's, and a write through the same shape lands on the host fs.
- * No exploit, no resolver bug: an ordinary open through a supported
- * bind.
- *
- * So: readlink exactly the link prefix, join the resolve-through
- * remainder, and require the result to be somewhere the guest can name
- * (tawcroot_host_path_to_guest_abs succeeds). Out of view → -ENOENT,
- * which is what the guest should believe about a path its world doesn't
- * contain. A target that isn't an absolute path at all ("pipe:[…]",
- * "socket:[…]", "anon_inode:…") is nothing to contain — the kernel's own
- * open of it is correct — so it passes.
- *
- * Not applied to our own fd/map_files links, and own-root is rewritten
- * instead of refused; see TAWCROOT_PROC_MAGIC_* in proc_shadow.h.
- *
- * Cost: one readlink per magic-link-prefixed path under the /proc bind.
- * Those are rare outside self/fd/<n>, which is exempt, so the hot path
- * is untouched. `proc_bind` is the caller's already-computed
- * fd_is_proc_bind(base_fd). */
-static long contain_proc_magic_link(tawcroot_path_mode mode, int proc_bind,
-				    int base_fd, const char *suffix)
+/* Kernel-side host target of the magic link suffix[0..ml) plus the
+ * resolve-through remainder, into `tgt`. Returns its length, or 0 when
+ * the link is unreadable. An overlong join judges the link alone. */
+static size_t magic_link_target(int base_fd, const char *suffix, size_t ml,
+				char *tgt)
 {
-	if (!proc_bind) return 0;
-	int kind;
-	size_t ml = tawcroot_proc_magic_link_classify(suffix, &kind);
-	if (ml == 0 || kind != TAWCROOT_PROC_MAGIC_CONTAIN) return 0;
-	if (!magic_link_traversed(mode, suffix, ml)) return 0;
-
 	char lnk[64];
 	if (ml >= sizeof lnk) return 0;
-	for (size_t i = 0; i < ml; i++) lnk[i] = suffix[i];
+	memcpy(lnk, suffix, ml);
 	lnk[ml] = 0;
-
-	TAWCROOT_PATH_SCRATCH_AUTO(scratch);
-	char *tgt = scratch->buf[0];
 	long ln = tawc_readlinkat(base_fd, lnk, tgt, TAWCROOT_PATH_SCRATCH_SIZE);
-	/* Unreadable link (gone, EACCES) or a non-path target: leave it to
-	 * the kernel. */
-	if (ln <= 0 || ln >= (long)TAWCROOT_PATH_SCRATCH_SIZE || tgt[0] != '/')
-		return 0;
+	if (ln <= 0 || ln >= (long)TAWCROOT_PATH_SCRATCH_SIZE) return 0;
 	size_t pos = (size_t)ln;
 	if (suffix[ml]) {
-		if (tgt[pos - 1] == '/') pos--;  /* a root link is "/" */
-		size_t joined = pos;
+		size_t joined = tgt[pos - 1] == '/' ? pos - 1 : pos; /* root "/" */
 		if (tawc_str_append(tgt, TAWCROOT_PATH_SCRATCH_SIZE, &joined,
 				    suffix + ml) == 0)
 			pos = joined;
-		/* Overlong join: judge the link target alone. */
+		else
+			tgt[pos] = 0;
 	}
-	char *guest = scratch->buf[1];
-	if (tawcroot_host_path_to_guest_abs(tgt, pos, guest,
+	return pos;
+}
+
+/* Policy for a route through a /proc-bind magic link the KERNEL will
+ * resolve with no knowledge of the guest view (`kind` is NONE unless
+ * the link is traversed):
+ *
+ *  - containment: a CONTAIN link must resolve somewhere the guest can
+ *    name — `cat /proc/1/root/etc/hostname` would otherwise read the
+ *    host's. Out of view is -ENOENT. Non-path targets ("pipe:[…]")
+ *    are the kernel's business and pass.
+ *  - RO: a write through any magic link to an RO part of the view is
+ *    -EROFS. open("/proc/self/fd/<n>", O_RDWR) on an fd opened O_RDONLY
+ *    from an RO bind would otherwise re-open the inode writable (the
+ *    host mount is RW); chmod through it, or a write via self/cwd/x
+ *    after a cd into an RO bind, are the same hole.
+ *
+ * One readlink serves both, and only when one applies. */
+static long check_magic_link(tawcroot_path_mode mode,
+			     tawcroot_path_intent intent, int kind,
+			     int base_fd, const char *suffix, size_t ml)
+{
+	int contain = kind == TAWCROOT_PROC_MAGIC_CONTAIN;
+	int ro = (intent != TAWCROOT_PATH_INTENT_READ ||
+		  mode == TAWCROOT_PATH_PARENT_CREATE ||
+		  mode == TAWCROOT_PATH_PARENT_REMOVE) && tawcroot_view_has_ro();
+	if (!contain && !ro) return 0;
+
+	TAWCROOT_PATH_SCRATCH_AUTO(scratch);
+	char *tgt = scratch->buf[0];
+	size_t n = magic_link_target(base_fd, suffix, ml, tgt);
+	if (n == 0) return 0;
+	if (contain && tgt[0] == '/' &&
+	    tawcroot_host_path_to_guest_abs(tgt, n, scratch->buf[1],
 					    TAWCROOT_PATH_SCRATCH_SIZE) < 0)
 		return TAWC_ENOENT;
+	if (ro && tawcroot_host_path_in_ro_bind(tgt, n)) return TAWC_EROFS;
 	return 0;
 }
 
-/* Central-EROFS errno fidelity: for FOLLOW/NOFOLLOW leaf-must-exist
- * writes (chmod/chown/utimensat/truncate/setxattr/open-for-write/
- * access(W_OK)) the kernel looks the target up BEFORE mnt_want_write,
- * so a missing target earns ENOENT/ENOTDIR, not EROFS. Probe with the
- * walk's own follow semantics. CREATE intent and the PARENT_* modes
- * keep EROFS — there the kernel wants write access before the leaf
- * lookup. Relies on the refusal being the orchestrator's LAST step,
- * with (base_fd, out_suffix) fully built. Cold by definition. */
+/* EROFS errno fidelity: for leaf-must-exist writes (FOLLOW / NOFOLLOW
+ * with WRITE intent: chmod, truncate, open-for-write, ...) the kernel
+ * looks the target up before mnt_want_write, so a missing target is
+ * ENOENT/ENOTDIR. CREATE intent and the PARENT modes keep EROFS. */
 static long ro_refusal_errno(int base_fd, const char *suffix,
 			     tawcroot_path_mode mode,
 			     tawcroot_path_intent intent)
@@ -492,20 +444,13 @@ static long ro_refusal_errno(int base_fd, const char *suffix,
 	return TAWC_EROFS;
 }
 
-/* ---------------------------------------------------------------- */
-/* Public API                                                        */
-
 tawcroot_path_result tawcroot_path_translate(const char *guest_path,
 					     char *out_suffix, size_t out_cap,
 					     tawcroot_path_mode mode,
 					     tawcroot_path_intent intent)
 {
-	tawcroot_path_result r;
-	r.err     = 0;
-	r.base_fd = -1;
-	r.ro      = 0;
-
-	if (!guest_path || out_cap == 0) {
+	tawcroot_path_result r = { .base_fd = -1 };
+	if (!guest_path || !out_suffix || out_cap == 0) {
 		r.err = TAWC_EFAULT;
 		return r;
 	}
@@ -514,28 +459,24 @@ tawcroot_path_result tawcroot_path_translate(const char *guest_path,
 		return r;
 	}
 
-	/* Own-root rewrite. `/proc/self/root/X` means `/X` to a chroot'd
-	 * process; we never chroot, so the kernel would hand the guest the
-	 * HOST root. Re-drive translation on the remainder against the
-	 * current root view instead, which is both what a real chroot
-	 * answers and inside the view by construction. Cold: the loop body
-	 * only runs for a path that actually names our own root link, and
-	 * each pass strictly shortens the path (nesting like
-	 * /proc/self/root/proc/self/root/x unwinds one link per pass), so
-	 * the hop bound is a backstop, not a policy. Exhausting it must
-	 * NOT fall through to the kernel — that is the escape. */
+	/* Own-root rewrite: /proc/self/root/X means /X to a chroot'd
+	 * process, but the kernel would resolve it against the HOST root,
+	 * so re-translate the remainder in the current view. Each pass
+	 * strips one link (/proc/self/root/proc/self/root/x); running out
+	 * of hops must fail, never fall through to the kernel. */
 	struct tawcroot_path_scratch *rw = 0;
 	const char *path = guest_path;
-	int proc_bind = 0;
+	size_t ml = 0;
+	int kind = TAWCROOT_PROC_MAGIC_NONE;
 	for (int hop = 0; ; hop++) {
 		r = tawcroot_path_walk(path, out_suffix, out_cap, mode, intent);
-		if (r.err) break;
-		proc_bind = fd_is_proc_bind(r.base_fd);
-		if (!proc_bind) break;
-		int kind;
-		size_t ml = tawcroot_proc_magic_link_classify(out_suffix, &kind);
-		if (ml == 0 || kind != TAWCROOT_PROC_MAGIC_ROOT_OWN) break;
-		if (!magic_link_traversed(mode, out_suffix, ml)) break;
+		ml = 0;
+		kind = TAWCROOT_PROC_MAGIC_NONE;
+		if (r.err || !fd_is_proc_bind(r.base_fd)) break;
+		ml = tawcroot_proc_magic_link_classify(out_suffix, 0);
+		if (ml == 0 || !magic_link_traversed(mode, out_suffix, ml)) break;
+		tawcroot_proc_magic_link_classify(out_suffix, &kind);
+		if (kind != TAWCROOT_PROC_MAGIC_ROOT_OWN) break;
 		if (hop >= 8) { r.err = TAWC_ELOOP; break; }
 
 		if (!rw) rw = tawcroot_path_scratch_acquire();
@@ -551,26 +492,14 @@ tawcroot_path_result tawcroot_path_translate(const char *guest_path,
 	}
 	tawcroot_path_scratch_release(rw);
 
-	/* Impure companions (see block comment above). The orchestrator's
-	 * EROFS is the only error that reaches here with (base_fd,
-	 * out_suffix) valid — every earlier error returns before the
-	 * central check populates them. Containment runs before the RO
-	 * check: an out-of-view target's read-only-ness is not a question
-	 * the guest gets to ask. */
+	/* The walk's EROFS is the only error with a valid route. */
 	if (r.err == TAWC_EROFS)
 		r.err = ro_refusal_errno(r.base_fd, out_suffix, mode, intent);
-	else if (r.err == 0) {
-		r.err = contain_proc_magic_link(mode, proc_bind, r.base_fd,
-						out_suffix);
-		if (r.err == 0)
-			r.err = ro_check_proc_magic_link(mode, intent, r.base_fd,
-							 out_suffix);
-	}
-	/* Hand the finished route to the rescue wrapper (rescue.h). This
-	 * is THE recording point: every path-bearing handler, the AF_UNIX
-	 * sockaddr translation and the exec open all funnel through here,
-	 * so lazy DAC override needs no per-handler wiring. A no-op unless
-	 * a wrapper-owned slot is live on this thread. */
+	else if (r.err == 0 && ml)
+		r.err = check_magic_link(mode, intent, kind, r.base_fd,
+					 out_suffix, ml);
+	/* THE recording point for the DAC-override rescue (rescue.h):
+	 * every path-bearing handler funnels through here. */
 	if (r.err == 0) tawcroot_rescue_note(r.base_fd, out_suffix);
 	return r;
 }
