@@ -221,8 +221,9 @@ virtual `euid == 0`.
 - Bounded failures, no known workload: a vfork child's set*id before
   exec changes the parent's view (shared memory); a guest signal handler
   that interrupts a set*id on the same thread and then calls set*id or
-  reads identity spins on the seqlock; a fork while another thread is
-  mid-set*id leaves the child's seqlock odd.
+  reads identity spins on the seqlock; on pre-4.14 kernels a fork while
+  another thread is mid-set*id leaves the child's seqlock odd (later
+  kernels repair it, `seqlock.h`).
 
 #### Runtime control surface
 

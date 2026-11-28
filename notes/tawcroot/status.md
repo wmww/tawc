@@ -35,12 +35,12 @@ Real gaps, not deliberate choices. The bigger ones have issue files:
   root fd reserved, since another thread may be mid-translation on it).
   A process that chroots many times eventually gets `-ENOSPC`; a shm
   memfd that misses a slot is left unprotected against guest `close`.
-- **Fork during a seqlock write can hang the child.** Identity and the
-  guest SIGSYS action share one seqlock (`include/seqlock.h`); a fork
-  while another thread is mid-write (a `set*id` or `rt_sigaction(SIGSYS)`)
-  leaves the child's sequence odd, so its readers spin forever. Needs a
-  multithreaded guest racing those calls against fork; not seen in the
-  field.
+- **Fork during a seqlock write can hang the child on pre-4.14
+  kernels.** Identity and the guest SIGSYS action are seqlocks
+  (`include/seqlock.h`); a fork while another thread is mid-write leaves
+  the child's sequence odd. The child repairs it, but only where
+  `MADV_WIPEONFORK` (4.14) lets it tell an inherited write from a live
+  one.
 - **`chroot(2)` swaps the root view without full ordering.** `chroot.c`
   zeroes the host-path length before rewriting it, so a concurrent
   translation sees the old or an empty view, but the fd/path/bind

@@ -48,13 +48,15 @@ void tawc_sigshadow_blocked_set(int tid, int blocked)
 
 #define ACTION_WORDS (TAWC_KERN_SIGACTION_SIZE / sizeof(uint32_t))
 
-static uint32_t g_action_seq;
-static uint32_t g_action[ACTION_WORDS];
+static uint32_t g_action[ACTION_WORDS], g_action_stage[ACTION_WORDS];
+static struct tawc_seqlock g_action_lock = {
+	.data = g_action, .stage = g_action_stage, .n = ACTION_WORDS,
+};
 
 void tawc_sigshadow_action_get(void *out)
 {
 	uint32_t w[ACTION_WORDS];
-	tawc_seq_read(&g_action_seq, w, g_action, ACTION_WORDS);
+	tawc_seq_read(&g_action_lock, w);
 	memcpy(out, w, sizeof w);
 }
 
@@ -62,8 +64,8 @@ void tawc_sigshadow_action_set(const void *in)
 {
 	uint32_t w[ACTION_WORDS];
 	memcpy(w, in, sizeof w);
-	uint32_t s = tawc_seq_write_begin(&g_action_seq);
-	tawc_seq_write_end(&g_action_seq, s, g_action, w, ACTION_WORDS);
+	uint32_t s = tawc_seq_write_begin(&g_action_lock);
+	tawc_seq_write_end(&g_action_lock, s, w);
 }
 
 void tawc_sigshadow_reset(void)

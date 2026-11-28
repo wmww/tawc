@@ -16,6 +16,7 @@
 #include "identity.h"
 #include "io.h"
 #include "raw_sys.h"
+#include "seqlock.h"
 #include "syscalls_control.h"
 #include "exec_handler.h"
 #include "syscalls_fs.h"
@@ -99,6 +100,7 @@ tawcroot_handler_fn tawcroot_dispatch_get(int nr)
 
 void tawcroot_dispatch_init(void)
 {
+	tawc_seq_init();
 	tawcroot_identity_register();
 	tawcroot_fs_register();
 	tawcroot_fd_register();
