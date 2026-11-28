@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <sys/inotify.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <unistd.h>
 
 #include "hosted.h"
@@ -95,6 +96,26 @@ rescue_test(rescue_inotify_watch_unreadable_file)
 	th_teardown(&v);
 }
 
+/* A device node in an unwritable app-owned dir: the placeholder's
+ * EACCES must reach the rescue, not be swallowed into a fake success
+ * with nothing created. */
+rescue_test(rescue_mknod_placeholder_unwritable_dir)
+{
+	th_view v;
+	th_setup(&v, "rescue-mknod");
+	test_true(rh_mkdir_p(hp(&v, "/run/ro"), 0755));
+	test_int_eq(chmod(hp(&v, "/run/ro"), 0555), 0);
+	test_int_eq(th_sys(TAWC_SYS_mknodat, AT_FDCWD, "/run/ro/null",
+			   S_IFCHR | 0666, makedev(1, 3), 0, 0), 0);
+	struct stat st;
+	test_int_eq(lstat(hp(&v, "/run/ro/null"), &st), 0);
+	test_true(S_ISREG(st.st_mode));
+	test_int_eq(stat(hp(&v, "/run/ro"), &st), 0);
+	test_int_eq((long)(st.st_mode & 07777), 0555);
+	chmod(hp(&v, "/run/ro"), 0755);
+	th_teardown(&v);
+}
+
 register_dynamic_tests
 {
 	if (geteuid() == 0) return;
@@ -103,5 +124,6 @@ register_dynamic_tests
 	REG(rescue_two_nested_unsearchable_dirs);
 	REG(rescue_slots_are_returned);
 	REG(rescue_inotify_watch_unreadable_file);
+	REG(rescue_mknod_placeholder_unwritable_dir);
 #undef REG
 }

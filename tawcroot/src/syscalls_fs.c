@@ -625,11 +625,31 @@ static long handle_mkdirat(const tawcroot_syscall_args *args, ucontext_t *uc)
 			args->c, 0, 0, 0);
 }
 
+/* An app-owned parent of suffix `p` under `fd`: a DAC denial there is
+ * the rescue's to lift (rescue.h). */
+static int parent_app_owned(struct tawcroot_path_scratch *scratch, int fd,
+			    const char *p)
+{
+	char *parent = scratch->buf[2];
+	if (tawc_str_copy(parent, TAWCROOT_PATH_SCRATCH_SIZE, p) < 0) return 0;
+	char *slash = 0;
+	for (char *q = parent; *q; q++)
+		if (*q == '/') slash = q;
+	if (slash) *slash = 0;
+	struct stat st;
+	long uid = tawc_getuid();
+	return uid >= 0 &&
+	       TAWC_RAW(TAWC_SYS_fstatat, fd, (long)(slash ? parent : "."),
+			(long)&st, 0, 0, 0) == 0 &&
+	       (long)st.st_uid == uid;
+}
+
 /* Device nodes need CAP_MKNOD, which apps never have; a refused one
  * under fake root becomes an empty regular file (proot's fake_id0), so
  * postinst/debootstrap /dev population proceeds and use fails later. A
- * refused placeholder too (a host-/dev bind) is swallowed. Known
- * limit: overlay whiteouts (char 0:0) become plain files. */
+ * refused placeholder too (a host-/dev bind) is swallowed, except an
+ * EACCES in an app-owned dir, which goes to the rescue. Known limit:
+ * overlay whiteouts (char 0:0) become plain files. */
 static long handle_mknodat(const tawcroot_syscall_args *args, ucontext_t *uc)
 {
 	(void)uc;
@@ -652,6 +672,8 @@ static long handle_mknodat(const tawcroot_syscall_args *args, ucontext_t *uc)
 	long fd = TAWC_RAW(TAWC_SYS_openat, t.fd, (long)p,
 			   O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC,
 			   mode & 07777, 0, 0);
+	if (fd == TAWC_EACCES && parent_app_owned(scratch, t.fd, p))
+		return fd;
 	if (fd < 0) return fake_root_swallow(fd);
 	tawc_close((int)fd);
 	return 0;
