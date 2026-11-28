@@ -19,10 +19,9 @@
 #include "tawc_string.h"
 #include "tawc_uapi.h"
 
-/* Path xattr calls have no *at form: route through
- * /proc/self/fd/<fd>/<suffix>. "/." for a root keeps l*xattr on the
- * directory, not on the magic link; an emulated NOFOLLOW leaf targets
- * the object (a dangling one keeps acting on the name). */
+/* Path xattr calls have no *at form (tawcroot_fs_proc_path). An
+ * emulated NOFOLLOW leaf targets the object; a dangling one keeps
+ * acting on the name. */
 static const struct {
 	int nr, nofollow, write;
 } path_xattrs[] = {
@@ -32,14 +31,14 @@ static const struct {
 	{ TAWC_SYS_removexattr,  0, 1 }, { TAWC_SYS_lremovexattr, 1, 1 },
 };
 
-static long xattr_at(const tawcroot_syscall_args *args, char *host,
-		     int fd, const char *suffix)
+static long xattr_at(const tawcroot_syscall_args *args,
+		     struct tawcroot_path_scratch *scratch, int fd,
+		     const char *suffix)
 {
-	long bp = tawc_proc_fd_path(host, TAWCROOT_PATH_SCRATCH_SIZE, fd,
-				    suffix);
-	if (bp < 0) return bp;
-	return TAWC_RAW(args->nr, (long)host, args->b, args->c, args->d,
-			args->e, 0);
+	long e = tawcroot_fs_proc_path(scratch, fd, suffix);
+	if (e) return e;
+	return TAWC_RAW(args->nr, (long)scratch->buf[2], args->b, args->c,
+			args->d, args->e, 0);
 }
 
 static long handle_path_xattr(const tawcroot_syscall_args *args,
@@ -57,13 +56,12 @@ static long handle_path_xattr(const tawcroot_syscall_args *args,
 		path_xattrs[i].write ? TAWCROOT_PATH_INTENT_WRITE
 				     : TAWCROOT_PATH_INTENT_READ, &t);
 	if (e) return e;
-	char *host = scratch->buf[2];
 	char tok[TAWCROOT_LINK_TOKEN_MAX];
 	if (nofollow && tawcroot_fs_emulated_leaf(&t, tok)) {
-		long rv = xattr_at(args, host, tawcroot_store_link_fd, tok);
+		long rv = xattr_at(args, scratch, tawcroot_store_link_fd, tok);
 		if (rv != TAWC_ENOENT) return rv;
 	}
-	return xattr_at(args, host, t.fd, t.is_root ? "." : t.path);
+	return xattr_at(args, scratch, t.fd, tawcroot_fs_arg(&t));
 }
 
 /* fd xattr writers are trapped only for the RO-bind check: an fd opened

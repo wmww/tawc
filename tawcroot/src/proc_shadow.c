@@ -553,14 +553,17 @@ static long open_proc_maps_shadow(void)
 }
 
 /* /proc/sys/kernel/overflow{uid,gid}: the kernel default "65534\n".
- * The memfd name tells the two apart in fd readlinks. */
+ * SELinux denies the real files; bwrap reads both before unshare and
+ * must get far enough to fail the way glycin's sandbox autodetect
+ * recognizes. The memfd name tells the two apart in fd readlinks. */
 static long open_proc_overflow_id_shadow(const char *memfd_name)
 {
 	return memfd_from_bytes(memfd_name, "65534\n", 6);
 }
 
 /* /proc/bus/pci/devices: empty, the "no PCI devices" state libpci
- * handles (the real file's EACCES makes it exit(1); see handle_openat). */
+ * handles. The real file's EACCES makes libpci exit(1), killing
+ * Firefox's glxtest probe (notes/firefox.md "libpci probe"). */
 static long open_proc_bus_pci_devices_shadow(void)
 {
 	return tawc_memfd_create("tawcroot-pci-devices",

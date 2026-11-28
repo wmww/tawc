@@ -1,7 +1,5 @@
-/* Path plumbing shared by the fs handler files (syscalls_fs.c,
- * syscalls_stat.c, syscalls_link.c, syscalls_xattr.c,
- * syscalls_fs_legacy.c). Defined in syscalls_fs.c; not for use outside
- * the fs handlers. */
+/* Path plumbing shared by the fs handler files, defined in
+ * syscalls_fs.c. */
 
 #pragma once
 
@@ -17,10 +15,8 @@
 struct fs_path {
 	int         fd;
 	int         is_root;
-	int         ro;    /* result.ro mirror — fidelity only (statfs,
-	                    * linkat src), never enforcement. 0 on the
-	                    * dirfd-passthrough branch (outside-view fds
-	                    * aren't ours to police). */
+	int         ro;    /* in an RO part of the view; fidelity only
+	                    * (statfs, linkat src), never enforcement */
 	const char *path;
 };
 
@@ -33,7 +29,7 @@ static inline const char *tawcroot_fs_arg(const struct fs_path *t)
 
 /* Fetch `guest_path` into scratch->buf[slot], then translate. Uses
  * slots `slot` and `slot + 1`; `out->path` points into `slot + 1`.
- * Honours a non-AT_FDCWD dirfd for relative paths. 0 / -errno. */
+ * NULL is EFAULT. 0 / -errno. */
 long tawcroot_fs_translate_at(struct tawcroot_path_scratch *scratch, int slot,
 			      int dirfd, const char *guest_path,
 			      tawcroot_path_mode mode,
@@ -44,6 +40,12 @@ long tawcroot_fs_translate_local(struct tawcroot_path_scratch *scratch,
 				 int slot, int dirfd, tawcroot_path_mode mode,
 				 tawcroot_path_intent intent,
 				 struct fs_path *out);
+
+/* "/proc/self/fd/<fd>/<suffix>" into scratch->buf[2], for the calls
+ * with no *at form (pass tawcroot_fs_arg: "/." keeps l*xattr and
+ * IN_DONT_FOLLOW on the directory, not the magic link). 0 / -errno. */
+long tawcroot_fs_proc_path(struct tawcroot_path_scratch *scratch, int fd,
+			   const char *suffix);
 
 /* Fetch the guest path once into scratch->buf[slot] for a handler that
  * classifies intercepts before translating. Returns 0 / -errno. */
@@ -68,7 +70,7 @@ int tawcroot_fs_proc_shadow_classify_at(struct tawcroot_path_scratch *scratch,
 					int dirfd, const char *path);
 
 /* 1 iff `fd`'s kernel-side path lies in an RO part of the view (the
- * fd-based metadata-write check; see syscalls_fs.c). */
+ * fd metadata-write check). */
 int tawcroot_fs_fd_in_ro_bind(int fd, int opath_passes);
 
 /* 1 and `tok` filled when `t`'s leaf is an emulated hardlink name (a
