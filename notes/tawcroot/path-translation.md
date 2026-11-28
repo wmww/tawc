@@ -43,6 +43,17 @@ reserved (`include/fdtab.h`) so the guest can't close or reuse them.
   and any other lift failure on an in-view dirfd fails closed. The lift
   follows the dirfd's *current* path, so a renamed-away dirfd diverges
   from inode resolution (same trade as proot).
+- A dirfd too deep for `/proc` to name (host path ≥ 4095 bytes; fts
+  walkers such as `rm -rf`, `find`, `cp -r` past PATH_MAX): its view
+  owner comes from the nearest ancestor `/proc` can name, probed with
+  `../` × 1, 2, 4, … (`tawcroot_fd_deep_owner`), and is trusted only
+  when that ancestor is longer than every view prefix plus a bind dst,
+  so nothing of the view starts at or below it. The path then passes
+  to the kernel off the dirfd if it climbs no higher than that ancestor
+  and has no symlink component the kernel would follow (one readlinkat
+  per such component; racy against a guest swapping a link in). Write
+  intents into an RO owner are `-EROFS`; anything else is
+  `-ENAMETOOLONG` (`hosted_deep_dirfd_relative_ops`).
 - An empty path is `-ENOENT`; `AT_EMPTY_PATH` callers are handled by
   the handler before translation (one-byte peek, so glibc's
   `fstatat(fd, "", AT_EMPTY_PATH)` with a non-NULL `""` stats the fd,

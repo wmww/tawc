@@ -148,6 +148,16 @@ long tawcroot_host_path_to_guest_abs(const char *host, size_t n,
 long tawcroot_fd_to_guest_abs(int fd, char *out, size_t out_cap);
 long tawcroot_cwd_to_guest_abs(char *out, size_t out_cap);
 
+/* Where `fd` lies when its host path is too long for /proc (the
+ * ENAMETOOLONG of tawcroot_fd_to_guest_abs): the owner of its nearest
+ * probed ancestor /proc can name, which is the fd's own once that
+ * ancestor is longer than the rootfs path and every bind src, plus a
+ * bind dst's length (so no view root or bind dst lies at or below it).
+ * Returns that ancestor's level k > 0 (`..` may climb k levels and stay
+ * in the same part; *ro: it is RO), -ENOENT outside the view,
+ * -ENAMETOOLONG when undecidable. */
+long tawcroot_fd_deep_owner(int fd, int *ro);
+
 /* True iff `host[0..n)` lies, by the same longest-prefix match, in a
  * read-only part of the view: an RO bind src, or the rootfs while
  * tawcroot_root_ro is set. Outside-view paths are 0. Stateless ground

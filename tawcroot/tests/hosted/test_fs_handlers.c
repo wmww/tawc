@@ -4,6 +4,7 @@
 
 #include <cleat/test.h>
 
+#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
@@ -655,6 +656,104 @@ test(hosted_dirfd_lift_failure_fails_closed)
 	tawcroot_test_raw_hook = NULL;
 	test_int_eq(close((int)dfd), 0);
 
+	th_teardown(&v);
+}
+
+/* An fd chain under `base` (host) whose host path outgrows /proc's
+ * readlink: what fts holds deep in a tree. */
+static int deep_dirfd(TestCtx *test_ctx, const char *base)
+{
+	char name[64];
+	memset(name, 'd', sizeof name - 1);
+	name[sizeof name - 1] = 0;
+	int fd = open(base, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	test_true(fd >= 0);
+	for (int i = 0; i < 80; i++) {
+		test_int_eq(mkdirat(fd, name, 0755), 0);
+		int nfd = openat(fd, name, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+		test_true(nfd >= 0);
+		close(fd);
+		fd = nfd;
+	}
+	char lnk[64], buf[16];
+	snprintf(lnk, sizeof lnk, "/proc/self/fd/%d", fd);
+	test_int_eq(readlink(lnk, buf, sizeof buf), -1);
+	test_int_eq(errno, ENAMETOOLONG);
+	return fd;
+}
+
+/* Undo deep_dirfd: nftw can't reach that deep. */
+static void deep_rmchain(const char *base)
+{
+	char name[64];
+	memset(name, 'd', sizeof name - 1);
+	name[sizeof name - 1] = 0;
+	int fds[81];
+	fds[0] = open(base, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	int n = 0;
+	while (n < 80 && fds[n] >= 0) {
+		fds[n + 1] = openat(fds[n], name, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+		if (fds[n + 1] < 0) break;
+		n++;
+	}
+	for (int i = n; i > 0; i--) {
+		close(fds[i]);
+		(void)unlinkat(fds[i - 1], name, AT_REMOVEDIR);
+	}
+	if (fds[0] >= 0) close(fds[0]);
+}
+
+/* Deep dirfds keep working for what fts does (single names, `..`),
+ * without letting `..` or a symlink walk out, and RO binds hold. */
+test(hosted_deep_dirfd_relative_ops)
+{
+	th_view v;
+	th_setup(&v, "fs-deep");
+	int dfd = deep_dirfd(test_ctx, v.root);
+	struct stat st;
+
+	long fd = th_sys(TAWC_SYS_openat, dfd, "f", O_CREAT | O_WRONLY, 0644,
+			 0, 0);
+	test_true(fd >= 0);
+	test_int_eq(close((int)fd), 0);
+	test_int_eq(th_sys(TAWC_SYS_fstatat, dfd, "f", &st, 0, 0, 0), 0);
+	test_int_eq(th_sys(TAWC_SYS_mkdirat, dfd, "sub", 0755, 0, 0, 0), 0);
+	test_int_eq(th_sys(TAWC_SYS_fstatat, dfd, "sub/../f", &st, 0, 0, 0), 0);
+	fd = th_sys(TAWC_SYS_openat, dfd, "..", O_RDONLY | O_DIRECTORY, 0, 0, 0);
+	test_true(fd >= 0);
+	test_int_eq(close((int)fd), 0);
+	test_int_eq(th_sys(TAWC_SYS_unlinkat, dfd, "sub", AT_REMOVEDIR, 0, 0, 0),
+		    0);
+	test_int_eq(th_sys(TAWC_SYS_unlinkat, dfd, "f", 0, 0, 0, 0), 0);
+
+	/* A symlink is fine as the untouched leaf, never followed. */
+	test_int_eq(symlinkat("/", dfd, "esc"), 0);
+	test_int_eq(th_sys(TAWC_SYS_fstatat, dfd, "esc", &st,
+			   AT_SYMLINK_NOFOLLOW, 0, 0), 0);
+	test_int_eq(th_sys(TAWC_SYS_fstatat, dfd, "esc", &st, 0, 0, 0),
+		    TAWC_ENAMETOOLONG);
+	test_int_eq(th_sys(TAWC_SYS_openat, dfd, "esc/tmp", O_RDONLY, 0, 0, 0),
+		    TAWC_ENAMETOOLONG);
+	test_int_eq(th_sys(TAWC_SYS_unlinkat, dfd, "esc", 0, 0, 0, 0), 0);
+
+	/* `..` past the vouched-for ancestor: refused. */
+	char ups[600] = {0};
+	for (int i = 0; i < 150; i++) strcat(ups, "../");
+	test_int_eq(th_sys(TAWC_SYS_openat, dfd, ups, O_RDONLY | O_DIRECTORY,
+			   0, 0, 0), TAWC_ENAMETOOLONG);
+	close(dfd);
+	deep_rmchain(v.root);
+
+	/* Under an RO bind: reads pass, writes are EROFS. */
+	const char *ro = th_add_bind_ro(&v, "/ro");
+	dfd = deep_dirfd(test_ctx, ro);
+	test_int_eq(th_sys(TAWC_SYS_fstatat, dfd, ".", &st, 0, 0, 0), 0);
+	test_int_eq(th_sys(TAWC_SYS_mkdirat, dfd, "sub", 0755, 0, 0, 0),
+		    TAWC_EROFS);
+	test_int_eq(th_sys(TAWC_SYS_openat, dfd, "f", O_CREAT | O_WRONLY,
+			   0644, 0, 0), TAWC_EROFS);
+	close(dfd);
+	deep_rmchain(ro);
 	th_teardown(&v);
 }
 

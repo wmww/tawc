@@ -95,6 +95,46 @@ static long translate_abs(const char *abs, tawcroot_path_mode mode,
 	return 0;
 }
 
+/* A dirfd too deep for /proc to name (fts walkers: rm -rf, find, cp -r
+ * past PATH_MAX). With no guest path to fold, the kernel resolves off
+ * the dirfd, but only names that stay in the view: `..` climbing no
+ * further than the level tawcroot_fd_deep_owner vouched for, and no
+ * symlink component it would follow. The check is racy against a guest
+ * swapping a symlink in (not a sandbox: overview.md). 1: pass through
+ * as an out-of-view dirfd; 0 with `*ro` set; -errno. */
+static long deep_dirfd_check(int dirfd, char *rel, tawcroot_path_mode mode,
+			     int *ro)
+{
+	long k = tawcroot_fd_deep_owner(dirfd, ro);
+	if (k == TAWC_ENOENT) return 1;
+	if (k < 0) return TAWC_ENAMETOOLONG;
+	long depth = 0;
+	size_t i = 0;
+	for (;;) {
+		while (rel[i] == '/') i++;
+		if (!rel[i]) return 0;
+		size_t start = i;
+		while (rel[i] && rel[i] != '/') i++;
+		size_t len = i - start;
+		if (len == 1 && rel[start] == '.') continue;
+		if (len == 2 && rel[start] == '.' && rel[start + 1] == '.') {
+			if (--depth < -k) return TAWC_ENAMETOOLONG;
+			continue;
+		}
+		depth++;
+		/* A trailing '/' follows the leaf in every mode. */
+		if (!rel[i] && mode != TAWCROOT_PATH_FOLLOW) return 0;
+		char saved = rel[i];
+		rel[i] = 0;
+		char c;
+		long n = TAWC_RAW(TAWC_SYS_readlinkat, dirfd, (long)rel, (long)&c,
+				  1, 0, 0);
+		rel[i] = saved;
+		if (n >= 0) return TAWC_ENAMETOOLONG;
+		if (n != TAWC_EINVAL) return 0;  /* the kernel reports it */
+	}
+}
+
 /* Relative paths off a real dirfd are lifted to guest-absolute through
  * the dirfd's /proc link and fully translated, so `..` clamps at the
  * view root and in-view absolute symlinks never resolve against the host
@@ -138,7 +178,18 @@ long tawcroot_fs_translate_local(struct tawcroot_path_scratch *scratch,
 		 * win) passes through; any other lift failure on an in-view
 		 * dirfd would let `..` and absolute symlinks reach the host
 		 * root. */
-		if (al != TAWC_ENOENT && al != TAWC_EINVAL) return al;
+		if (al == TAWC_ENAMETOOLONG) {
+			int ro = 0;
+			long de = deep_dirfd_check(dirfd, path_buf, mode, &ro);
+			if (de < 0) return de;
+			int write = intent != TAWCROOT_PATH_INTENT_READ ||
+				    mode == TAWCROOT_PATH_PARENT_CREATE ||
+				    mode == TAWCROOT_PATH_PARENT_REMOVE;
+			if (de == 0 && ro && write) return TAWC_EROFS;
+			out->ro = de == 0 && ro;
+		} else if (al != TAWC_ENOENT && al != TAWC_EINVAL) {
+			return al;
+		}
 	}
 	/* The kernel resolves off the dirfd. An empty path stays empty
 	 * (is_root 0) so the kernel's own empty-path semantics apply. */

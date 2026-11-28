@@ -173,6 +173,42 @@ long tawcroot_fd_to_guest_abs(int fd, char *out, size_t out_cap)
 	return tawcroot_host_path_to_guest_abs(host, (size_t)n, out, out_cap);
 }
 
+long tawcroot_fd_deep_owner(int fd, int *ro)
+{
+	size_t longest = tawcroot_rootfs_host_path_len;
+	for (size_t i = 0; i < tawcroot_n_binds; i++)
+		if (tawcroot_binds[i].active &&
+		    tawcroot_binds[i].src_len > longest)
+			longest = tawcroot_binds[i].src_len;
+
+	TAWCROOT_PATH_SCRATCH_AUTO(scratch);
+	char *dots = scratch->buf[0];
+	char *host = scratch->buf[1];
+	/* "../" x k, doubling: O(log depth) probes. */
+	for (size_t k = 1; 3 * k < TAWCROOT_PATH_SCRATCH_SIZE; k *= 2) {
+		for (size_t i = 0; i < k; i++)
+			memcpy(dots + 3 * i, "../", 3);
+		dots[3 * k - 1] = 0;
+		long up = tawc_openat(fd, dots, O_PATH | O_DIRECTORY | O_CLOEXEC,
+				      0);
+		if (up < 0) return up;
+		long n = tawcroot_proc_fd_to_host_path(
+			(int)up, host, TAWCROOT_PATH_SCRATCH_SIZE);
+		tawc_close((int)up);
+		if (n == TAWC_ENAMETOOLONG) continue;
+		if (n < 0) return n;
+		/* Past every prefix by a bind dst's length, so neither a
+		 * view root nor a bind dst sits at or below this level. */
+		if ((size_t)n < longest + sizeof tawcroot_binds[0].dst)
+			return TAWC_ENAMETOOLONG;
+		const struct tawcroot_bind *b;
+		if (view_match(host, (size_t)n, &b) == 0) return TAWC_ENOENT;
+		*ro = b ? b->read_only : tawcroot_root_ro;
+		return (long)k;
+	}
+	return TAWC_ENAMETOOLONG;
+}
+
 long tawcroot_path_add_bind(const char *src_host, const char *dst_guest,
                             int read_only)
 {
