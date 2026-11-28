@@ -20,15 +20,13 @@ exactly two entries:
   the handler uses it during normal guest exec, so it must stay
   reachable in production.
 
-Testhost-only diagnostic flags live behind `#ifdef TAWCROOT_TESTHOST`
+A testhost-only diagnostic flag lives behind `#ifdef TAWCROOT_TESTHOST`
 in `main.c`:
 
-- `--exec PATH [ARGS...]` — invoke the manual ELF loader directly,
-  no path translation, no handler/filter. Lets integration tests
-  exercise the loader vtable in isolation.
-- `--exec-via-handler PATH [ARGS...]` — drive
+- `--exec-via-handler [--argv0=NAME] PATH [ARGS...]` — drive
   `tawcroot_exec_handler_perform()` end-to-end (memfd write →
-  `/proc/self/exe` re-exec → `--exec-child`). When testhost is the
+  `/proc/self/exe` re-exec → `--exec-child`); a failed exec exits
+  100 + errno. When testhost is the
   re-exec target, its own `--exec-child` dispatch checks whether
   `argv[2]` is a bare integer (loader-child path, production
   semantics) or `--state-fd=<n>` (foundation-smoke path).
@@ -192,7 +190,7 @@ observation. Only `src/arch/*.S` stays freestanding-only.
    dynamically linked binary reaches the loader through PT_INTERP",
    etc. Today's modules: `test_prod_rootfs` / `test_prod_features` /
    `test_prod_fork` / `test_exec_child` / `test_exec_via_handler` /
-   `test_diag_exec`.
+   `test_exec_limits`.
 4. **Differential (`tawcroot/tests/diff/`, future)** — same `<child>`
    programs as layer 3, run under both proot and tawcroot, diff
    stdout/exit. Cheap once layer 3 exists; high signal because

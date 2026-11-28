@@ -18,8 +18,8 @@
  *   - Fixed buffers < 256 bytes are fine on the stack.
  *   - Recursive functions (shebang classification) keep per-level
  *     frames minimal — the cap multiplies by the recursion depth.
- *   - Larger staging areas serialized by a lock go in static storage
- *     (see exec_handler.c's exec_lock-guarded buffers).
+ *   - Larger per-call staging goes in a per-call mmap, not statics
+ *     (see exec_handler.c's struct exec_scratch).
  *
  * Code that provably never runs on a guest stack — supervisor init and
  * the --exec-child bootstrap before the loader jump, which run on

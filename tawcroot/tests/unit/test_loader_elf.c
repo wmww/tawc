@@ -20,6 +20,7 @@
 #include <string.h>
 #include <stdio.h>
 
+#include "errno_neg.h"
 #include "loader_elf.h"
 
 /* Build a syntactically valid ELF header in `buf`. Caller can mutate
@@ -363,24 +364,28 @@ test(phdrs_alignment_mismatch_rejected)
 	test_int_eq(tawc_loader_parse_phdrs(ph, sizeof ph, 4096, &img), -22);
 }
 
-test(phdrs_p_align_too_small_rejected)
+/* The kernel ignores p_align except for ET_DYN placement: any value
+ * loads, and max_align is the largest power of two (at least a page). */
+test(phdrs_p_align_only_sets_max_align)
 {
-	tawc_elf64_phdr ph[1];
-	mk_load(&ph[0], 0x1000, 0x500, 0x500, 0x1000, 0x4);
-	ph[0].p_align = 0x800; /* < page_size */
-	struct tawc_loader_image img;
-	mk_img_phnum(&img, 1);
-	test_int_eq(tawc_loader_parse_phdrs(ph, sizeof ph, 4096, &img), -22);
-}
-
-test(phdrs_p_align_not_pow2_rejected)
-{
-	tawc_elf64_phdr ph[1];
-	mk_load(&ph[0], 0x1000, 0x500, 0x500, 0x1000, 0x4);
-	ph[0].p_align = 0x3000;
-	struct tawc_loader_image img;
-	mk_img_phnum(&img, 1);
-	test_int_eq(tawc_loader_parse_phdrs(ph, sizeof ph, 4096, &img), -22);
+	static const struct { uint64_t a[2], want; } cases[] = {
+		{ { 0, 1 }, 4096 },
+		{ { 0x800, 0x3000 }, 4096 },
+		{ { 0x200000, 0x1000 }, 0x200000 },
+		{ { 0x10000, 0x30000 }, 0x10000 },
+	};
+	for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+		tawc_elf64_phdr ph[2];
+		mk_load(&ph[0], 0x0000, 0x500, 0x500, 0x0000, 0x4);
+		mk_load(&ph[1], 0x2000, 0x500, 0x500, 0x1000, 0x4);
+		ph[0].p_align = cases[i].a[0];
+		ph[1].p_align = cases[i].a[1];
+		struct tawc_loader_image img;
+		mk_img_phnum(&img, 2);
+		img.e_type = TAWC_ET_DYN;
+		test_int_eq(tawc_loader_parse_phdrs(ph, sizeof ph, 4096, &img), 0);
+		test_true(img.max_align == cases[i].want);
+	}
 }
 
 test(phdrs_overlapping_loads_rejected)
@@ -594,4 +599,62 @@ test(seg_layout_pure_bss_unaligned_vaddr_maps_no_file_bytes)
 	test_int_eq((int)(seg.bss_anon_hi), 0x407000);
 	/* No partial-page memset slice either (nothing file-backed). */
 	test_true(seg.bss_partial_hi <= seg.bss_partial_lo);
+}
+
+/* "#!" parsing against fs/binfmt_script.c. `n` 0 = strlen(in); bytes
+ * past `n` read as zero, like the kernel's short-file buffer. */
+test(shebang_parse_matches_binfmt_script)
+{
+	static char long_arg[400], long_interp[400], edge_interp[400];
+	static char want_arg[300], want_edge[300];
+	snprintf(long_arg, sizeof long_arg, "#!/bin/sh %0290d\n", 0);
+	memset(want_arg, '0', 245);
+	snprintf(long_interp, sizeof long_interp, "#!/%0297d\n", 0);
+	/* Interpreter fills bytes 2..254, its terminator is byte 255. */
+	memset(edge_interp, 'x', 300);
+	memcpy(edge_interp, "#!/", 3);
+	edge_interp[255] = ' ';
+	edge_interp[300] = 0;
+	memset(want_edge, 'x', 253);
+	want_edge[0] = '/';
+
+	static const struct {
+		const char *in;
+		size_t      n;
+		long        rc;
+		const char *interp, *arg;
+	} cases[] = {
+		{ "#!/bin/sh\n", 0, 0, "/bin/sh", NULL },
+		{ "#!/bin/sh", 0, 0, "/bin/sh", NULL },
+		{ "#! /bin/sh -e  \t\n", 0, 0, "/bin/sh", "-e" },
+		{ "#!\t/x a b c\nrest", 0, 0, "/x", "a b c" },
+		{ "#!/a\tb\n", 0, 0, "/a", "b" },
+		{ "#!/bin/sh\r\n", 0, 0, "/bin/sh\r", NULL },
+		/* EOF ends the line, and the zero padding stops the trim. */
+		{ "#!/bin/sh -x  ", 0, 0, "/bin/sh", "-x  " },
+		{ "#!/bin/sh\0junk -e\n", 18, 0, "/bin/sh", NULL },
+		{ "#!/bin/sh -e\0x y\n", 17, 0, "/bin/sh", "-e" },
+		{ "#!\n", 0, TAWC_ENOEXEC, NULL, NULL },
+		{ "#!   \t\n", 0, TAWC_ENOEXEC, NULL, NULL },
+		/* Without a newline the zero padding is the "interpreter":
+		 * "" (the kernel then fails the open with ENOENT). */
+		{ "#!", 0, 0, "", NULL },
+		{ "#!     ", 0, 0, "", NULL },
+		{ long_arg, 0, 0, "/bin/sh", want_arg },
+		{ long_interp, 0, TAWC_ENOEXEC, NULL, NULL },
+		{ edge_interp, 0, 0, want_edge, NULL },
+	};
+	for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+		char buf[TAWC_SHEBANG_BUF];
+		size_t n = cases[i].n ? cases[i].n : strlen(cases[i].in);
+		if (n > sizeof buf) n = sizeof buf;
+		memcpy(buf, cases[i].in, n);
+		const char *interp = NULL, *arg = (const char *)1;
+		long rc = tawc_shebang_parse(buf, n, &interp, &arg);
+		test_int_eq(rc, cases[i].rc);
+		if (rc) continue;
+		test_str_eq(interp, cases[i].interp);
+		if (cases[i].arg) test_str_eq(arg, cases[i].arg);
+		else test_true(arg == NULL);
+	}
 }

@@ -6,26 +6,20 @@
  * Production CLI (must stay tight — anything reachable here is a
  * supported surface):
  *   tawcroot [-s] -r ROOTFS [-b SRC:DST[:ro]]... -- CMD [ARGS...]
- *     The "real" production mode (phase 2d). Opens the rootfs, builds
- *     the bind table, installs handler+filter, and manual-loads CMD
- *     from inside the rootfs view (path translation in effect). `-s`
- *     starts a new session first (see prod_main).
+ *     Opens the rootfs, builds the bind table, installs handler and
+ *     filter, then execs CMD inside the view like a guest execve. An
+ *     unrunnable CMD exits 127 (not found) / 126. `-s` starts a new
+ *     session first.
  *   tawcroot --exec-child <fd>
- *     Re-entry from the SIGSYS execve handler dance. Reads exec_state
- *     from the inherited memfd and resumes through the loader. Not
- *     test-scaffolding — the handler in exec_handler.c re-execs into
- *     this branch as part of normal operation.
+ *     The re-exec target of every guest execve (exec_handler.c):
+ *     loads the guest described by the exec_state memfd <fd>.
  *
  * Testhost-only diagnostic argv (gated behind TAWCROOT_TESTHOST so
- * production never exposes them):
- *   tawcroot-testhost --exec PATH [ARGS...]
- *     Loader-only diagnostic — host-fs paths, no translation, no
- *     handler/filter. Lets integration tests exercise manual-load in
- *     isolation.
- *   tawcroot-testhost --exec-via-handler PATH [ARGS...]
- *     Diagnostic for the SIGSYS-handler-side execve interception
- *     (writes a memfd and re-execs ourselves into --exec-child). No
- *     real seccomp trap; the handler function is called directly.
+ * production never exposes it):
+ *   tawcroot-testhost --exec-via-handler [--argv0=NAME] PATH [ARGS...]
+ *     The guest-execve path (exec_state memfd, re-exec into
+ *     --exec-child) called directly, without a seccomp trap. A failed
+ *     exec exits 100 + errno.
  *
  * The cleat test runner (`build/tawcroot-host/tests`) execs
  * `tawcroot-testhost` for these and for handler-layer smoke. See
@@ -39,6 +33,7 @@
 
 #include "tawcroot.h"
 #include "dispatch.h"
+#include "errno_neg.h"
 #include "exec_handler.h"
 #include "filter.h"
 #include "io.h"
@@ -58,65 +53,13 @@ TAWCROOT_FRAME_CAP_EXEMPT
 int tawcroot_testhost_main(int argc, char **argv);
 #endif
 
-/* Bind a freshly-forked top-level tawcroot to its launcher: SIGKILL
- * us when the launcher dies, exit cleanly if we're already orphaned
- * to init (catches the fork→prctl race where the launcher died
- * BEFORE we could install PDEATHSIG, so no signal got queued).
- *
- * **Only correct for top-level entries** — NOT for the `--exec-child`
- * re-exec spawned by our SIGSYS execve handler. The `--exec-child`
- * path runs in the middle of gpgme's posix_spawn flow:
- *
- *   pacman ─fork→ intermediate ─fork→ grand-child ─execve→ gpg
- *                                     ↑ SIGSYS → tawcroot --exec-child
- *
- * where `intermediate` does `_exit(0)` immediately to reparent the
- * grand-child to init (gpgme's standard double-fork-prevent-zombies
- * trick). Two failure modes if we run the top-level binding here:
- *
- *  1. `getppid() == 1`-then-exit: gpgme's reparent makes this state
- *     deliberate, not an orphan-leak. Killing the worker means every
- *     gpgconf/gpg invocation dies during pacman keyring init →
- *     "GPGME error: Invalid crypto engine" → "missing required
- *     signature" on every Arch package. (Surfaced in commit d48faf8.)
- *
- *  2. PDEATHSIG=SIGKILL: PDEATHSIG fires from `forget_original_parent`
- *     during the parent's own `do_exit` (kernel/exit.c), not at the
- *     later waitpid-reap. So the race is between *intermediate's*
- *     `_exit(0)` (the trigger) and the *grand-child's* prctl (the
- *     arm). If TRIGGER wins (usual case — intermediate exits much
- *     faster than the grand-child's exec_handler→memfd→execveat→
- *     supervisor→loader bootstrap), pdeath_signal is still 0 at the
- *     moment forget_original_parent walks, no signal queued, the
- *     later prctl is bound to init (which never exits) and is a
- *     harmless no-op. If ARM wins (rare — the bootstrap raced ahead
- *     of the kernel's exit-side work for `intermediate`), SIGKILL
- *     gets queued and the grand-child dies mid-startup. gpg dies
- *     before writing GOODSIG to its status pipe; gpgme reports
- *     `verify_result->signatures == NULL`; libalpm reports "missing
- *     required signature". A 10 ms nanosleep workaround widened the
- *     bootstrap delay so TRIGGER won more reliably — symptom
- *     mitigation, not root-cause fix. The actual fix is to not arm
- *     PDEATHSIG on this entry shape.
- *
- * Cleanup story for `--exec-child` workers without their own
- * PDEATHSIG: the production caller is the in-app exec broker (see
- * notes/exec-broker.md). When the broker disconnects, the broker's
- * `/proc` BFS walks descendants by `PPid` and SIGKILLs them — but
- * that only catches workers whose ppid still chains back to the
- * broker. Workers reparented to init via the gpgme dance escape that
- * BFS. The actual whole-tree safety net is Android's `am force-stop`
- * (or app death), which SIGKILLs every process under the app's UID
- * regardless of parent. Both the broker's BFS and the per-process
- * PDEATHSIG were always supplementary to that UID-wide kill; the
- * old PDEATHSIG-on-`--exec-child` was already a no-op for the gpgme
- * case (parent was init by the time prctl ran), so dropping it here
- * doesn't regress any path the broker BFS was actually catching.
- *
- * Top-level (ENTRY_PROD) keeps both halves: broker is a stable
- * launcher that doesn't intentionally exit mid-spawn, so PDEATHSIG
- * fires only on real broker death/disconnect — which is what we
- * want. */
+/* Bind the top-level tawcroot to its launcher (the app's exec
+ * broker): SIGKILL us when it dies, and exit if it already died before
+ * PDEATHSIG was armed. Not for --exec-child: gpgme's posix_spawn
+ * double-fork deliberately reparents the worker to init (the orphan
+ * check would kill it), and a PDEATHSIG armed before the intermediate
+ * exits kills it mid-startup ("missing required signature" in pacman).
+ * App death or force-stop still kills every process of the app uid. */
 static void bind_top_level_to_parent(void)
 {
 	(void)tawc_prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0);
@@ -143,53 +86,16 @@ static char **derive_envp(int argc, char **argv)
 	return argv + argc + 1;
 }
 
-/* Walk the kernel-supplied auxv (which lives just past envp's NULL
- * terminator) and forward the values that matter to the guest. The
- * synthesizer omits zero values, so missing entries are fine.
- *
- * Why this exists: leaving AT_HWCAP=0 caused Firefox to abort early in
- * startup on x86_64 (xul-side CPU-feature gating treats HWCAP=0 as
- * "no SSE/AVX" but its hardcoded SIMD code still runs and faults).
- * AT_SYSINFO_EHDR=0 is also expensive — clock_gettime falls back to
- * a trapped syscall on every call instead of a vDSO call.
- *
- * Match the Linux uapi AT_* values we actually thread through; mirrors
- * `include/loader_stack.h`'s TAWC_AT_*. */
+/* The kernel's auxv sits just past envp's NULL terminator. */
 static void capture_host_auxv(int argc, char **argv)
 {
 	char **envp = derive_envp(argc, argv);
 	while (*envp) envp++;
-	uint64_t *aux = (uint64_t *)(envp + 1);
-
-	uint64_t hwcap = 0, hwcap2 = 0, clktck = 0, flags = 0, pagesz = 0;
-	uintptr_t sysinfo_ehdr = 0;
-
-	for (size_t i = 0; aux[i] != 0 /* AT_NULL */; i += 2) {
-		uint64_t t = aux[i];
-		uint64_t v = aux[i + 1];
-		switch (t) {
-			case 6:  pagesz       = v; break;            /* AT_PAGESZ */
-			case 8:  flags        = v; break;            /* AT_FLAGS */
-			case 16: hwcap        = v; break;            /* AT_HWCAP */
-			case 17: clktck       = v; break;            /* AT_CLKTCK */
-			case 26: hwcap2       = v; break;            /* AT_HWCAP2 */
-			case 33: sysinfo_ehdr = (uintptr_t)v; break; /* AT_SYSINFO_EHDR */
-			default: break;
-		}
-	}
-	tawcroot_loader_set_host_auxv(hwcap, hwcap2, sysinfo_ehdr,
-	                              clktck, flags, pagesz);
+	tawcroot_loader_set_host_auxv(envp + 1);
 }
 
-/* Tiny ASCII-decimal parser for `--exec-child <fd>`. Returns the
- * parsed value or -1 on garbage / overflow / leading sign.
- *
- * Rejecting leading `-`/`+` is intentional: the testhost dispatcher
- * disambiguates `--exec-child <bare-int>` (loader child path,
- * production semantics) from `--exec-child --state-fd=<n>` (smoke
- * child) by trying parse_fd on argv[2] and falling through on -1.
- * "--state-fd=..." starts with `-`, so it never parses as a valid
- * fd here. Don't relax this without auditing the testhost dispatch. */
+/* `--exec-child <fd>`: a bare decimal, else -1. Testhost's smoke
+ * child uses `--exec-child --state-fd=<n>`, which must not parse. */
 static long parse_fd(const char *s)
 {
 	if (!s || !*s) return -1;
@@ -207,7 +113,6 @@ static __attribute__((noreturn)) void usage(int code)
 #ifdef TAWCROOT_TESTHOST
 	tawc_io_str("tawcroot-testhost: usage:\n"
 	            "  tawcroot-testhost                         (foundation smoke)\n"
-	            "  tawcroot-testhost --exec PATH [ARGS...]   (loader diagnostic)\n"
 	            "  tawcroot-testhost --exec-via-handler [--argv0=NAME] PATH [ARGS...]\n"
 	            "  tawcroot-testhost --exec-child <fd>       (handler re-exec target)\n"
 	            "  tawcroot-testhost -r ROOTFS [-b SRC:DST[:ro]]...\n");
@@ -257,21 +162,11 @@ long tawcroot_parse_bind_spec(const char *spec, char *src_buf, size_t src_cap,
 	return 0;
 }
 
-/* Set up rootfs/binds/handler/filter for production "real" mode.
- *
- * Init must complete BEFORE the loader runs because the guest will
- * issue path-bearing syscalls that need our handler installed.
- * Most of the bootstrap (rootfs view, binds, handler, signal-mask
- * reset, /proc/self/exe stash) is shared with the
- * --exec-child re-entry and lives in tawcroot_supervisor_init. The
- * pieces still owned by the production path are:
- *   - validating and parsing the CLI (-r, -b)
- *   - PR_SET_NO_NEW_PRIVS (sticky; child inherits via execve)
- *   - the seccomp filter install (one-shot; child inherits)
- *
- * Exit codes for prod-only failures: 80 (path), 84 (bind parse),
- * 86 (no_new_privs), 88 (filter install), 89 (too many traps).
- * Supervisor-internal failures use 90..95 (see supervisor.h). */
+/* The top-level entry's part of the bootstrap: parse -r/-b, run
+ * tawcroot_supervisor_init, then no_new_privs and the seccomp filter
+ * (both carry over execve). Exit codes: 80 (-r not absolute), 84 (bad
+ * -b), 86 (no_new_privs), 88 (filter install), 89 (too many traps);
+ * supervisor.h has 90..95. */
 static void prod_rootfs_init(const char *rootfs,
                              const char *const *bind_specs, size_t n_binds)
 {
@@ -280,10 +175,7 @@ static void prod_rootfs_init(const char *rootfs,
 		tawc_exit_group(80);
 	}
 
-	/* Parse CLI bind specs into parallel src/dst arrays before
-	 * handing off to supervisor_init. The buffers live for the rest
-	 * of tawcroot_main, which outlives every consumer of the bind
-	 * table. */
+	/* Static: the bind table keeps these pointers. */
 	static char          bind_src_buf[TAWCROOT_MAX_BINDS][1024];
 	static char          bind_dst_buf[TAWCROOT_MAX_BINDS][1024];
 	static const char   *bind_src[TAWCROOT_MAX_BINDS];
@@ -305,13 +197,9 @@ static void prod_rootfs_init(const char *rootfs,
 		bind_ro[i]  = (unsigned char)ro;
 	}
 
-	/* Hardlink-emulation store: sibling of the rootfs on the same fs
-	 * (production layout distros/<id>/{rootfs,tawcroot}). Derived only
-	 * here at the top-level entry — --exec-child receives the original
-	 * path via exec_state, because a guest chroot changes the rootfs
-	 * view but never the store. Derivation failure (rootfs directly
-	 * under "/", overlong path) leaves the store off; link falls back
-	 * to the v1 symlink emulation. */
+	/* Hardlink-emulation store: `tawcroot` next to the rootfs
+	 * (distros/<id>/{rootfs,tawcroot}). Off for an overlong path;
+	 * links then fall back to symlink emulation. */
 	static char store_path[4096];
 	const char *store = 0;
 	{
@@ -378,27 +266,11 @@ static void prod_rootfs_init(const char *rootfs,
 }
 #endif  /* !TAWCROOT_TESTHOST */
 
-#if defined(__x86_64__)
-# define HOST_PLATFORM "x86_64"
-#elif defined(__aarch64__)
-# define HOST_PLATFORM "aarch64"
-#else
-# error "unsupported host arch"
-#endif
-
-/* Entry-point classification.
- *
- * tawcroot has several distinct entry shapes that share `_start`. Each
- * has different requirements for setup (e.g. orphan-detect, auxv
- * capture) and different dispatch destinations. We classify once up
- * front so the policy table is in one place — adding a new entry
- * shape means adding one enum value and one switch arm, not auditing
- * every check scattered through main. */
+/* The entry shapes sharing `_start`. */
 enum tawcroot_entry {
 	ENTRY_PROD,             /* production: -r ROOTFS [-b ...] -- CMD     */
 	ENTRY_EXEC_CHILD,       /* --exec-child <fd> (same-process re-exec)  */
 #ifdef TAWCROOT_TESTHOST
-	ENTRY_EXEC,             /* --exec PATH ARGS (loader-only diagnostic) */
 	ENTRY_EXEC_VIA_HANDLER, /* --exec-via-handler PATH ARGS (handler dx) */
 	ENTRY_TESTHOST,         /* smoke driver / phase suites               */
 #endif
@@ -416,13 +288,6 @@ static enum tawcroot_entry classify_entry(int argc, char **argv)
 	}
 
 	if (tawc_streq(argv[1], "--exec-child")) {
-		/* --exec-child has two flavors. Production has only one
-		 * (loader re-exec target, bare-integer fd); testhost adds a
-		 * smoke-child variant (--state-fd=<n> companion arg). The
-		 * disambiguator is: parse argv[2] as a bare integer; if it
-		 * parses, this is the loader path; if not (or argc < 3),
-		 * fall through. parse_fd rejects leading `-`/`+` so
-		 * `--state-fd=...` never accidentally parses. */
 		if (argc >= 3 && parse_fd(argv[2]) >= 0) return ENTRY_EXEC_CHILD;
 #ifdef TAWCROOT_TESTHOST
 		return ENTRY_TESTHOST;
@@ -432,13 +297,9 @@ static enum tawcroot_entry classify_entry(int argc, char **argv)
 	}
 
 #ifdef TAWCROOT_TESTHOST
-	if (tawc_streq(argv[1], "--exec"))             return ENTRY_EXEC;
 	if (tawc_streq(argv[1], "--exec-via-handler")) return ENTRY_EXEC_VIA_HANDLER;
 	return ENTRY_TESTHOST;
 #else
-	/* Anything else is taken as the start of -r/-b/-- parsing.
-	 * prod_main handles malformed flag combinations and emits
-	 * usage(2); we don't pre-validate here. */
 	return ENTRY_PROD;
 #endif
 }
@@ -487,24 +348,17 @@ __attribute__((noreturn)) static void prod_main(int argc, char **argv)
 
 	prod_rootfs_init(rootfs, bind_specs, n_binds);
 
-	/* Phase 2e: stash the guest exe path so /proc/self/exe synthesis
-	 * returns it instead of the kernel's libtawcroot view. Set BEFORE
-	 * the loader jumps; the readlinkat handler reads it from the SIGSYS
-	 * dispatch path. (init_self_host_path runs inside supervisor_init.) */
-	tawcroot_set_guest_exe_path(argv[cmd_start]);
-
-	/* Hand off. The loader internally calls tawcroot_path_translate
-	 * for guest_path and PT_INTERP because tawcroot_rootfs_fd is now
-	 * set; argv[0] from the guest's perspective stays the path it
-	 * asked for (passed unchanged into the synthesized stack). */
-	struct tawc_loader_exec_args ea = {
-		.guest_path = argv[cmd_start],
-		.argc       = argc - cmd_start,
-		.argv       = (const char *const *)(argv + cmd_start),
-		.envp       = (const char *const *)derive_envp(argc, argv),
-		.platform   = HOST_PLATFORM,
-	};
-	tawcroot_loader_exec(&ea);
+	/* CMD runs like any guest execve: same checks, same loader. */
+	long rc = tawcroot_exec_handler_perform(
+		argv[cmd_start], (const char *const *)(argv + cmd_start),
+		(const char *const *)derive_envp(argc, argv));
+	tawc_io_str("tawcroot: cannot exec ");
+	tawc_io_str(argv[cmd_start]);
+	tawc_io_str(": errno ");
+	tawc_io_dec(-rc);
+	tawc_io_str("\n");
+	/* Shell convention: 127 not found, 126 found but not runnable. */
+	tawc_exit_group(rc == TAWC_ENOENT ? 127 : 126);
 }
 #endif
 
@@ -516,9 +370,6 @@ void tawcroot_main(int argc, char **argv)
 
 	enum tawcroot_entry entry = classify_entry(argc, argv);
 
-	/* Top-level binding (PDEATHSIG + orphan-detect) is unsafe on the
-	 * --exec-child re-exec; see bind_top_level_to_parent's docstring
-	 * for the gpgme posix_spawn rationale. */
 	if (entry != ENTRY_EXEC_CHILD) {
 		bind_top_level_to_parent();
 		reset_android_sighup();
@@ -529,26 +380,10 @@ void tawcroot_main(int argc, char **argv)
 			usage(2);
 
 		case ENTRY_EXEC_CHILD:
-			/* --exec-child runs capture_host_auxv on its own re-exec
-			 * path so values are fresh per tawcroot incarnation. */
 			capture_host_auxv(argc, argv);
-			tawcroot_loader_exec_child((int)parse_fd(argv[2]),
-			                           HOST_PLATFORM);
+			tawcroot_loader_exec_child((int)parse_fd(argv[2]));
 
 #ifdef TAWCROOT_TESTHOST
-		case ENTRY_EXEC: {
-			if (argc < 3) usage(2);
-			capture_host_auxv(argc, argv);
-			struct tawc_loader_exec_args ea = {
-				.guest_path = argv[2],
-				.argc       = argc - 2,
-				.argv       = (const char *const *)(argv + 2),
-				.envp       = (const char *const *)derive_envp(argc, argv),
-				.platform   = HOST_PLATFORM,
-			};
-			tawcroot_loader_exec(&ea);
-		}
-
 		case ENTRY_EXEC_VIA_HANDLER: {
 			if (argc < 3) usage(2);
 			capture_host_auxv(argc, argv);
@@ -570,19 +405,11 @@ void tawcroot_main(int argc, char **argv)
 				exec_path,
 				(const char *const *)(argv + pi),
 				(const char *const *)derive_envp(argc, argv));
-			tawc_io_str("tawcroot: --exec-via-handler: handler returned ");
-			tawc_io_dec(rc);
-			tawc_io_str("\n");
-			tawc_exit_group(50);
+			tawc_exit_group(100 + (int)-rc);
 		}
 
 		case ENTRY_TESTHOST: {
-			/* argc==1 (smoke parent) skips capture_host_auxv since the
-			 * smoke driver doesn't go through the loader. argc>=2 means
-			 * we landed here from a fall-through (e.g. --exec-child
-			 * with --state-fd=<n>) and the loader-bearing smoke phases
-			 * may need auxv. */
-			if (argc >= 2) capture_host_auxv(argc, argv);
+			capture_host_auxv(argc, argv);
 			int rc = tawcroot_testhost_main(argc, argv);
 			tawc_exit_group(rc);
 		}
@@ -590,10 +417,7 @@ void tawcroot_main(int argc, char **argv)
 
 		case ENTRY_PROD:
 #ifdef TAWCROOT_TESTHOST
-			/* Unreachable in testhost — classify_entry never returns
-			 * this branch. The switch arm exists only because the
-			 * enum value is shared. */
-			tawc_exit_group(2);
+			tawc_exit_group(2);  /* unreachable */
 #else
 			capture_host_auxv(argc, argv);
 			prod_main(argc, argv);

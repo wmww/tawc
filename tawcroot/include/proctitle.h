@@ -18,15 +18,13 @@
  *     commit() pads the execveat argv with title strings (split at
  *     MAX_ARG_STRLEN) totalling the post-shebang NUL-joined argv
  *     length minus the "--exec-child <fd>" protocol overhead, so the
- *     rewritten cmdline normally has zero trailing slack at any size. Residual NULs remain only when the cmdline is
- *     shorter than the protocol args (nothing left to shrink) or on
- *     the top-level prod entry (region = the full tawcroot CLI);
- *     truncation only under probe/load TOCTOU races.
+ *     rewritten cmdline has no trailing slack. Residual NULs remain
+ *     only when the cmdline is shorter than the protocol args.
  *
  * /proc/<pid>/exe is left alone: PR_SET_MM_EXE_FILE needs
  * CAP_SYS_RESOURCE, and /proc/self/exe must keep naming libtawcroot.so
  * anyway — the exec handler re-execs through it. The guest's own view
- * is already synthesized (path.h guest_exe).
+ * is synthesized (path.h tawcroot_guest_exe_path).
  */
 
 #pragma once
@@ -41,9 +39,7 @@ void tawcroot_proctitle_stash(int argc, char **argv);
 
 /* Set comm + rewrite the stashed arg region. `argv` is the final
  * guest-visible argv (post shebang resolution); `exec_path` the path
- * the guest asked to exec. Call after the synthesized stack is built
- * (the rewrite may clobber the strings argv points at when they live
- * in the initial-stack region — sources are bounced first). */
+ * the guest asked to exec. */
 void tawcroot_proctitle_apply(const char *exec_path,
                               int argc, const char *const *argv);
 

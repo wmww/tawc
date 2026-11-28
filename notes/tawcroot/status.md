@@ -43,10 +43,8 @@ not a to-do list** — live work lives in `issues/` and `plans/`.
    host.** The manual loader (parser, PT_LOAD mapper with BSS partial-
    page zero and anonymous extension, stack synth with full auxv +
    `AT_RANDOM`, per-arch trampoline) is implemented and runs static
-   and dynamic guests through to exit. `tawcroot/tests/integration/test_prod_exec`
-   exercises `/bin/true`, `tawcroot/tests/unit/test_loader_smoke_dynamic`
-   exercises `/bin/ls`, `tawcroot/tests/integration/test_exec_child` and
-   `test_exec_via_handler` round-trip the full memfd handoff. argv,
+   and dynamic guests through to exit. `tawcroot/tests/integration/test_exec_child`
+   and `test_exec_via_handler` round-trip the full memfd handoff. argv,
    envp, and auxv all survive intact (verified in
    `dynamic_argv_check.c`).
 
@@ -408,8 +406,13 @@ covered by unit/hosted/smoke tests.)
   kernel's cross-mount flavor would be `EXDEV`; and
   `open(missing, O_CREAT)` under an RO bind reports `EROFS` even
   when the *parent* is missing (kernel: `ENOENT`).
+- **Exec loader limits.** More than 16 PT_LOADs, a program-header
+  table over 4 KiB, or an ET_EXEC `PT_INTERP` are `ENOEXEC` (the
+  kernel runs them); the guest stack is 8 MiB whatever
+  `RLIMIT_STACK` says; scripts on a `noexec` mount still run (only
+  what the loader maps is checked; the kernel says `EACCES`).
 - **`execveat(AT_SYMLINK_NOFOLLOW)` → `-ENOSYS`.** Honest placeholder
-  in syscalls_exec.c. Nothing we run uses the flag (`fexecve(3)` is
+  in exec_handler.c. Nothing we run uses the flag (`fexecve(3)` is
   AT_EMPTY_PATH), and -ENOSYS is safer than silently following the
   symlink. If a caller ever appears: NOFOLLOW-translate, leaf
   `fstatat`, symlink → -ELOOP, else proceed as the follow case.

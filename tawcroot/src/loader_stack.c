@@ -16,11 +16,28 @@
  * guest thread's stack. */
 TAWCROOT_FRAME_CAP_EXEMPT
 
-#define MAX_AUXV     32       /* generous upper bound on entries we emit */
+/* Entries we emit ourselves, AT_NULL included. */
+#define OWN_AUXV 15
+/* Bound on forwarded host entries (the kernel emits about 25). */
+#define MAX_AUXV 96
 
 /* Round a uintptr_t down to a power-of-two boundary. */
 static inline uintptr_t align_down(uintptr_t v, uintptr_t a)
 { return v & ~(a - 1); }
+
+static int host_auxv_forwarded(uint64_t t)
+{
+	switch (t) {
+	case TAWC_AT_NULL: case TAWC_AT_IGNORE: case TAWC_AT_EXECFD:
+	case TAWC_AT_PHDR: case TAWC_AT_PHENT: case TAWC_AT_PHNUM:
+	case TAWC_AT_BASE: case TAWC_AT_ENTRY:
+	case TAWC_AT_UID: case TAWC_AT_EUID: case TAWC_AT_GID: case TAWC_AT_EGID:
+	case TAWC_AT_PLATFORM: case TAWC_AT_SECURE: case TAWC_AT_BASE_PLATFORM:
+	case TAWC_AT_RANDOM: case TAWC_AT_EXECFN:
+		return 0;
+	}
+	return 1;
+}
 
 size_t tawc_loader_stack_bytes(const struct tawc_loader_stack_input *in)
 {
@@ -31,7 +48,7 @@ size_t tawc_loader_stack_bytes(const struct tawc_loader_stack_input *in)
 	for (int i = 0; in->envp[i]; i++, ptrs++)
 		n += strlen(in->envp[i]) + 1;
 	return n + ptrs * sizeof(uintptr_t) +
-	       MAX_AUXV * sizeof(struct tawc_loader_aux_entry) + 16;
+	       (OWN_AUXV + MAX_AUXV) * sizeof(struct tawc_loader_aux_entry) + 16;
 }
 
 long tawc_loader_build_stack(void *region_low, size_t region_size,
@@ -109,40 +126,34 @@ long tawc_loader_build_stack(void *region_low, size_t region_size,
 	uintptr_t strings_lo = cur;
 
 	/* ---- Step 2: build the auxv entries in a temporary array. ----
-	 * Order doesn't matter to ld.so/glibc except AT_NULL must be
-	 * last. Emit a fixed set: required entries first, optional
-	 * ones (CLKTCK, HWCAP, SYSINFO_EHDR) only if the caller
-	 * provided non-zero values. */
-	struct tawc_loader_aux_entry aux[MAX_AUXV];
+	 * Ours first, then the host's (order doesn't matter to consumers;
+	 * AT_NULL must be last). */
+	struct tawc_loader_aux_entry aux[OWN_AUXV + MAX_AUXV];
 	unsigned na = 0;
 
 	#define AUX(t, v) do { \
-		if (na >= MAX_AUXV - 1) return TAWC_ENOMEM; \
 		aux[na].a_type = (t); aux[na].a_val = (v); na++; \
 	} while (0)
 
 	AUX(TAWC_AT_PHDR,    (uint64_t)in->at_phdr);
 	AUX(TAWC_AT_PHENT,   (uint64_t)in->at_phent);
 	AUX(TAWC_AT_PHNUM,   (uint64_t)in->at_phnum);
-	AUX(TAWC_AT_PAGESZ,  in->at_pagesz ? in->at_pagesz : 4096);
 	AUX(TAWC_AT_BASE,    (uint64_t)in->at_base);
-	AUX(TAWC_AT_FLAGS,   in->at_flags);
 	AUX(TAWC_AT_ENTRY,   (uint64_t)in->at_entry);
-	/* Fake-root identity: every guest sees uid/gid 0 to match the
-	 * `getuid` handler. Without this, glibc startup may differ
-	 * subtly between exec-path and getuid-syscall reads. */
-	AUX(TAWC_AT_UID,     0);
-	AUX(TAWC_AT_EUID,    0);
-	AUX(TAWC_AT_GID,     0);
-	AUX(TAWC_AT_EGID,    0);
+	AUX(TAWC_AT_UID,     in->at_uid);
+	AUX(TAWC_AT_EUID,    in->at_euid);
+	AUX(TAWC_AT_GID,     in->at_gid);
+	AUX(TAWC_AT_EGID,    in->at_egid);
 	AUX(TAWC_AT_SECURE,  0);
 	AUX(TAWC_AT_RANDOM,  (uint64_t)addr_random);
 	AUX(TAWC_AT_PLATFORM,(uint64_t)addr_platform);
 	AUX(TAWC_AT_EXECFN,  (uint64_t)addr_execfn);
-	if (in->at_clktck)        AUX(TAWC_AT_CLKTCK, in->at_clktck);
-	if (in->at_hwcap)         AUX(TAWC_AT_HWCAP,  in->at_hwcap);
-	if (in->at_hwcap2)        AUX(TAWC_AT_HWCAP2, in->at_hwcap2);
-	if (in->at_sysinfo_ehdr)  AUX(TAWC_AT_SYSINFO_EHDR, (uint64_t)in->at_sysinfo_ehdr);
+	for (const struct tawc_loader_aux_entry *h = in->host_auxv;
+	     h && h->a_type != TAWC_AT_NULL; h++) {
+		if (!host_auxv_forwarded(h->a_type)) continue;
+		if (na >= OWN_AUXV - 1 + MAX_AUXV) return TAWC_ENOMEM;
+		AUX(h->a_type, h->a_val);
+	}
 	AUX(TAWC_AT_NULL,    0);
 	#undef AUX
 
@@ -200,30 +211,4 @@ long tawc_loader_build_stack(void *region_low, size_t region_size,
 	out->data_lo = sp;
 	out->data_hi = hi;
 	return 0;
-}
-
-void tawc_loader_walk_stack(uintptr_t sp,
-                            int *out_argc,
-                            char *const **out_argv,
-                            char *const **out_envp,
-                            const struct tawc_loader_aux_entry **out_auxv)
-{
-	uintptr_t w = sp;
-	int argc = (int)*(uint64_t *)w;
-	w += sizeof(uint64_t);
-
-	char *const *argv = (char *const *)w;
-	w += (size_t)(argc + 1) * sizeof(uintptr_t);
-
-	char *const *envp = (char *const *)w;
-	while (*(uint64_t *)w) w += sizeof(uint64_t);
-	w += sizeof(uint64_t);  /* skip NULL */
-
-	const struct tawc_loader_aux_entry *auxv =
-	    (const struct tawc_loader_aux_entry *)w;
-
-	if (out_argc)  *out_argc  = argc;
-	if (out_argv)  *out_argv  = argv;
-	if (out_envp)  *out_envp  = envp;
-	if (out_auxv)  *out_auxv  = auxv;
 }

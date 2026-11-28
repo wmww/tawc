@@ -1,5 +1,5 @@
-/* Exec-limit probe: runs a set of execve experiments around the
- * kernel's argv/envp limits and prints one "name: outcome" line each.
+/* Exec probe: runs a set of execve experiments (argv/envp limits,
+ * state that survives exec) and prints one "name: outcome" line each.
  * The test runs it natively and under tawcroot and requires identical
  * output, so tawcroot is compared against the kernel, not against
  * constants baked into the test.
@@ -8,7 +8,11 @@
  *
  * Exec targets are this binary in a check mode (argv[1] after shebang
  * rewriting): "ok" exits 0; "count N" exits 0 iff argc == N; "cmdline"
- * exits 0 iff /proc/self/cmdline is exactly the NUL-joined argv.
+ * exits 0 iff /proc/self/cmdline is exactly the NUL-joined argv;
+ * "sigmask [sys]" exits 0 iff SIGUSR1+SIGCHLD (+SIGSYS) are blocked
+ * and SIGUSR1 is pending; "arglen ..." (a shebang argument) prints its
+ * length; "auxv" prints the host-forwarded auxv entries; "auxids"
+ * exits 0 iff AT_UID.. match the dropped ids.
  *
  * Outcomes: "ok", "exit N", "signal N", or the execve errno name.
  */
@@ -16,9 +20,12 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/auxv.h>
+#include <sys/syscall.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -27,6 +34,8 @@
 static const char *self;
 static char tmpdir[1024];
 static size_t max_strlen;       /* MAX_ARG_STRLEN incl. NUL */
+static sigset_t pre_block;      /* blocked (and SIGUSR1 raised) pre-exec */
+static int pre_drop_ids;        /* drop to uid/gid 4321 pre-exec */
 
 static size_t budget(rlim_t stack)
 {
@@ -54,6 +63,8 @@ static const char *errname(int e)
 	case EACCES:       return "EACCES";
 	case ENOEXEC:      return "ENOEXEC";
 	case ENOMEM:       return "ENOMEM";
+	case ELOOP:        return "ELOOP";
+	case EBADF:        return "EBADF";
 	}
 	snprintf(buf, sizeof buf, "errno %d", e);
 	return buf;
@@ -72,6 +83,14 @@ static void try_exec(const char *name, const char *path, char **argv,
 		if (stack) setrlimit(RLIMIT_STACK, &rl);
 		struct rlimit al = { as, as };
 		if (as) setrlimit(RLIMIT_AS, &al);
+		/* Only fake root can drop: natively this is skipped as "ok". */
+		if (pre_drop_ids && (setresgid(4321, 4321, 4321) != 0 ||
+		                     setresuid(4321, 4321, 4321) != 0))
+			_exit(0);
+		if (sigismember(&pre_block, SIGUSR1)) {
+			sigprocmask(SIG_BLOCK, &pre_block, NULL);
+			raise(SIGUSR1);
+		}
 		execve(path, argv, envp);
 		int e = errno;
 		(void)!write(pfd[1], &e, sizeof e);
@@ -111,15 +130,112 @@ static char **budget_argv(const char *path, const char *mode, size_t lim,
 	}
 }
 
-static char *write_script(const char *tag, const char *mode)
+static char *write_file(const char *tag, const char *text)
 {
 	char *p = malloc(1200);
 	snprintf(p, 1200, "%s/exec-limits-%d-%s", tmpdir, (int)getpid(), tag);
 	FILE *f = fopen(p, "w");
-	fprintf(f, "#!%s %s\n", self, mode);
+	fputs(text, f);
 	fclose(f);
 	chmod(p, 0755);
 	return p;
+}
+
+static char *write_script(const char *tag, const char *mode)
+{
+	char line[1200];
+	snprintf(line, sizeof line, "#!%s %s\n", self, mode);
+	return write_file(tag, line);
+}
+
+/* "#!" parsing and chain depth, as binfmt_script / exec_binprm do. */
+static void shebang_cases(void)
+{
+	char *noenv[] = { NULL };
+	char *plain[] = { "x", NULL };
+	char line[1200];
+	struct { const char *name, *text; } c[] = {
+		{ "shebang_long_arg", NULL },
+		{ "shebang_long_interp", NULL },
+		{ "shebang_empty", "#!" },
+		{ "shebang_blank_line", "#!  \n" },
+	};
+	snprintf(line, sizeof line, "#!%s arglen %0300d\n", self, 0);
+	c[0].text = line;
+	char interp[400];
+	snprintf(interp, sizeof interp, "#!/%0300d\n", 0);
+	c[1].text = interp;
+	for (size_t i = 0; i < sizeof c / sizeof c[0]; i++) {
+		char *p = write_file(c[i].name, c[i].text);
+		try_exec(c[i].name, p, plain, noenv, 8 << 20, 0);
+		unlink(p);
+	}
+
+	/* s1 -> s2 -> ... -> sN -> self. */
+	for (int n = 5; n <= 6; n++) {
+		char *s[7];
+		for (int k = n; k >= 1; k--) {
+			char tag[16];
+			snprintf(tag, sizeof tag, "chain%d", k);
+			if (k == n) snprintf(line, sizeof line, "#!%s ok\n", self);
+			else snprintf(line, sizeof line, "#!%s\n", s[k + 1]);
+			s[k] = write_file(tag, line);
+		}
+		char name[32];
+		snprintf(name, sizeof name, "shebang_depth_%d", n);
+		try_exec(name, s[1], plain, noenv, 8 << 20, 0);
+		for (int k = 1; k <= n; k++) unlink(s[k]);
+	}
+}
+
+static void try_fexecve(const char *name, int fd)
+{
+	pid_t pid = fork();
+	if (pid == 0) {
+		char *v[] = { "x", "ok", NULL }, *e[] = { NULL };
+		/* fexecve(3), without libc's /proc fallbacks. */
+		syscall(SYS_execveat, fd, "", v, e, AT_EMPTY_PATH);
+		_exit(100 + errno);
+	}
+	int st;
+	waitpid(pid, &st, 0);
+	if (WIFEXITED(st) && WEXITSTATUS(st) >= 100)
+		printf("%s: %s\n", name, errname(WEXITSTATUS(st) - 100));
+	else if (WIFEXITED(st) && WEXITSTATUS(st) == 0)
+		printf("%s: ok\n", name);
+	else
+		printf("%s: status %d\n", name, st);
+	fflush(stdout);
+	close(fd);
+}
+
+static int copy_self(int to)
+{
+	int from = open(self, O_RDONLY);
+	char buf[65536];
+	ssize_t n;
+	while ((n = read(from, buf, sizeof buf)) > 0)
+		if (write(to, buf, (size_t)n) != n) return -1;
+	close(from);
+	return 0;
+}
+
+static void fexecve_cases(void)
+{
+	int m = (int)syscall(SYS_memfd_create, "exec-limits", 0);
+	copy_self(m);
+	try_fexecve("fexecve_memfd", m);
+
+	char p[1200];
+	snprintf(p, sizeof p, "%s/exec-limits-%d-unlinked", tmpdir, (int)getpid());
+	int f = open(p, O_RDWR | O_CREAT | O_TRUNC, 0755);
+	copy_self(f);
+	close(f);
+	f = open(p, O_RDONLY);
+	unlink(p);
+	try_fexecve("fexecve_unlinked", f);
+
+	try_fexecve("fexecve_bad_fd", 999);
 }
 
 static void report(void)
@@ -189,6 +305,7 @@ static void report(void)
 	memcpy(p_ok + 4095 - 4, "nope", 4);
 	try_exec("path_4095", p_ok, plain, noenv, 8 * MiB, 0);
 	try_exec("path_4096", p_big, plain, noenv, 8 * MiB, 0);
+	try_exec("exec_dir", "/", plain, noenv, 8 * MiB, 0);
 
 	/* Bad pointers. */
 	char *bad[] = { "x", (char *)8, NULL };
@@ -204,6 +321,76 @@ static void report(void)
 	if (f) fclose(f);
 	try_exec("small_exec_tight_as", self, plain, noenv, 8 * MiB,
 	         (rlim_t)vm * 1024 + 48 * MiB);
+
+	/* The blocked mask and pending signals survive execve. */
+	sigemptyset(&pre_block);
+	sigaddset(&pre_block, SIGUSR1);
+	sigaddset(&pre_block, SIGCHLD);
+	char *sm[] = { "x", "sigmask", NULL };
+	try_exec("sigmask_kept", self, sm, noenv, 8 * MiB, 0);
+	sigaddset(&pre_block, SIGSYS);
+	char *sms[] = { "x", "sigmask", "sys", NULL };
+	try_exec("sigmask_sigsys_kept", self, sms, noenv, 8 * MiB, 0);
+	sigemptyset(&pre_block);
+
+	shebang_cases();
+
+	/* fexecve of files with no path: a memfd, an unlinked copy. */
+	fexecve_cases();
+
+	/* The guest auxv carries the host's entries and the virtual ids. */
+	char *ax[] = { "x", "auxv", NULL };
+	try_exec("auxv", self, ax, noenv, 8 * MiB, 0);
+	char *ids[] = { "x", "auxids", NULL };
+	pre_drop_ids = 1;
+	try_exec("auxv_ids_after_drop", self, ids, noenv, 8 * MiB, 0);
+	pre_drop_ids = 0;
+}
+
+static int print_auxv(void)
+{
+	static const struct { const char *name; unsigned long t; } a[] = {
+		{ "HWCAP", AT_HWCAP }, { "HWCAP2", AT_HWCAP2 },
+		{ "HWCAP3", 29 }, { "HWCAP4", 30 },
+		{ "PAGESZ", AT_PAGESZ }, { "CLKTCK", AT_CLKTCK },
+		{ "FLAGS", AT_FLAGS }, { "SECURE", AT_SECURE },
+		{ "MINSIGSTKSZ", 51 }, { "RSEQ_FEATURE_SIZE", 27 },
+		{ "RSEQ_ALIGN", 28 },
+	};
+	for (size_t i = 0; i < sizeof a / sizeof a[0]; i++)
+		printf("  %s=%#lx\n", a[i].name, getauxval(a[i].t));
+	const char *plat = (const char *)getauxval(AT_PLATFORM);
+	printf("  PLATFORM=%s vdso=%d\n", plat ? plat : "-",
+	       getauxval(AT_SYSINFO_EHDR) != 0);
+	return 0;
+}
+
+static int check_auxids(void)
+{
+	return getauxval(AT_UID) == getuid() && getauxval(AT_EUID) == geteuid() &&
+	       getauxval(AT_GID) == getgid() && getauxval(AT_EGID) == getegid() &&
+	       getuid() == 4321 && getegid() == 4321 ? 0 : 3;
+}
+
+static int check_sigmask(int argc, char **argv)
+{
+	int sys = argc > 2 && !strcmp(argv[2], "sys");
+	sigset_t cur, pend;
+	sigprocmask(SIG_BLOCK, NULL, &cur);
+	sigpending(&pend);
+	if (!sigismember(&cur, SIGUSR1) || !sigismember(&cur, SIGCHLD)) return 3;
+	if (sigismember(&cur, SIGSYS) != sys) return 4;
+	if (sigismember(&cur, SIGTERM)) return 5;
+	if (!sigismember(&pend, SIGUSR1)) return 6;
+	/* The kernel's view too (/proc never shows the SIGSYS shadow). */
+	FILE *f = fopen("/proc/self/status", "r");
+	char line[256];
+	unsigned long long blk = 0;
+	while (f && fgets(line, sizeof line, f))
+		if (sscanf(line, "SigBlk: %llx", &blk) == 1) break;
+	if (f) fclose(f);
+	unsigned long long want = 1ull << (SIGUSR1 - 1) | 1ull << (SIGCHLD - 1);
+	return (blk & want) == want ? 0 : 7;
 }
 
 static int check_cmdline(int argc, char **argv)
@@ -237,6 +424,13 @@ int main(int argc, char **argv)
 	if (!strcmp(argv[1], "count"))
 		return argc >= 3 && argc == atoi(argv[2]) ? 0 : 3;
 	if (!strcmp(argv[1], "cmdline")) return check_cmdline(argc, argv);
+	if (!strcmp(argv[1], "sigmask")) return check_sigmask(argc, argv);
+	if (!strcmp(argv[1], "auxv")) return print_auxv();
+	if (!strcmp(argv[1], "auxids")) return check_auxids();
+	if (!strncmp(argv[1], "arglen ", 7)) {
+		printf("  arglen %zu\n", strlen(argv[1]));
+		return 0;
+	}
 	if (!strcmp(argv[1], "report") && argc == 4) {
 		self = argv[2];
 		snprintf(tmpdir, sizeof tmpdir, "%s", argv[3]);

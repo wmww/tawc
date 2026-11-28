@@ -97,8 +97,8 @@ PROD_ORDER := main io strings filter filter_build handler dispatch rescue path \
     proc_shadow identity syscalls_fs syscalls_fs_legacy syscalls_link \
     syscalls_stat syscalls_xattr syscalls_fd linkstore dirent_filter \
     syscalls_control chroot shm signal_shadow sigalt syscalls_socket rtnl_emu \
-    usercopy loader_elf loader_map loader_stack loader_io_prod loader_exec \
-    proctitle exec_state exec_handler syscalls_exec supervisor
+    usercopy loader_elf loader_map loader_stack loader_exec \
+    proctitle exec_state exec_handler supervisor
 SRC_C   := $(sort $(wildcard $(T)/src/*.c))
 PROD_C  := $(filter $(SRC_C),$(PROD_ORDER:%=$(T)/src/%.c)) \
            $(filter-out $(PROD_ORDER:%=$(T)/src/%.c),$(SRC_C))

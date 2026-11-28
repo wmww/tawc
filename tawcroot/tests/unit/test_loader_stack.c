@@ -8,9 +8,6 @@
  *   4. Running a host glibc startup-shape check: AT_RANDOM points
  *      at 16 readable bytes, AT_PHDR/PHENT/PHNUM/ENTRY/BASE/EXECFN/
  *      PLATFORM are all present, AT_NULL terminates.
- *
- * The integration test (test_loader_smoke.c, phase 2.4) uses the
- * synth to actually launch a static binary.
  */
 
 #include <cleat/test.h>
@@ -34,6 +31,26 @@ static uint8_t *alloc_region(size_t n)
 	return (p == MAP_FAILED) ? NULL : (uint8_t *)p;
 }
 
+/* Walk a synthesized stack the way a libc _start does. */
+static void tawc_loader_walk_stack(uintptr_t sp, int *out_argc,
+                                   char *const **out_argv,
+                                   char *const **out_envp,
+                                   const struct tawc_loader_aux_entry **out_auxv)
+{
+	uintptr_t w = sp;
+	int argc = (int)*(uint64_t *)w;
+	w += sizeof(uint64_t);
+	char *const *argv = (char *const *)w;
+	w += (size_t)(argc + 1) * sizeof(uintptr_t);
+	char *const *envp = (char *const *)w;
+	while (*(uint64_t *)w) w += sizeof(uint64_t);
+	w += sizeof(uint64_t);
+	if (out_argc) *out_argc = argc;
+	if (out_argv) *out_argv = argv;
+	if (out_envp) *out_envp = envp;
+	if (out_auxv) *out_auxv = (const struct tawc_loader_aux_entry *)w;
+}
+
 /* Find an auxv entry by type. Returns 1 if found, sets *out. */
 static int aux_find(const struct tawc_loader_aux_entry *auxv,
                     uint64_t type, uint64_t *out)
@@ -53,6 +70,26 @@ static const uint8_t fake_random[16] = {
 	0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0,
 };
 
+/* A host auxv: forwarded entries mixed with ones the synth owns. */
+static const struct tawc_loader_aux_entry host_auxv[] = {
+	{ TAWC_AT_SYSINFO_EHDR, 0x7ffff7ffd000ull },
+	{ 51 /* AT_MINSIGSTKSZ */, 3632 },
+	{ TAWC_AT_HWCAP, 0xbfebfbff },
+	{ TAWC_AT_PAGESZ, 4096 },
+	{ TAWC_AT_CLKTCK, 100 },
+	{ TAWC_AT_PHDR, 0x1111 },
+	{ TAWC_AT_UID, 1006 },
+	{ TAWC_AT_SECURE, 1 },
+	{ TAWC_AT_EXECFD, 3 },
+	{ TAWC_AT_FLAGS, 0 },
+	{ TAWC_AT_HWCAP2, 0x2 },
+	{ TAWC_AT_RANDOM, 0x2222 },
+	{ TAWC_AT_EXECFN, 0x3333 },
+	{ TAWC_AT_PLATFORM, 0x4444 },
+	{ 27 /* AT_RSEQ_FEATURE_SIZE */, 28 },
+	{ TAWC_AT_NULL, 0 },
+};
+
 static struct tawc_loader_stack_input make_input(int argc,
                                                  const char *const *argv,
                                                  const char *const *envp)
@@ -69,12 +106,11 @@ static struct tawc_loader_stack_input make_input(int argc,
 		.at_execfn   = "/usr/bin/test-exe",
 		.at_platform = "x86_64",
 		.at_random16 = fake_random,
-		.at_pagesz   = 4096,
-		.at_clktck   = 100,
-		.at_hwcap    = 0xbfebfbff,
-		.at_hwcap2   = 0x2,
-		.at_sysinfo_ehdr = 0x7ffff7ffd000ull,
-		.at_flags    = 0,
+		.at_uid      = 1000,
+		.at_euid     = 1001,
+		.at_gid      = 1002,
+		.at_egid     = 1003,
+		.host_auxv   = host_auxv,
 	};
 	return in;
 }
@@ -170,36 +206,28 @@ test(stack_auxv_required_entries_present)
 	test_true(aux_find(auxv, TAWC_AT_EXECFN, &v));
 	test_true(aux_find(auxv, TAWC_AT_PLATFORM, &v));
 
-	/* Fake-root identity. */
+	/* The virtual identity, never the host's. */
 	test_true(aux_find(auxv, TAWC_AT_UID, &v));
-	test_int_eq((int)v, 0);
+	test_int_eq((int)v, 1000);
 	test_true(aux_find(auxv, TAWC_AT_EUID, &v));
-	test_int_eq((int)v, 0);
+	test_int_eq((int)v, 1001);
 	test_true(aux_find(auxv, TAWC_AT_GID, &v));
-	test_int_eq((int)v, 0);
+	test_int_eq((int)v, 1002);
 	test_true(aux_find(auxv, TAWC_AT_EGID, &v));
-	test_int_eq((int)v, 0);
+	test_int_eq((int)v, 1003);
 	test_true(aux_find(auxv, TAWC_AT_SECURE, &v));
 	test_int_eq((int)v, 0);
-
-	/* Optional entries (set in our input). */
-	test_true(aux_find(auxv, TAWC_AT_HWCAP, &v));
-	test_true(aux_find(auxv, TAWC_AT_HWCAP2, &v));
-	test_true(aux_find(auxv, TAWC_AT_CLKTCK, &v));
-	test_true(aux_find(auxv, TAWC_AT_SYSINFO_EHDR, &v));
 
 	munmap(region, 8 * 1024);
 }
 
-test(stack_auxv_optional_omitted_when_zero)
+/* Every host entry the synth doesn't own is forwarded verbatim, once;
+ * owned ones appear once with our value; EXECFD is dropped. */
+test(stack_auxv_forwards_host_entries)
 {
 	const char *argv[] = { "p", NULL };
 	const char *envp[] = { NULL };
 	struct tawc_loader_stack_input in = make_input(1, argv, envp);
-	in.at_clktck = 0;
-	in.at_hwcap  = 0;
-	in.at_hwcap2 = 0;
-	in.at_sysinfo_ehdr = 0;
 
 	uint8_t *region = alloc_region(8 * 1024);
 	struct tawc_loader_stack_out out;
@@ -208,10 +236,26 @@ test(stack_auxv_optional_omitted_when_zero)
 	const struct tawc_loader_aux_entry *auxv;
 	tawc_loader_walk_stack(out.sp, NULL, NULL, NULL, &auxv);
 
-	test_false(aux_find(auxv, TAWC_AT_CLKTCK, NULL));
-	test_false(aux_find(auxv, TAWC_AT_HWCAP, NULL));
-	test_false(aux_find(auxv, TAWC_AT_HWCAP2, NULL));
-	test_false(aux_find(auxv, TAWC_AT_SYSINFO_EHDR, NULL));
+	static const struct { uint64_t t, v; } fwd[] = {
+		{ TAWC_AT_SYSINFO_EHDR, 0x7ffff7ffd000ull }, { 51, 3632 },
+		{ TAWC_AT_HWCAP, 0xbfebfbff }, { TAWC_AT_PAGESZ, 4096 },
+		{ TAWC_AT_CLKTCK, 100 }, { TAWC_AT_FLAGS, 0 },
+		{ TAWC_AT_HWCAP2, 0x2 }, { 27, 28 },
+		{ TAWC_AT_PHDR, 0x40123456 }, { TAWC_AT_UID, 1000 },
+	};
+	for (size_t i = 0; i < sizeof fwd / sizeof fwd[0]; i++) {
+		int n = 0;
+		uint64_t v = 0;
+		for (const struct tawc_loader_aux_entry *p = auxv;
+		     p->a_type != TAWC_AT_NULL; p++)
+			if (p->a_type == fwd[i].t) { n++; v = p->a_val; }
+		test_int_eq(n, 1);
+		test_true(v == fwd[i].v);
+	}
+	test_false(aux_find(auxv, TAWC_AT_EXECFD, NULL));
+	uint64_t v;
+	test_true(aux_find(auxv, TAWC_AT_RANDOM, &v));
+	test_true(v != 0x2222);
 
 	munmap(region, 8 * 1024);
 }
@@ -354,42 +398,4 @@ test(stack_with_many_args)
 	test_ptr_eq(got_envp[N], NULL);
 
 	munmap(region, 64 * 1024);
-}
-
-test(stack_accepts_100k_args)
-{
-	/* No argc cap: the exec handler admits whatever the kernel's
-	 * budget does, and by the time the loader runs the caller is gone,
-	 * so any cap here kills the exec'd process. (A fixed 1024 once
-	 * killed `rm *` on a big directory.) Size the region the way the
-	 * loader does. */
-	enum { N = 100000 };
-	static const char *argv[N + 1];
-	const char *envp[2] = { "VAR=value", NULL };
-	for (int i = 0; i < N; i++)
-		argv[i] = "a";
-	argv[N] = NULL;
-
-	struct tawc_loader_stack_input in = make_input(N, argv, envp);
-
-	size_t need = tawc_loader_stack_bytes(&in);
-	test_true(need >= (size_t)N * (2 + 8));
-	size_t region_sz = (need + 4095) & ~(size_t)4095;
-	uint8_t *region = alloc_region(region_sz);
-	struct tawc_loader_stack_out out;
-	test_int_eq((int)tawc_loader_build_stack(region, region_sz, &in, &out), 0);
-	test_true(out.data_lo >= (uintptr_t)region);
-
-	int got_argc;
-	char *const *got_argv;
-	char *const *got_envp;
-	tawc_loader_walk_stack(out.sp, &got_argc, &got_argv, &got_envp, NULL);
-	test_int_eq(got_argc, N);
-	test_str_eq(got_argv[0], "a");
-	test_str_eq(got_argv[N - 1], "a");
-	test_ptr_eq(got_argv[N], NULL);
-	test_str_eq(got_envp[0], "VAR=value");
-	test_ptr_eq(got_envp[1], NULL);
-
-	munmap(region, region_sz);
 }

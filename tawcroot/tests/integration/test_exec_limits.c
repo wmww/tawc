@@ -83,8 +83,16 @@ test(exec_limits_match_kernel)
 		"shebang_over_budget: E2BIG",
 		"missing_over_budget: ENOENT",
 		"path_4095: ENOENT", "path_4096: ENAMETOOLONG",
+		"exec_dir: EACCES",
 		"argv_bad_ptr: EFAULT", "argv_bad_array: EFAULT",
 		"small_exec_tight_as: ok",
+		"sigmask_kept: ok", "sigmask_sigsys_kept: ok",
+		"shebang_long_arg: ok", "shebang_long_interp: ENOEXEC",
+		"shebang_empty: EACCES", "shebang_blank_line: ENOEXEC",
+		"shebang_depth_5: ok", "shebang_depth_6: ELOOP",
+		"auxv: ok", "auxv_ids_after_drop: ok",
+		"fexecve_memfd: ok", "fexecve_unlinked: ok",
+		"fexecve_bad_fd: EBADF",
 	};
 	for (size_t i = 0; i < sizeof expect / sizeof expect[0]; i++) {
 		if (!has_line(&native, expect[i]))

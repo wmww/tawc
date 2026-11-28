@@ -37,6 +37,7 @@ static void zero_image_tail(struct tawc_loader_image *img)
 	img->phdr_present  = 0;
 	img->phdr_vaddr    = 0;
 	img->phdr_filesz   = 0;
+	img->max_align     = 0;
 	for (unsigned i = 0; i < TAWC_LOADER_MAX_LOADS; i++) {
 		struct tawc_loader_seg z = { 0 };
 		img->loads[i] = z;
@@ -166,6 +167,7 @@ long tawc_loader_parse_phdrs(const void *phdr_buf, size_t phdr_buf_len,
 
 	const uint8_t *base = (const uint8_t *)phdr_buf;
 	unsigned n_loads = 0;
+	uint64_t max_align = page_size;
 
 	for (uint16_t i = 0; i < img->e_phnum; i++) {
 		const tawc_elf64_phdr *ph =
@@ -186,8 +188,10 @@ long tawc_loader_parse_phdrs(const void *phdr_buf, size_t phdr_buf_len,
 			if (ph->p_vaddr + ph->p_memsz >
 			    (uint64_t)-1 - (page_size - 1))
 				return TAWC_EINVAL;
-			if (!is_pow2(ph->p_align) || ph->p_align < page_size)
-				return TAWC_EINVAL;
+			/* p_align only steers ET_DYN placement, as in the
+			 * kernel; the file offset must still be mappable. */
+			if (is_pow2(ph->p_align) && ph->p_align > max_align)
+				max_align = ph->p_align;
 			if ((ph->p_offset & (page_size - 1)) !=
 			    (ph->p_vaddr  & (page_size - 1)))
 				return TAWC_EINVAL;
@@ -203,8 +207,9 @@ long tawc_loader_parse_phdrs(const void *phdr_buf, size_t phdr_buf_len,
 			break;
 		}
 		case TAWC_PT_INTERP:
-			if (ph->p_filesz == 0 || ph->p_filesz > 4096)
-				return TAWC_EINVAL;
+			/* binfmt_elf: 2..PATH_MAX bytes, NUL included. */
+			if (ph->p_filesz < 2 || ph->p_filesz > 4096)
+				return TAWC_ENOEXEC;
 			img->interp_present = 1;
 			img->interp_offset  = ph->p_offset;
 			img->interp_size    = ph->p_filesz;
@@ -278,5 +283,55 @@ long tawc_loader_parse_phdrs(const void *phdr_buf, size_t phdr_buf_len,
 
 	img->addr_min = lo;
 	img->addr_max = hi;
+	img->max_align = max_align;
+	return 0;
+}
+
+static int spacetab(char c) { return c == ' ' || c == '\t'; }
+
+/* Same scan shape as binfmt_script.c: [first, last] inclusive. */
+static char *next_non_spacetab(char *first, char *last)
+{
+	for (; first <= last; first++)
+		if (!spacetab(*first)) return first;
+	return 0;
+}
+
+static char *next_terminator(char *first, char *last)
+{
+	for (; first <= last; first++)
+		if (spacetab(*first) || !*first) return first;
+	return 0;
+}
+
+long tawc_shebang_parse(char *buf, size_t n, const char **interp,
+                        const char **arg)
+{
+	if (n > TAWC_SHEBANG_BUF) n = TAWC_SHEBANG_BUF;
+	for (size_t i = n; i < TAWC_SHEBANG_BUF; i++) buf[i] = 0;
+
+	char *buf_end = buf + TAWC_SHEBANG_BUF - 1;
+	char *i_end = 0;
+	for (char *p = buf; p <= buf_end; p++)
+		if (*p == '\n') { i_end = p; break; }
+	if (!i_end) {
+		i_end = next_non_spacetab(buf + 2, buf_end);
+		if (!i_end) return TAWC_ENOEXEC;
+		/* No terminator after it: the interpreter may be truncated. */
+		if (!next_terminator(i_end, buf_end)) return TAWC_ENOEXEC;
+		i_end = buf_end;
+	}
+	while (spacetab(i_end[-1])) i_end--;
+
+	char *i_name = next_non_spacetab(buf + 2, i_end);
+	if (!i_name || i_name == i_end) return TAWC_ENOEXEC;
+
+	char *i_arg = 0;
+	char *i_sep = next_terminator(i_name, i_end);
+	if (i_sep && *i_sep) i_arg = next_non_spacetab(i_sep, i_end);
+	*i_end = 0;
+	if (i_arg) *i_sep = 0;
+	*interp = i_name;
+	if (arg) *arg = i_arg;
 	return 0;
 }

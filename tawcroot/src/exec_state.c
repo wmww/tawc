@@ -1,8 +1,5 @@
-/* exec_state writer + reader. See include/exec_state.h.
- *
- * Pure data construction — no syscalls. Can be unit-tested from
- * cleat by feeding any bag of bytes through the round trip.
- */
+/* exec_state writer + reader. See include/exec_state.h. Pure: no
+ * syscalls. */
 
 #include <stddef.h>
 #include <stdint.h>
@@ -22,39 +19,12 @@ static size_t opt_len(const char *s)
 size_t tawcroot_exec_state_extras_bytes(const tawcroot_exec_state_extras *ex)
 {
 	if (!ex) return 0;
-	size_t s = opt_len(ex->rootfs_host) + opt_len(ex->guest_exe) +
-	           opt_len(ex->store_host);
-	for (uint32_t i = 0; i < ex->n_binds; i++) {
-		if (ex->bind_src) s += opt_len(ex->bind_src[i]);
-		if (ex->bind_dst) s += opt_len(ex->bind_dst[i]);
-	}
+	size_t s = opt_len(ex->rootfs_host) + opt_len(ex->store_host);
+	for (uint32_t i = 0; i < ex->n_binds; i++)
+		s += opt_len(ex->bind_src[i]) + opt_len(ex->bind_dst[i]);
 	for (uint32_t i = 0; i < ex->n_shm; i++)
-		if (ex->shm_name) s += opt_len(ex->shm_name[i]);
+		s += opt_len(ex->shm_name[i]);
 	return s;
-}
-
-size_t tawcroot_exec_state_estimate_bytes(const char *path,
-                                          int argc, const char *const *argv,
-                                          const char *const *envp,
-                                          const tawcroot_exec_state_extras *ex)
-{
-	size_t s = HDR + strlen(path) + 1;
-	/* Stops at an embedded NULL so a caller that got argc wrong still
-	 * gets a (short) answer rather than a fault; the writer rejects
-	 * that shape outright. */
-	for (int i = 0; i < argc && argv[i]; i++) s += strlen(argv[i]) + 1;
-	for (int i = 0; envp[i]; i++) s += strlen(envp[i]) + 1;
-	return s + tawcroot_exec_state_extras_bytes(ex);
-}
-
-long tawcroot_exec_state_append_str(void *buf, size_t cap, size_t *len,
-                                    const char *str)
-{
-	size_t n = strlen(str) + 1;
-	if (*len > cap || cap - *len < n) return TAWC_ENOSPC;
-	memcpy((uint8_t *)buf + *len, str, n);
-	*len += n;
-	return 0;
 }
 
 long tawcroot_exec_state_begin(void *buf, size_t cap, size_t *len,
@@ -66,14 +36,16 @@ long tawcroot_exec_state_begin(void *buf, size_t cap, size_t *len,
 	memset(h, 0, sizeof *h);
 	h->magic   = TAWCROOT_EXEC_STATE_MAGIC;
 	h->version = TAWCROOT_EXEC_STATE_VERSION;
-	*len = HDR;
-	return tawcroot_exec_state_append_str(buf, cap, len, path);
+	size_t n = strlen(path) + 1;
+	if (cap - HDR < n) return TAWC_ENOSPC;
+	memcpy((uint8_t *)buf + HDR, path, n);
+	*len = HDR + n;
+	return 0;
 }
 
 void tawcroot_exec_state_set_args(void *buf, size_t argv_off,
                                   uint32_t argc, size_t argv_bytes,
-                                  uint32_t envc, size_t envp_bytes,
-                                  uint32_t cmdline_bytes)
+                                  uint32_t envc, size_t envp_bytes)
 {
 	tawcroot_exec_state_header *h = (tawcroot_exec_state_header *)buf;
 	h->argc          = argc;
@@ -82,7 +54,6 @@ void tawcroot_exec_state_set_args(void *buf, size_t argv_off,
 	h->argv_bytes    = (uint32_t)argv_bytes;
 	h->envp_off      = (uint32_t)(argv_off + argv_bytes - HDR);
 	h->envp_bytes    = (uint32_t)envp_bytes;
-	h->cmdline_bytes = cmdline_bytes;
 }
 
 /* Append an optional string; returns its strings-relative offset, or 0
@@ -103,25 +74,27 @@ long tawcroot_exec_state_finish(void *buf, size_t cap, size_t *len,
 	tawcroot_exec_state_header *h = (tawcroot_exec_state_header *)buf;
 	if (ex && ex->n_binds > TAWCROOT_EXEC_STATE_MAX_BINDS) return TAWC_E2BIG;
 	if (ex && ex->n_shm   > TAWCROOT_EXEC_STATE_MAX_SHM)   return TAWC_E2BIG;
-	/* shm names are required (the reader has no absent sentinel for
-	 * them); reject NULL rather than alias the path at offset 0. */
-	if (ex)
+	/* Bind and shm strings are required (the reader has no absent
+	 * sentinel for them); reject NULL rather than alias the path. */
+	if (ex) {
+		for (uint32_t i = 0; i < ex->n_binds; i++)
+			if (!ex->bind_src[i] || !ex->bind_dst[i]) return TAWC_EINVAL;
 		for (uint32_t i = 0; i < ex->n_shm; i++)
-			if (!ex->shm_name || !ex->shm_name[i]) return TAWC_EINVAL;
+			if (!ex->shm_name[i]) return TAWC_EINVAL;
+	}
 	size_t need = tawcroot_exec_state_extras_bytes(ex);
 	if (*len > cap || cap - *len < need) return TAWC_ENOSPC;
 
 	uint8_t *base = (uint8_t *)buf;
+	h->exec_fd = -1;
 	if (ex) {
+		h->exec_fd         = ex->exec_fd;
 		h->rootfs_host_off = emit_opt(base, len, ex->rootfs_host);
-		h->guest_exe_off   = emit_opt(base, len, ex->guest_exe);
 		h->store_host_off  = emit_opt(base, len, ex->store_host);
 		h->n_binds = ex->n_binds;
 		for (uint32_t i = 0; i < ex->n_binds; i++) {
-			if (ex->bind_src)
-				h->bind_src_off[i] = emit_opt(base, len, ex->bind_src[i]);
-			if (ex->bind_dst)
-				h->bind_dst_off[i] = emit_opt(base, len, ex->bind_dst[i]);
+			h->bind_src_off[i] = emit_opt(base, len, ex->bind_src[i]);
+			h->bind_dst_off[i] = emit_opt(base, len, ex->bind_dst[i]);
 			h->bind_ro[i] = ex->bind_ro ? ex->bind_ro[i] : 0;
 		}
 		h->root_ro = ex->root_ro ? 1 : 0;
@@ -134,45 +107,10 @@ long tawcroot_exec_state_finish(void *buf, size_t cap, size_t *len,
 			h->has_identity = 1;
 			h->identity     = *ex->identity;
 		}
+		h->sigmask = ex->sigmask;
 	}
 	h->string_bytes = (uint32_t)(*len - HDR);
 	return 0;
-}
-
-long tawcroot_exec_state_write(void *buf, size_t buf_cap,
-                               const char *path,
-                               int argc, const char *const *argv,
-                               const char *const *envp,
-                               const tawcroot_exec_state_extras *ex)
-{
-	if (!buf || !path || !argv || !envp || argc < 0) return TAWC_EINVAL;
-	/* argv[0..argc) must be fully populated (estimate_bytes stops at
-	 * an embedded NULL; the copy below would deref it). */
-	for (int i = 0; i < argc; i++)
-		if (!argv[i]) return TAWC_EINVAL;
-
-	size_t len;
-	long r = tawcroot_exec_state_begin(buf, buf_cap, &len, path);
-	if (r < 0) return r;
-	size_t argv_off = len;
-	for (int i = 0; i < argc; i++) {
-		r = tawcroot_exec_state_append_str(buf, buf_cap, &len, argv[i]);
-		if (r < 0) return r;
-	}
-	size_t envp_off = len;
-	uint32_t envc = 0;
-	for (; envp[envc]; envc++) {
-		r = tawcroot_exec_state_append_str(buf, buf_cap, &len, envp[envc]);
-		if (r < 0) return r;
-	}
-	tawcroot_exec_state_set_args(buf, argv_off, (uint32_t)argc,
-	                             envp_off - argv_off, envc,
-	                             len - envp_off,
-	                             /* argc 0 runs as argv = {""} */
-	                             (uint32_t)(argc > 0 ? envp_off - argv_off : 1));
-	r = tawcroot_exec_state_finish(buf, buf_cap, &len, ex);
-	if (r < 0) return r;
-	return (long)len;
 }
 
 /* Region [off, off+bytes) within `n_strings` bytes must hold exactly
@@ -225,11 +163,10 @@ long tawcroot_exec_state_read(const void *buf, size_t buf_size,
 	    !region_ok(strings, n, h->envp_off, h->envp_bytes, h->envc))
 		return TAWC_EINVAL;
 	OPT(h->rootfs_host_off);
-	OPT(h->guest_exe_off);
 	OPT(h->store_host_off);
 	for (uint32_t i = 0; i < h->n_binds; i++) {
-		OPT(h->bind_src_off[i]);
-		OPT(h->bind_dst_off[i]);
+		REQ(h->bind_src_off[i]);
+		REQ(h->bind_dst_off[i]);
 	}
 	for (uint32_t i = 0; i < h->n_shm; i++) REQ(h->shm_name_off[i]);
 	#undef REQ
@@ -242,16 +179,15 @@ long tawcroot_exec_state_read(const void *buf, size_t buf_size,
 	out->argv_bytes    = h->argv_bytes;
 	out->envp_strings  = strings + h->envp_off;
 	out->envp_bytes    = h->envp_bytes;
-	out->cmdline_bytes = h->cmdline_bytes;
+	out->exec_fd       = h->exec_fd;
 
 	#define OPTSTR(off) ((off) ? strings + (off) : (const char *)0)
 	out->rootfs_host = OPTSTR(h->rootfs_host_off);
-	out->guest_exe   = OPTSTR(h->guest_exe_off);
 	out->store_host  = OPTSTR(h->store_host_off);
 	out->n_binds     = h->n_binds;
 	for (uint32_t i = 0; i < h->n_binds; i++) {
-		out->bind_src[i] = OPTSTR(h->bind_src_off[i]);
-		out->bind_dst[i] = OPTSTR(h->bind_dst_off[i]);
+		out->bind_src[i] = strings + h->bind_src_off[i];
+		out->bind_dst[i] = strings + h->bind_dst_off[i];
 		out->bind_ro[i]  = h->bind_ro[i] ? 1 : 0;
 	}
 	#undef OPTSTR
@@ -263,6 +199,7 @@ long tawcroot_exec_state_read(const void *buf, size_t buf_size,
 	}
 	out->has_identity = h->has_identity ? 1 : 0;
 	if (h->has_identity) out->identity = h->identity;
+	out->sigmask = h->sigmask;
 	return 0;
 }
 
