@@ -64,6 +64,7 @@
 #define TAWC_SECCOMP_FLAG_TSYNC        0x01UL
 #define TAWC_SECCOMP_FLAG_NEW_LISTENER 0x08UL
 #define TAWC_SECCOMP_FLAG_TSYNC_ESRCH  0x10UL
+#define TAWC_SECCOMP_FLAG_WAIT_KILLABLE 0x20UL
 #define TAWC_SECCOMP_FLAG_KNOWN        0x3fUL
 #define TAWC_BPF_MAXINSNS              4096
 
@@ -126,6 +127,9 @@ static long handle_seccomp(const tawcroot_syscall_args *args, ucontext_t *uc)
 		if ((flags & TAWC_SECCOMP_FLAG_TSYNC) &&
 		    (flags & TAWC_SECCOMP_FLAG_NEW_LISTENER) &&
 		    !(flags & TAWC_SECCOMP_FLAG_TSYNC_ESRCH))
+			return TAWC_EINVAL;
+		if ((flags & TAWC_SECCOMP_FLAG_WAIT_KILLABLE) &&
+		    !(flags & TAWC_SECCOMP_FLAG_NEW_LISTENER))
 			return TAWC_EINVAL;
 		/* User-notification needs a real notif fd the supervisor
 		 * polls; success without one would wedge the caller. Honest

@@ -153,6 +153,9 @@ test(hosted_seccomp_filter_validation_shapes)
 		    TAWC_EINVAL);
 	test_int_eq(th_sys(TAWC_SYS_seccomp, 1, 0x08, &fprog, 0, 0, 0),
 		    TAWC_EPERM);
+	/* WAIT_KILLABLE_RECV only means something with NEW_LISTENER. */
+	test_int_eq(th_sys(TAWC_SYS_seccomp, 1, 0x20, &fprog, 0, 0, 0),
+		    TAWC_EINVAL);
 	/* Strict mode with nonzero flags/uargs, bad prctl mode. */
 	test_int_eq(th_sys(TAWC_SYS_seccomp, 0, 1, NULL, 0, 0, 0),
 		    TAWC_EINVAL);
