@@ -1093,17 +1093,18 @@ static long handle_utimensat(const tawcroot_syscall_args *args,
 	int dirfd = (int)args->a;
 	const char *gpath = (const char *)(uintptr_t)args->b;
 	int flags = (int)args->d;
-	if (!gpath) {
-		/* Linux-extension: NULL pathname → operate on dirfd. The
-		 * dirfd is one of ours (translated openat handed it back);
-		 * forward unchanged — but reserved fds must answer EBADF
-		 * (fdtab.h contract), like every other dirfd anchor. An
-		 * RO-bind fd is a metadata write through the fd: EROFS
-		 * (stage 2). */
-		if (tawcroot_fd_is_reserved(dirfd)) return TAWC_EBADF;
-		if (tawcroot_fs_fd_in_ro_bind(dirfd, 0)) return TAWC_EROFS;
-		return TAWC_RAW(TAWC_SYS_utimensat, dirfd, 0,
-				args->c, flags, 0, 0);
+	/* NULL path (futimens) or AT_EMPTY_PATH: the fd itself, which
+	 * may be an O_PATH fd. */
+	if (!gpath || (flags & AT_EMPTY_PATH)) {
+		long empty = tawcroot_fs_path_is_empty(gpath);
+		if (empty < 0) return empty;
+		if (empty) {
+			if (tawcroot_fd_is_reserved(dirfd)) return TAWC_EBADF;
+			if (tawcroot_fs_fd_in_ro_bind(dirfd, 0))
+				return TAWC_EROFS;
+			return TAWC_RAW(TAWC_SYS_utimensat, dirfd, (long)gpath,
+					args->c, flags, 0, 0);
+		}
 	}
 	tawcroot_path_mode pmode = (flags & AT_SYMLINK_NOFOLLOW)
 		? TAWCROOT_PATH_NOFOLLOW
@@ -1153,6 +1154,8 @@ static long handle_fchownat(const tawcroot_syscall_args *args, ucontext_t *uc)
 		if (empty < 0) return empty;
 		if (empty) {
 			if (tawcroot_fd_is_reserved(dirfd)) return TAWC_EBADF;
+			/* O_PATH fds work here, unlike fchown. */
+			if (tawcroot_fs_fd_in_ro_bind(dirfd, 0)) return TAWC_EROFS;
 			if (!priv)
 				return TAWC_RAW(TAWC_SYS_fchownat, dirfd,
 						(long)"", args->c, args->d,

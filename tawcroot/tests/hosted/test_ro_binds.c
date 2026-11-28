@@ -32,6 +32,7 @@
 
 #include "errno_neg.h"
 #include "fdtab.h"
+#include "identity.h"
 #include "path.h"
 #include "sysnr.h"
 
@@ -303,6 +304,15 @@ test(ro_fd_metadata_writes_erofs)
 	/* futimens spelling: utimensat(fd, NULL, ...). */
 	test_int_eq(th_sys(TAWC_SYS_utimensat, (int)fd, 0, 0, 0, 0, 0),
 		    TAWC_EROFS);
+	/* AT_EMPTY_PATH spellings, both fake-root and real chown. */
+	test_int_eq(th_sys(TAWC_SYS_utimensat, (int)fd, "", 0,
+			   AT_EMPTY_PATH, 0, 0), TAWC_EROFS);
+	test_int_eq(th_sys(TAWC_SYS_fchownat, (int)fd, "", 0, 0,
+			   AT_EMPTY_PATH, 0), TAWC_EROFS);
+	test_int_eq(th_sys(TAWC_SYS_setresuid, 1000, 1000, 1000, 0, 0, 0), 0);
+	test_int_eq(th_sys(TAWC_SYS_fchownat, (int)fd, "", 0, 0,
+			   AT_EMPTY_PATH, 0), TAWC_EROFS);
+	tawcroot_identity_reset();
 	test_int_eq(th_sys(TAWC_SYS_fsetxattr, (int)fd, "user.x", "v", 1,
 			   0, 0), TAWC_EROFS);
 	test_int_eq(th_sys(TAWC_SYS_fremovexattr, (int)fd, "user.x",
@@ -555,6 +565,11 @@ test(ro_opath_fd_metadata_ebadf)
 	test_int_eq(th_sys(TAWC_SYS_fchown, (int)fd, 0, 0, 0, 0, 0), 0);
 	test_int_eq(th_sys(TAWC_SYS_utimensat, (int)fd, 0, 0, 0, 0, 0),
 		    TAWC_EROFS);
+	test_int_eq(th_sys(TAWC_SYS_utimensat, (int)fd, "", 0,
+			   AT_EMPTY_PATH, 0, 0), TAWC_EROFS);
+	/* fchownat AT_EMPTY_PATH accepts O_PATH fds (fchown doesn't). */
+	test_int_eq(th_sys(TAWC_SYS_fchownat, (int)fd, "", 0, 0,
+			   AT_EMPTY_PATH, 0), TAWC_EROFS);
 
 	close((int)fd);
 	th_teardown(&v);
