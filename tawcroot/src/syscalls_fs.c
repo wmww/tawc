@@ -540,12 +540,14 @@ long tawcroot_fs_translate_local(struct tawcroot_path_scratch *scratch,
 					out->ro      = r.ro;
 					return 0;
 				}
-				/* Outside-rootfs dirfd (-ENOENT) or readlink
-				 * failure: fall through to kernel-resolved
-				 * passthrough. The kernel's resolution can't
-				 * escape into the rootfs from outside it, so
-				 * the leak this branch protects against
-				 * doesn't apply. */
+				/* Only a dirfd outside the view (or a closed
+				 * one: ENOENT) or a non-path fd (EINVAL — the
+				 * kernel's ENOTDIR/EBADF must win) passes
+				 * through; any other lift failure on an
+				 * in-view dirfd would let `..` and absolute
+				 * symlinks resolve against the host root. */
+				if (al != TAWC_ENOENT && al != TAWC_EINVAL)
+					return al;
 			}
 			/* Empty path (kernel empty-path semantics must apply
 			 * verbatim) or outside-view dirfd: kernel resolves

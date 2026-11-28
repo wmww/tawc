@@ -9,6 +9,7 @@
 #include <cleat/test.h>
 
 #include <fcntl.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
@@ -623,6 +624,38 @@ test(hosted_dirfd_relative_resolution_and_dotdot_clamp)
 	test_int_eq(close((int)up), 0);
 
 	test_int_eq(close((int)dfd), 0);
+	th_teardown(&v);
+}
+
+/* A failed dirfd lift must not fall back to kernel resolution, which
+ * would walk `..` past the rootfs. */
+static char lift_fail_link[64];
+static bool lift_fail_hook(long nr, const long args[6], long *ret)
+{
+	if (nr != TAWC_SYS_readlinkat || !args[1] ||
+	    strcmp((const char *)args[1], lift_fail_link) != 0)
+		return false;
+	*ret = TAWC_ENAMETOOLONG;
+	return true;
+}
+
+test(hosted_dirfd_lift_failure_fails_closed)
+{
+	th_view v;
+	th_setup(&v, "fs-liftfail");
+
+	long dfd = th_sys(TAWC_SYS_openat, AT_FDCWD, "/etc",
+			  O_RDONLY | O_DIRECTORY, 0, 0, 0);
+	test_true(dfd >= 0);
+	snprintf(lift_fail_link, sizeof lift_fail_link, "/proc/self/fd/%ld",
+		 dfd);
+	tawcroot_test_raw_hook = lift_fail_hook;
+	test_int_eq(th_sys(TAWC_SYS_openat, dfd, "../..",
+			   O_RDONLY | O_DIRECTORY, 0, 0, 0),
+		    TAWC_ENAMETOOLONG);
+	tawcroot_test_raw_hook = NULL;
+	test_int_eq(close((int)dfd), 0);
+
 	th_teardown(&v);
 }
 
