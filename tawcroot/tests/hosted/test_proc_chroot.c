@@ -1064,6 +1064,36 @@ test(hosted_chroot_reanchors_binds)
 	th_teardown(&v);
 }
 
+/* Chroot INTO a bind dst: the new root is the bind src, and a bind
+ * nested under the old dst survives, re-anchored. */
+test(hosted_chroot_into_bind_keeps_nested_bind)
+{
+	th_view v;
+	th_setup(&v, "chroot-intobind");
+	th_add_bind(&v, "/srv/outer");
+	const char *inner = th_add_bind(&v, "/srv/outer/inner");
+	char p[4300];
+	snprintf(p, sizeof p, "%s/only-inner", inner);
+	test_true(rh_write_text(p, "inner\n"));
+
+	test_int_eq(th_sys(TAWC_SYS_chroot, "/srv/outer", 0, 0, 0, 0, 0), 0);
+	test_int_eq(tawcroot_binds[0].active, 0);
+	test_int_eq(tawcroot_binds[1].active, 1);
+	test_str_eq(tawcroot_binds[1].dst, "inner");
+
+	long fd = th_sys(TAWC_SYS_openat, AT_FDCWD, "/inner/only-inner",
+			 O_RDONLY, 0, 0, 0);
+	test_true(fd >= 0);
+	test_int_eq(close((int)fd), 0);
+	/* "/" is the outer bind src now. */
+	fd = th_sys(TAWC_SYS_openat, AT_FDCWD, "/probe.txt", O_RDONLY,
+		    0, 0, 0);
+	test_true(fd >= 0);
+	test_int_eq(close((int)fd), 0);
+
+	th_teardown(&v);
+}
+
 test(hosted_chroot_bind_outside_new_root_deactivated)
 {
 	th_view v;

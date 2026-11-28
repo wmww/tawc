@@ -200,30 +200,15 @@ extern int tawcroot_root_ro;
 long tawcroot_path_add_bind(const char *src_host, const char *dst_guest,
                             int read_only);
 
-/* Re-anchor every bind in `binds[0..n_binds]` for a chroot to
- * `new_root_host`.
- *
- * For each currently-active bind, compute its host path as
- * `<cur_root_host>/<dst>`. After the chroot:
- *   - host path equals `new_root_host` (component-boundary check)
- *     — the bind WAS the new root. Mark inactive (the rootfs_fd
- *     swap covers the path; the bind is now redundant).
- *   - host path starts with `new_root_host + "/"` — strip the
- *     prefix; remainder is the new dst. Stays active.
- *   - otherwise — bind sits outside the new view. Mark inactive.
- *
- * Pure on bind state — no syscalls, no globals. Caller passes the
- * array (production hands `tawcroot_binds`, tests build their own).
- *
- * `cur_root_host` and `new_root_host` are NUL-terminated absolute
- * paths. Returns 0 on success, -ENAMETOOLONG if any surviving bind's
- * stripped dst would overflow the dst buffer (in which case that
- * bind is marked inactive too — other binds keep being processed,
- * one bad bind doesn't fail the whole call; the return value just
- * surfaces the worst case for caller-side visibility). */
-long tawcroot_path_binds_reanchor(struct tawcroot_bind *binds, size_t n_binds,
-                                  const char *cur_root_host, size_t cur_root_host_len,
-                                  const char *new_root_host, size_t new_root_host_len);
+/* Re-anchor the bind table for a chroot to guest directory `new_root`
+ * (guest-absolute, in the pre-chroot view). Binds are mount points, so
+ * a bind strictly under the new root keeps its tail as the new dst;
+ * the bind that IS the new root, binds above it and siblings are
+ * deactivated (the new rootfs fd covers the first two). NULL — the new
+ * root has no guest name — deactivates every bind. Deactivated binds
+ * keep their reserved src fd but route nothing. */
+void tawcroot_path_binds_reanchor(struct tawcroot_bind *binds, size_t n_binds,
+				  const char *new_root);
 
 /* Initialize the well-known-symlink memoization cache. Reads symlinks
  * for `lib`, `lib64`, `bin`, `sbin`, `var/run`, etc. from the rootfs

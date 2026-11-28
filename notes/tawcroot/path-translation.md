@@ -954,88 +954,42 @@ Tests: `hosted_proc_magic_link_classify`,
 
 ### chroot emulation
 
-We don't have CAP_SYS_CHROOT inside the Android app sandbox, so
-`chroot(2)` can't be forwarded to the kernel. Returning `-EPERM`
-(the original posture) breaks pacman 6.x's `_alpm_run_chroot`,
-which calls `chroot(handle->root)` unconditionally — every
-post-install scriptlet and post-transaction hook fails on a fresh
-Manjaro install (~80 errors per `pacman -Syyu`); the rootfs is left
-without GTK icon caches, GSettings schemas, mime caches, etc. So
-we *emulate* the syscall instead.
+We lack CAP_SYS_CHROOT, and pacman 6.x calls `chroot(handle->root)`
+unconditionally before every scriptlet and hook, so `src/chroot.c`
+emulates it by swapping the "current root view":
 
-The emulation lives in `src/chroot.c`. Per-process state that
-defines "the current root view":
+- `tawcroot_rootfs_fd` — replaced by an O_PATH fd of the target. The
+  previous fd stays reserved (another thread may be translating on
+  it): one leaked fd per chroot, bounded by the reserved-fd table.
+- `tawcroot_rootfs_host_path` — kernel-canonical host path of the new
+  root (`/proc/self/fd` readlink).
+- `tawcroot_binds[]` — re-anchored in **guest** coordinates, because
+  binds are mount points in the guest namespace. The handler first
+  reverse-translates the new root's host path in the old view (guest
+  path `G`), then `tawcroot_path_binds_reanchor` keeps each bind
+  strictly under `G` with its tail as the new dst and deactivates the
+  rest (the bind that is `G`, binds above `G`, siblings). So chroot
+  into a bind dst keeps binds nested under it. A root with no guest
+  name drops every bind.
+- `tawcroot_root_ro` — the translation's RO bit: chroot into an RO
+  bind makes the whole view RO; an RW bind nested under it stays
+  writable through its re-anchored entry.
+- The well-known-symlink memo is rebuilt against the new root.
 
-- `tawcroot_rootfs_fd` — O_PATH dirfd. Initially the rootfs the
-  supervisor opened; replaced atomically(-ish) on each successful
-  `chroot()`. The *previous* fd stays in the reserved-fd list so
-  the guest can't close it; it leaks until process exit (one fd
-  per chroot, capped by the typical "chroot at startup" idiom).
-- `tawcroot_rootfs_host_path[+_len]` — kernel-canonical host path
-  of the current root, recovered via `readlink("/proc/self/fd/<n>")`
-  on the new fd. `getcwd` reverse-translation, `/proc/self/maps`
-  rewriting, and the relative-path resolver all read this.
-- `tawcroot_binds[]` — every bind has an `active` flag and a `dst`
-  field that's stored **current-root-relative**. On chroot, each
-  bind's host coordinate (`old_root_host + "/" + dst`) is checked
-  against the new root: inside → strip prefix → re-anchor; sibling
-  or outside → mark inactive (the src_fd stays reserved); exact
-  match for the new root → mark inactive (the rootfs_fd swap
-  covers it). The pure helper is
-  `tawcroot_path_binds_reanchor` in `path_orchestrate.c`.
-- The well-known-symlink memo cache (`g_memo` in `path.c`) gets
-  rebuilt against the new rootfs_fd. Old entries memoized symlinks
-  in the *outer* root and would silently route inside the chroot
-  to wrong targets if not refreshed.
+`/proc/self/exe` synthesis is unchanged by chroot, as on Linux.
 
-`tawcroot_guest_exe_path` (used to synthesize `/proc/self/exe`)
-and `tawcroot_self_host_path` (host path of libtawcroot.so) are
-**unchanged** by chroot. Real Linux behaves the same: the kernel's
-`/proc/<pid>/exe` is fixed at exec time and survives chroot
-verbatim — even if the chroot makes it unreachable inside the new
-view.
+Edge cases: chroot("/") is identity; missing / non-directory targets
+return the kernel's errno with no state change; symlinks and `..` in
+the target resolve like any FOLLOW translation, clamped at the current
+root; repeated chroots nest; a kernel cwd outside the new view makes
+getcwd and relative paths `-ENOENT`.
 
-Edge cases the design handles cleanly:
+Concurrency: the swap is ordered (zero the host-path length, write the
+bytes, publish the length, swap the fd) but not atomic. A translation
+racing a chroot on another thread can see a mix and fail `-ENOENT`;
+chroot is a startup-time event in every workload we target.
 
-- **chroot("/")** (the pacman 6.x case): all path translation
-  surfaces collapse to identity. binds_reanchor leaves every dst
-  unchanged. The memo rebuild re-reads the same symlinks.
-- **chroot to a non-existent / non-directory target**: the openat
-  with `O_DIRECTORY` returns the kernel's errno; we propagate.
-  No state mutates.
-- **chroot through a symlink**: the path translator's symlink
-  resolver runs in `FOLLOW` mode, so chroot("/foo") where /foo is
-  a symlink lands at the resolved target.
-- **chroot with `..` chains**: folded by `tawcroot_path_fold_absolute`;
-  clamped at the *current* root before openat.
-- **chroot into a bind dst**: the path translator returns the
-  bind's `src_fd` as `base_fd`; openat lands at the bind src's
-  host path; the canonical `/proc/self/fd/<new>` readlink picks
-  that up — this is the new root. binds_reanchor sees the new
-  root host path bears no relationship to any existing bind's
-  composed `cur_root + "/" + dst` (the bind src lives outside
-  the rootfs by construction), so every bind — including the one
-  we just chrooted into — falls through to the "outside" branch
-  and gets deactivated. **Limitation**: binds NESTED under the
-  chrooted-into bind dst (a rare configuration: bind A at
-  `usr/sub` *and* bind B at `usr/sub/inner`) are also
-  deactivated rather than re-anchored to "inner". Fixing this
-  would require comparing the new root host path against each
-  bind src's host path in addition to the rootfs prefix; not in
-  scope for current workloads.
-- **Repeated chroot**: each call uses the *current* state as the
-  outer root, so chroot("/usr") then chroot("/lib") inside that
-  goes one level deeper. (Real chroot is not strictly nestable
-  for non-root, but our emulation mirrors the kernel-permissive
-  posture — same as a process with CAP_SYS_CHROOT.)
-- **Kernel cwd outside the new view**: `getcwd` returns `-ENOENT`
-  (existing posture for any cwd outside the rootfs view, just
-  newly relevant after chroot moves the goalposts).
-
-`pivot_root` continues to return `-EPERM`. Real pivot_root requires
-two separate mounts and exchanges them; we don't model mounts at
-all (binds aren't kernel mounts), so there's nothing useful to
-emulate. No targeted workload hits it.
+`pivot_root` stays `-EPERM`: we don't model mounts.
 
 
 ## Read-only binds

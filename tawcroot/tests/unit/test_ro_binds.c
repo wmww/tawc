@@ -307,21 +307,6 @@ test(symlink_out_of_ro_territory_allowed_for_write)
 	test_str_eq(out, "var/target");
 }
 
-test(reanchor_preserves_read_only_flag)
-{
-	/* chroot re-anchoring edits bind structs in place; the RO flag
-	 * must survive a dst rewrite. */
-	struct tawcroot_bind b;
-	mk_bind(&b, 200, "srv/inner/ro", 1);
-	long rv = tawcroot_path_binds_reanchor(
-		&b, 1, "/host/root", strlen("/host/root"),
-		"/host/root/srv", strlen("/host/root/srv"));
-	test_int_eq(rv, 0);
-	test_int_eq(b.active, 1);
-	test_str_eq(b.dst, "inner/ro");
-	test_int_eq(b.read_only, 1);
-}
-
 /* ----- openat flags→intent classifier ------------------------------ */
 
 test(openat_intent_classifier_table)

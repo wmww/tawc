@@ -595,6 +595,31 @@ test(ro_chroot_into_ro_bind_sets_root_ro)
 	th_teardown(&v);
 }
 
+/* Binds are mount points: chroot into an RO bind keeps an RW bind
+ * nested under it, re-anchored and still writable. */
+test(ro_chroot_into_ro_bind_keeps_nested_rw_bind)
+{
+	th_view v;
+	th_setup(&v, "ro-chroot-nest");
+	th_add_bind_ro(&v, "/ro");
+	th_add_bind(&v, "/ro/rw");
+
+	test_int_eq(th_sys(TAWC_SYS_chroot, "/ro", 0, 0, 0, 0, 0), 0);
+	test_int_eq(tawcroot_root_ro, 1);
+	test_int_eq(th_sys(TAWC_SYS_openat, AT_FDCWD, "/newfile",
+			   O_WRONLY | O_CREAT, 0644, 0, 0), TAWC_EROFS);
+	long fd = th_sys(TAWC_SYS_openat, AT_FDCWD, "/rw/newfile",
+			 O_WRONLY | O_CREAT, 0644, 0, 0);
+	test_true(fd >= 0);
+	close((int)fd);
+	fd = th_sys(TAWC_SYS_openat, AT_FDCWD, "/rw/probe.txt",
+		    O_RDONLY, 0, 0, 0);
+	test_true(fd >= 0);
+	close((int)fd);
+
+	th_teardown(&v);
+}
+
 test(ro_chroot_into_rw_bind_unsets_root_ro)
 {
 	th_view v;
