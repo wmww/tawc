@@ -1,17 +1,8 @@
-/* tawcroot-testhost entry -- replaces main.c's `tawcroot_main` when the
- * binary is built with `-DTAWCROOT_TESTHOST`. Drives the foundation and rootfs
- * smoke flows that exercise the SIGSYS handler and BPF filter from inside
- * the same process whose filter is being tested.
- *
- * Lives outside `tawcroot/src/` deliberately: the production binary
- * (`libtawcroot.so` shipped in the APK, plus the host `tawcroot`) must
- * not contain any test-only argv branches or smoke scaffolding. The
- * cleat-driven test runner (`build/tawcroot-host/tests`) execs this
- * binary as a subprocess for handler-layer tests.
- *
- * See notes/tawcroot/testing.md "Testing strategy" -- this is the in-binary half;
- * the cleat half lives under `tests/{unit,handler,integration}/`.
- */
+/* tawcroot-testhost entry (replaces main.c's tawcroot_main under
+ * -DTAWCROOT_TESTHOST): no args runs the foundation smoke,
+ * `--exec-child` its re-exec half, `-r ROOTFS ...` the rootfs smoke.
+ * Lives outside src/ so production carries no test argv. The cleat
+ * runner's handler layer forks it (notes/tawcroot/testing.md). */
 
 #include <stddef.h>
 #include <stdint.h>

@@ -633,13 +633,10 @@ Android 14, API 34, kernel 5.4.284):
   cleat. The bind table is the canonical example.
 - Match the project's existing conventions: scripts in `scripts/`,
   installer code in `me.phie.tawc.install`, notes here.
-- When adding a new trapped syscall, add it to (1) the BPF filter
-  generator, (2) the dispatch table, (3) a `tawcroot/tests/unit/` test
-  for any new pure helper, (4) a `tawcroot/tests/handler/` test that
-  drives the syscall through `tawcroot-testhost` against a
-  fake rootfs, and (5) a `tawcroot/tests/integration/` test once
-  production gains a working ELF-load + jump path.
-  `tawcroot/test.sh` runs all of them; CI runs it on every push.
+- A new trapped syscall needs only its dispatch registration (the
+  filter is generated from the dispatch table), hosted tests for its
+  logic, and a row in the testhost rootfs smoke so it runs under the
+  Android-shape filters (notes/tawcroot/testing.md).
 - Do NOT add `--run-test`, smoke-driver, or other test argv
   branches to `tawcroot/src/main.c`. Test-only entry code lives
   under `tawcroot/tests/testhost/src/` and is gated behind

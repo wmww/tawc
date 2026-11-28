@@ -67,7 +67,7 @@ ARGV-exec production `libtawcroot.so` from the APK's
 `nativeLibraryDir`: the child forks from the app process, so it
 inherits uid, `untrusted_app`, and the real zygote seccomp filter —
 bit-for-bit the production launch condition (see
-notes/tawcroot/testing.md "Prod-env device layer").
+notes/tawcroot/testing.md "prodenv").
 
 ```
 TAWCEXEC 1
