@@ -1536,10 +1536,66 @@ test(hosted_chroot_proc_root_cwd_virtualised)
 	th_teardown(&v);
 }
 
+/* Each chroot used to keep its old root reserved; a single-threaded
+ * process now gives the slot back, and chroot("/") takes none. */
+static int chroot_chain(const char *root, int n)
+{
+	char p[4400];
+	size_t off = (size_t)snprintf(p, sizeof p, "%s", root);
+	for (int i = 0; i < n; i++) {
+		off += (size_t)snprintf(p + off, sizeof p - off, "/a");
+		if (mkdir(p, 0755) != 0) return -1;
+	}
+	return 0;
+}
+
 static long sys_chroot(const char *path)
 {
 	tawcroot_syscall_args a = { .nr = TAWC_SYS_chroot, .a = (long)path };
 	return tawcroot_dispatch_get(TAWC_SYS_chroot)(&a, NULL);
+}
+
+static void *sleeper(void *arg)
+{
+	int *stop = arg;
+	while (!__atomic_load_n(stop, __ATOMIC_ACQUIRE)) usleep(1000);
+	return NULL;
+}
+
+test(hosted_chroot_releases_old_root_slot)
+{
+	th_view v;
+	th_setup(&v, "chroot-slots");
+	test_int_eq(chroot_chain(v.root, 100), 0);
+	size_t before = tawcroot_n_reserved_fds;
+
+	pid_t pid = fork();
+	test_true(pid >= 0);
+	if (pid == 0) {
+		/* Forked: single-threaded. */
+		for (int i = 0; i < 100; i++)
+			if (sys_chroot("/a") != 0) _exit(1);
+		for (int i = 0; i < 100; i++)
+			if (sys_chroot("/") != 0) _exit(2);
+		_exit(tawcroot_n_reserved_fds == before + 1 ? 0 : 3);
+	}
+	int wst = -1;
+	test_int_eq(waitpid(pid, &wst, 0), pid);
+	test_true(WIFEXITED(wst));
+	test_int_eq(WEXITSTATUS(wst), 0);
+
+	/* Another thread might be mid-translation on the old root: kept. */
+	int stop = 0;
+	pthread_t t;
+	test_int_eq(pthread_create(&t, NULL, sleeper, &stop), 0);
+	int old = tawcroot_rootfs_fd;
+	test_int_eq(sys_chroot("/a"), 0);
+	test_true(tawcroot_fd_is_reserved(old));
+	test_int_eq(sys_chroot("/"), 0);
+	test_int_eq((long)tawcroot_n_reserved_fds, (long)before + 1);
+	__atomic_store_n(&stop, 1, __ATOMIC_RELEASE);
+	test_int_eq(pthread_join(t, NULL), 0);
+	th_teardown(&v);
 }
 
 /* A translation racing a chroot sees one view or the other: it waits

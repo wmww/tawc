@@ -45,6 +45,40 @@ static long open_chroot_target(const char *guest_path, int *ro_out,
 			   O_PATH | O_DIRECTORY | O_CLOEXEC, 0);
 }
 
+/* 1 iff this process has one thread: nothing else can be mid-
+ * translation on the old root fd (the SIGSYS handler runs masked).
+ * CLONE_VM children without CLONE_THREAD aren't counted; vfork ones
+ * are suspended. */
+static int single_threaded(void)
+{
+	long fd = tawc_openat(AT_FDCWD, "/proc/self/status",
+			      O_RDONLY | O_CLOEXEC, 0);
+	if (fd < 0) return 0;
+	TAWCROOT_PATH_SCRATCH_AUTO(scratch);
+	char *buf = scratch->buf[0];
+	long n = tawc_read((int)fd, buf, TAWCROOT_PATH_SCRATCH_SIZE - 1);
+	tawc_close((int)fd);
+	if (n <= 0) return 0;
+	buf[n] = 0;
+	for (const char *p = buf; *p; p++) {
+		if ((p == buf || p[-1] == '\n') &&
+		    tawc_starts_with(p, "Threads:")) {
+			p += 8;
+			while (*p == ' ' || *p == '\t') p++;
+			return p[0] == '1' && (p[1] == '\n' || p[1] == 0);
+		}
+	}
+	return 0;
+}
+
+static int same_inode(int a, int b)
+{
+	struct stat sa, sb;
+	return TAWC_RAW(TAWC_SYS_fstat, a, (long)&sa, 0, 0, 0, 0) == 0 &&
+	       TAWC_RAW(TAWC_SYS_fstat, b, (long)&sb, 0, 0, 0, 0) == 0 &&
+	       sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino;
+}
+
 static long handle_chroot(const tawcroot_syscall_args *args, ucontext_t *uc)
 {
 	(void)uc;
@@ -54,6 +88,11 @@ static long handle_chroot(const tawcroot_syscall_args *args, ucontext_t *uc)
 	int ro = 0, route = -1;
 	long fd = open_chroot_target(gpath, &ro, &route);
 	if (fd < 0) return fd;
+	/* chroot("/"), chroot("."): the view is unchanged. */
+	if (route == tawcroot_rootfs_fd && same_inode((int)fd, route)) {
+		tawc_close((int)fd);
+		return 0;
+	}
 
 	TAWCROOT_PATH_SCRATCH_AUTO(scratch);
 	char *host = scratch->buf[0];
@@ -77,8 +116,7 @@ static long handle_chroot(const tawcroot_syscall_args *args, ucontext_t *uc)
 		return resv;
 	}
 
-	/* The old root fd stays reserved: another thread may be
-	 * mid-translation on it. */
+	int old_root = tawcroot_rootfs_fd;
 	tawcroot_view_write_begin();
 	tawcroot_path_binds_reanchor(tawcroot_binds, tawcroot_n_binds,
 				     gn < 0 ? NULL : guest);
@@ -90,6 +128,14 @@ static long handle_chroot(const tawcroot_syscall_args *args, ucontext_t *uc)
 	tawcroot_root_ro = ro;
 	tawcroot_path_memoize_well_known();
 	tawcroot_view_write_end();
+
+	/* The old root's slot: another thread may still be using a
+	 * translation made on it, so it is only given back when there is
+	 * no other thread; otherwise it stays reserved (status.md). */
+	if (single_threaded()) {
+		tawcroot_fd_forget_reserved(old_root);
+		tawc_close(old_root);
+	}
 	return 0;
 }
 

@@ -29,10 +29,12 @@ Real gaps, not deliberate choices. The bigger ones have issue files:
   denied inode (`proc_shadow.c`, `syscalls_fs.c`).
 - **Reserved-fd table slots are finite.** The 64-entry table
   (`fdtab.h`) is shared by the rootfs, binds, link store, socket
-  parents, `/dev/shm` memfds and every `chroot(2)` (each keeps its old
-  root fd reserved, since another thread may be mid-translation on it).
-  A process that chroots many times eventually gets `-ENOSPC`; a shm
-  memfd that misses a slot is left unprotected against guest `close`.
+  parents and `/dev/shm` memfds. A `chroot(2)` gives its old root's
+  slot back only when the process has one thread (another may be
+  mid-translation on it), so a multithreaded process that chroots into
+  many distinct dirs eventually gets `-ENOSPC`; `chroot("/")` costs
+  nothing. A shm memfd that misses a slot is left unprotected against
+  guest `close`.
 - **Fork during a seqlock write can hang the child.** Identity and the
   guest SIGSYS action share one seqlock (`include/seqlock.h`), and the
   root view has its own (path.c); a fork while another thread is

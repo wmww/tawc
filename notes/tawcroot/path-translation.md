@@ -520,10 +520,12 @@ every scriptlet and hook, so `src/chroot.c` swaps the root view:
 
 - The target is translated `FOLLOW` + READ (symlinks and `..` clamp at
   the current root), opened O_PATH, and reserved as the new
-  `tawcroot_rootfs_fd`. The old fd stays reserved, since another thread
-  may be translating on it: one fd per chroot from the 64-slot
-  reserved table (shared with binds, link store, socket parents, shm),
-  so a process that chroots dozens of times gets `-ENOSPC`.
+  `tawcroot_rootfs_fd`. The old fd is closed and its slot freed when
+  the process has one thread (`/proc/self/status`); otherwise it stays
+  reserved, since another thread may be translating on it — one slot
+  per such chroot from the 64-slot table (shared with binds, link
+  store, socket parents, shm). A target that is the current root
+  (`chroot("/")`) changes nothing and takes no slot.
 - `tawcroot_rootfs_host_path` becomes the new root's kernel-canonical
   path.
 - Binds re-anchor in **guest** coordinates (they are mount points):
