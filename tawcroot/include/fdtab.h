@@ -105,3 +105,6 @@ void tawcroot_fd_forget_reserved(int fd);
 /* Register the close/dup/fcntl handler set in the dispatch table.
  * Called from tawcroot_dispatch_init. */
 void tawcroot_fd_register(void);
+
+/* ioctl handler (syscalls_ioctl.c), installed by tawcroot_fd_register. */
+void tawcroot_ioctl_register(void);

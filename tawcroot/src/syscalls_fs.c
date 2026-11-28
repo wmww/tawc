@@ -2,7 +2,7 @@
  * (syscalls_fs_internal.h). Each fetches the guest path once, translates
  * it to (base fd, suffix) through the view and issues the *at syscall on
  * that. Siblings: syscalls_stat.c, syscalls_link.c, syscalls_xattr.c,
- * syscalls_fs_legacy.c (x86_64 non-*at aliases).
+ * syscalls_legacy_x86.c (x86_64 non-*at aliases).
  *
  * No openat2/RESOLVE_IN_ROOT: with a bind src as base fd it would re-root
  * absolute symlink targets at the bind, breaking links into another bind

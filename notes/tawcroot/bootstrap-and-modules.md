@@ -198,6 +198,7 @@ tawcroot/                            # everything tawcroot-specific lives here
 │   ├── syscalls_{stat,link,xattr}.c # fs handler splits (stat family,
 │   │                   #   link/rename/unlink/symlink, xattr)
 │   ├── syscalls_legacy_x86.c # x86_64 legacy NRs: non-*at aliases, poll & co
+│   ├── syscalls_ioctl.c # termios2 / netdevice ioctl fallbacks
 │   ├── usercopy.c      # process_vm_readv probe + guarded guest copies
 │   └── arch/{aarch64,x86_64}_{stub,loader_jump}.S  # _start, raw syscall stub,
 │                                                   # sigreturn trampoline, loader jump
