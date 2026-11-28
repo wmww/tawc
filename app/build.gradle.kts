@@ -573,21 +573,13 @@ tawcAbis.forEach { abi ->
     val buildTawcrootTask = tasks.register<Exec>("buildTawcroot$capAbi") {
         workingDir = tawcRoot
         environment("ANDROID_NDK_HOME", "${android.ndkDirectory}")
+        // A developer's trace flags must never reach the APK.
+        environment("EXTRA_CFLAGS", "")
         commandLine("tawcroot/build.sh", "--abi=$scriptAbi")
         inputs.file("$tawcRoot/tawcroot/build.sh")
         inputs.file("$tawcRoot/tawcroot/Makefile")
-        // Source + header changes must invalidate the cache. Without this,
-        // adding a new .c file is the
-        // only kind of edit that gets noticed — pure source/header edits
-        // are silently dropped, leaving a stale binary in jniLibs. The
-        // chroot.c regression (added in commit 4244bbb but not rebuilt
-        // for aarch64 until this fix) was exactly that.
         inputs.dir("$tawcRoot/tawcroot/src")
         inputs.dir("$tawcRoot/tawcroot/include")
-        // Pin bumps in deps/deps.list must invalidate the cache (cleat).
-        inputs.file("$tawcRoot/deps/deps.list")
-        inputs.file("$tawcRoot/scripts/lib/deps.sh")
-        inputs.property("depTreeState", depTreeState("cleat"))
         outputs.file(tawcrootBin)
     }
     tasks.named("preBuild") {
