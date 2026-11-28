@@ -235,3 +235,64 @@ test(translate_binds_vs_well_known_links)
 	CHECK(U);
 	th_teardown(&v);
 }
+
+static int g_readlinks;
+static bool count_readlink_hook(long nr, const long args[6], long *ret)
+{
+	(void)args;
+	(void)ret;
+	if (nr == TAWC_SYS_readlinkat) g_readlinks++;
+	return false;
+}
+
+/* readlinkat calls per translation: the memo answers the well-known
+ * links without a syscall. */
+test(translate_readlink_counts)
+{
+	th_view v;
+	th_setup(&v, "xlate-count");
+	mklink(test_ctx, &v, "libfoo.so.1", "usr/lib/libfoo.so");
+	mklink(test_ctx, &v, "libfoo.so.1.2", "usr/lib/libfoo.so.1");
+
+	static const struct {
+		const char *path;
+		tawcroot_path_mode mode;
+		int readlinks;
+	} T[] = {
+		{ "/etc/probe",            N, 1 },
+		{ "/usr/lib/probe.so",     F, 3 },
+		{ "/lib/probe.so",         F, 3 },   /* "lib" memoized */
+		{ "/usr/lib/libfoo.so",    F, 9 },
+	};
+	tawcroot_test_raw_hook = count_readlink_hook;
+	for (size_t i = 0; i < sizeof T / sizeof T[0]; i++) {
+		char out[4096];
+		g_readlinks = 0;
+		tawcroot_path_result r = tawcroot_path_translate(
+			T[i].path, out, sizeof out, T[i].mode, R);
+		test_int_eq(r.err, 0);
+		if (g_readlinks != T[i].readlinks)
+			printf("    row %zu: \"%s\"\n", i, T[i].path);
+		test_int_eq(g_readlinks, T[i].readlinks);
+	}
+	tawcroot_test_raw_hook = NULL;
+	th_teardown(&v);
+}
+
+/* Memoized links that loop still ELOOP instead of spinning. */
+test(translate_memoized_link_loop_is_eloop)
+{
+	th_view v;
+	th_setup(&v, "xlate-memoloop");
+	char p[4300];
+	snprintf(p, sizeof p, "%s/lib", v.root);
+	test_int_eq(unlink(p), 0);
+	mklink(test_ctx, &v, "lib64", "lib");
+	mklink(test_ctx, &v, "lib", "lib64");
+	tawcroot_path_memoize_well_known();
+	static const struct row T[] = {
+		{ "/lib/x", F, R, TAWC_ELOOP, 0, 0, 0 },
+	};
+	CHECK(T);
+	th_teardown(&v);
+}

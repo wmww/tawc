@@ -62,13 +62,9 @@ typedef struct {
 	                  * already happened inside the translator. */
 } tawcroot_path_result;
 
-/* Resolution mode — see notes/tawcroot/path-translation.md §"Translation rules" for the
- * full semantics. The mode parameterizes how the FINAL component of a
- * path is treated; parent components are always followed. The symlink
- * walker (path_resolve.c) varies leaf handling across modes; the
- * string-level fold treats all modes alike except for the
- * well-known-symlink memoizer, which avoids rewriting a path whose
- * SOLE component is a memoized symlink under NOFOLLOW/PARENT_*.
+/* Resolution mode: how the FINAL component is treated (parents are
+ * always followed). See notes/tawcroot/path-translation.md
+ * §"Translation rules".
  *
  *  - FOLLOW         : default. open without O_NOFOLLOW, stat, access,
  *                     chmod, chdir, exec target. Resolve every
@@ -210,15 +206,9 @@ long tawcroot_path_add_bind(const char *src_host, const char *dst_guest,
 void tawcroot_path_binds_reanchor(struct tawcroot_bind *binds, size_t n_binds,
 				  const char *new_root);
 
-/* Initialize the well-known-symlink memoization cache. Reads symlinks
- * for `lib`, `lib64`, `bin`, `sbin`, `var/run`, etc. from the rootfs
- * and stores their targets in a small fixed-size table. After this
- * runs, path translation will rewrite a guest path whose first
- * component matches a memoized symlink to the target form before
- * resolving against the rootfs fd.
- *
- * No-op for prefixes that aren't symlinks. Call after rootfs_fd is
- * set up and before the seccomp filter is installed. */
+/* (Re)build the well-known-symlink memo (lib, lib64, bin, sbin,
+ * var/run, ...) for the current rootfs fd: the resolver then skips the
+ * readlink for those prefixes. At init and after every chroot. */
 void tawcroot_path_memoize_well_known(void);
 
 /* Lexical absolute-path canonicalizer (no symlink resolution; just `.`

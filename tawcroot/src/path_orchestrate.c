@@ -1,7 +1,6 @@
-/* One translation pass: fold → bind → memo → bind → resolver → bind,
- * then the central RO check. Binds come first: they replace a subtree
- * of the guest view, so neither a rootfs-side memo nor the rootfs
- * resolver may steer a path that a bind owns. */
+/* One translation pass: fold → bind → resolver → bind, then the central
+ * RO check. Binds come first: they replace a subtree of the guest view,
+ * so the rootfs resolver may not steer a path a bind owns. */
 
 #include <stddef.h>
 #include <stdint.h>
@@ -14,64 +13,6 @@
 #include "path_resolve.h"
 #include "path_scratch.h"
 #include "tawc_string.h"
-
-/* Apply memoization to a folded suffix in place. Returns 1 if the
- * suffix changed (caller may want to re-fold), 0 otherwise.
- *
- * Mode-aware: when the memoized symlink IS the final component of the
- * input (i.e. suf == src exactly, no trailing path), we only rewrite
- * for FOLLOW mode. Under NOFOLLOW / PARENT_CREATE / PARENT_REMOVE the
- * symlink itself is the operation target (lstat'ing it, readlink'ing
- * it, removing it, etc.) and rewriting would silently change which
- * inode the syscall hits. A skipped sole-component match `continue`s
- * (rather than returning) so a later memo entry whose `src` happens
- * to also be a path-prefix can still apply — the memo array does not
- * guarantee unique srcs across entries. */
-static int apply_memo(char *suf, size_t cap, tawcroot_path_mode mode,
-		      const struct tawcroot_symlink_memo *memos, size_t n_memos)
-{
-	size_t suf_len = tawc_strlen(suf);
-	for (size_t i = 0; i < n_memos; i++) {
-		const struct tawcroot_symlink_memo *m = &memos[i];
-		if (m->src_len > suf_len) continue;
-		if (memcmp(suf, m->src, m->src_len) != 0) continue;
-		if (suf_len > m->src_len && suf[m->src_len] != '/') continue;
-		if (suf_len == m->src_len && mode != TAWCROOT_PATH_FOLLOW) {
-			continue;
-		}
-		size_t after_src_len = suf_len - m->src_len;
-		size_t need = m->target_len + after_src_len + 1;
-		/* Doesn't fit: skip this entry (same reasoning as the
-		 * sole-component skip above — a later entry may still
-		 * apply). */
-		if (need > cap) continue;
-
-		/* Shift the trailing remainder (including the terminating
-		 * NUL) into its new position. Direction of copy matters:
-		 * when target_len > src_len we're growing the prefix and
-		 * the destination range overlaps the source from the right
-		 * — copy right-to-left. When target_len < src_len we're
-		 * shrinking and the destination overlaps from the left —
-		 * copy left-to-right. The previous unconditional
-		 * right-to-left form would (in the shrink case) read from
-		 * positions it had already overwritten, truncating the
-		 * path at `target_len` — e.g. memoizing /usr/sbin (-> bin)
-		 * over /usr/sbin/bash silently dropped "/bash". */
-		if (m->target_len > m->src_len) {
-			for (size_t k = 0; k <= after_src_len; k++) {
-				suf[m->target_len + after_src_len - k] =
-					suf[m->src_len   + after_src_len - k];
-			}
-		} else if (m->target_len < m->src_len) {
-			for (size_t k = 0; k <= after_src_len; k++) {
-				suf[m->target_len + k] = suf[m->src_len + k];
-			}
-		}
-		for (size_t k = 0; k < m->target_len; k++) suf[k] = m->target[k];
-		return 1;
-	}
-	return 0;
-}
 
 /* Re-route the folded suffix through a bind if it matches the longest
  * `dst` prefix. The folded suffix has NO leading '/'. The bind dst is
@@ -231,22 +172,6 @@ tawcroot_path_result tawcroot_path_walk(const char *guest_path,
 	if (e < 0) { r.err = e; return r; }
 
 	const struct tawcroot_bind *matched = route_through_binds(&r, out_suffix);
-	if (!matched) {
-		for (int hop = 0; hop < 8; hop++) {
-			if (!apply_memo(out_suffix, out_cap, walk_mode,
-					tawcroot_memos, tawcroot_n_memos)) break;
-			char *tmp = scratch->buf[2];
-			size_t i = 0;
-			e = tawc_str_append(tmp, TAWCROOT_PATH_SCRATCH_SIZE,
-					    &i, "/");
-			if (!e) e = tawc_str_append(tmp, TAWCROOT_PATH_SCRATCH_SIZE,
-						    &i, out_suffix);
-			if (!e) e = tawcroot_path_fold_absolute(tmp, out_suffix,
-								out_cap);
-			if (e < 0) { r.err = e; return r; }
-		}
-		matched = route_through_binds(&r, out_suffix);
-	}
 	if (!matched) {
 		int token_hit = 0;
 		e = tawcroot_path_resolve_symlinks(root_fd, out_suffix, out_cap,

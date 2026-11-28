@@ -209,88 +209,6 @@ long tawcroot_fd_to_guest_abs(int fd, char *out, size_t out_cap)
 	return tawcroot_host_path_to_guest_abs(host, (size_t)n, out, out_cap);
 }
 
-/* Well-known-symlink memoization. After fold_absolute, the orchestrator
- * checks each memoized src against the path's leading components
- * (component boundary required). If matched, the prefix is replaced
- * with the target and the fold re-runs so any `..`/`.` in the target
- * collapses. Stored targets are always rootfs-root-anchored: a
- * relative symlink target is relative to the symlink's PARENT
- * directory, so memo_one prepends the src's parent ("usr/sbin" → "bin"
- * is stored as "usr/bin"; "var/run" → "../run" as "var/../run", which
- * the re-fold collapses to "run").
- *
- * The hit set is the typical glibc-rootfs symlink layout. Bumps go
- * through this table, not run-time discovery — finder cost is paid
- * once at init. The match logic itself lives in path_orchestrate.c so
- * tests can supply their own table. */
-#define MEMO_MAX 16
-
-struct tawcroot_symlink_memo tawcroot_memos[MEMO_MAX];
-size_t                       tawcroot_n_memos = 0;
-
-static void memo_one(const char *prefix)
-{
-	if (tawcroot_n_memos >= MEMO_MAX) return;
-	size_t plen = tawc_strlen(prefix);
-	if (plen + 1 > sizeof tawcroot_memos[0].src) return;
-
-	char buf[256];
-	long n = TAWC_RAW(TAWC_SYS_readlinkat, tawcroot_rootfs_fd,
-			  (long)prefix, (long)buf, (long)sizeof buf,
-			  0, 0);
-	if (n <= 0) return;
-	if ((size_t)n == sizeof buf) return;  /* truncated — skip memo */
-	buf[n] = 0;
-
-	struct tawcroot_symlink_memo *m = &tawcroot_memos[tawcroot_n_memos++];
-	for (size_t i = 0; i < plen; i++) m->src[i] = prefix[i];
-	m->src[plen] = 0;
-	m->src_len = plen;
-
-	int abs = (buf[0] == '/');
-	const char *t = abs ? buf + 1 : buf;
-	while (*t == '/') t++;
-	size_t tlen = tawc_strlen(t);
-
-	/* Root-anchor the stored target. A relative symlink target is
-	 * relative to the symlink's parent directory, so prepend src's
-	 * parent (everything up to and including the last '/'); an
-	 * absolute target is already root-anchored once the leading '/'
-	 * is stripped. */
-	size_t off = 0;
-	if (!abs) {
-		size_t parent_len = plen;
-		while (parent_len > 0 && prefix[parent_len - 1] != '/')
-			parent_len--;
-		if (parent_len + tlen + 1 > sizeof m->target) {
-			tawcroot_n_memos--;
-			return;
-		}
-		for (size_t i = 0; i < parent_len; i++)
-			m->target[i] = prefix[i];
-		off = parent_len;
-	}
-	if (off + tlen + 1 > sizeof m->target) {
-		tawcroot_n_memos--;
-		return;
-	}
-	for (size_t i = 0; i < tlen; i++) m->target[off + i] = t[i];
-	m->target[off + tlen] = 0;
-	m->target_len = off + tlen;
-}
-
-void tawcroot_path_memoize_well_known(void)
-{
-	tawcroot_n_memos = 0;
-	memo_one("lib");
-	memo_one("lib64");
-	memo_one("usr/lib64");
-	memo_one("bin");
-	memo_one("sbin");
-	memo_one("usr/sbin");
-	memo_one("var/run");
-}
-
 long tawcroot_path_add_bind(const char *src_host, const char *dst_guest,
                             int read_only)
 {
@@ -351,11 +269,6 @@ long tawcroot_path_add_bind(const char *src_host, const char *dst_guest,
 	tawcroot_n_binds++;
 	return 0;
 }
-
-/* `tawcroot_path_fold_absolute` is implemented in `path_fold.c` (pure,
- * no syscalls — also linked into the cleat unit-test orchestrator).
- * The post-fold orchestration (bind → memo → resolver → bind) is in
- * `path_orchestrate.c`. */
 
 /* Open a guest path read-only through the current root view. Falls
  * back to the host fs when no rootfs is configured (the legacy --exec /

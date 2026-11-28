@@ -89,6 +89,65 @@ static long splice_target(const char *suf, size_t suf_len,
 	return 0;
 }
 
+/* Well-known-symlink memo: the readlink targets of the typical rootfs
+ * links (lib -> usr/lib, ...), read once per root view so the walk
+ * skips the syscall for the most common first components. Stale if the
+ * guest replaces one of these links mid-process (accepted). Two sets,
+ * swapped by pointer on rebuild (chroot), so a concurrent walk reads a
+ * complete set; a walk spanning two rebuilds is not covered. */
+#define MEMO_MAX 8
+
+struct memo {
+	unsigned char src_len, target_len;
+	char src[16];
+	char target[128];
+};
+
+struct memo_set {
+	size_t      n;
+	struct memo e[MEMO_MAX];
+};
+
+static struct memo_set        g_memo_sets[2];
+static const struct memo_set *g_memo;
+
+void tawcroot_path_memoize_well_known(void)
+{
+	static const char *const names[] = {
+		"lib", "lib64", "usr/lib64", "bin", "sbin", "usr/sbin", "var/run",
+	};
+	struct memo_set *set = g_memo == &g_memo_sets[0] ? &g_memo_sets[1]
+							 : &g_memo_sets[0];
+	set->n = 0;
+	for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
+		struct memo *m = &set->e[set->n];
+		long n = TAWC_RAW(TAWC_SYS_readlinkat, tawcroot_rootfs_fd,
+				  (long)names[i], (long)m->target,
+				  (long)sizeof m->target, 0, 0);
+		if (n <= 0 || (size_t)n >= sizeof m->target) continue;
+		m->target_len = (unsigned char)n;
+		m->src_len = (unsigned char)tawc_str_copy(m->src, sizeof m->src,
+							  names[i]);
+		set->n++;
+	}
+	__atomic_store_n(&g_memo, set, __ATOMIC_RELEASE);
+}
+
+/* Memoized target of the prefix suf[0..len) into `out`, or -1. */
+static long memo_readlink(const struct memo_set *set, const char *suf,
+			  size_t len, char *out)
+{
+	if (!set) return -1;
+	for (size_t i = 0; i < set->n; i++) {
+		const struct memo *m = &set->e[i];
+		if (m->src_len != len || memcmp(m->src, suf, len) != 0)
+			continue;
+		memcpy(out, m->target, m->target_len);
+		return m->target_len;
+	}
+	return -1;
+}
+
 /* Readlink a hardlink-emulation link object by token. A store still
  * LATENT is opened here, on the first token actually met. */
 static long readlink_store(const char *tok, char *out, size_t cap)
@@ -108,6 +167,7 @@ long tawcroot_path_resolve_symlinks(int root_fd, char *suf, size_t cap,
 	char *tmp    = scratch->buf[1];
 	int   hops   = 0;
 	size_t i     = 0;
+	const struct memo_set *memo = __atomic_load_n(&g_memo, __ATOMIC_ACQUIRE);
 
 	for (;;) {
 		size_t len = tawc_strlen(suf);
@@ -119,12 +179,16 @@ long tawcroot_path_resolve_symlinks(int root_fd, char *suf, size_t cap,
 		/* NOFOLLOW / PARENT_*: the syscall takes the leaf as-is. */
 		if (end >= len && mode != TAWCROOT_PATH_FOLLOW) return 0;
 
-		char saved = suf[end];
-		suf[end] = 0;
-		/* Full buffer: a return of exactly its size means truncated. */
-		long n = TAWC_RAW(TAWC_SYS_readlinkat, root_fd, (long)suf,
-				  (long)target, TAWCROOT_PATH_SCRATCH_SIZE, 0, 0);
-		suf[end] = saved;
+		long n = memo_readlink(memo, suf, end, target);
+		if (n < 0) {
+			char saved = suf[end];
+			suf[end] = 0;
+			/* Full buffer: a return of its size means truncated. */
+			n = TAWC_RAW(TAWC_SYS_readlinkat, root_fd, (long)suf,
+				     (long)target, TAWCROOT_PATH_SCRATCH_SIZE,
+				     0, 0);
+			suf[end] = saved;
+		}
 
 		if (n == TAWC_EINVAL) continue;      /* not a symlink */
 		if (n == TAWC_ENOENT) return 0;      /* the syscall reports it */
