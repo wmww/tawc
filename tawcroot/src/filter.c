@@ -31,11 +31,13 @@ long tawcroot_set_no_new_privs(void)
 	return tawc_prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
 }
 
+#ifdef TAWCROOT_TESTHOST
 long tawcroot_install_smoke_filter(int trap_syscall_nr)
 {
 	int one[1] = { trap_syscall_nr };
 	return tawcroot_install_filter(one, 1);
 }
+#endif
 
 long tawcroot_install_filter(const int *trap_nrs, size_t n_traps)
 {
