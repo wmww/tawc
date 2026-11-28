@@ -1023,8 +1023,9 @@ ls_test(linkstore_lxattr_hits_object)
 		test_int_eq(th_sys(TAWC_SYS_lgetxattr, "/run/f", "user.k",
 				   val, sizeof val, 0, 0), 1);
 		test_int_eq(val[0], 'w');
-		test_true(th_sys(TAWC_SYS_llistxattr, "/run/f", val,
-				 sizeof val, 0, 0, 0) > 0);
+		char names[256];  /* security.selinux may be listed too */
+		test_true(th_sys(TAWC_SYS_llistxattr, "/run/f", names,
+				 sizeof names, 0, 0, 0) > 0);
 		test_int_eq(th_sys(TAWC_SYS_lremovexattr, "/run/l1", "user.k",
 				   0, 0, 0, 0), 0);
 	}
