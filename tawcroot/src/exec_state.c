@@ -134,6 +134,7 @@ long tawcroot_exec_state_finish(void *buf, size_t cap, size_t *len,
 			h->has_identity = 1;
 			h->identity     = *ex->identity;
 		}
+		h->sigmask = ex->sigmask;
 	}
 	h->string_bytes = (uint32_t)(*len - HDR);
 	return 0;
@@ -263,6 +264,7 @@ long tawcroot_exec_state_read(const void *buf, size_t buf_size,
 	}
 	out->has_identity = h->has_identity ? 1 : 0;
 	if (h->has_identity) out->identity = h->identity;
+	out->sigmask = h->sigmask;
 	return 0;
 }
 

@@ -21,6 +21,7 @@
 #include "path.h"
 #include "raw_sys.h"
 #include "rescue.h"
+#include "signal_shadow.h"
 #include "supervisor.h"
 #include "tawc_uapi.h"
 
@@ -30,6 +31,7 @@
 #define MAP_PA    (TAWC_MM_MAP_PRIVATE | TAWC_MM_MAP_ANON)
 
 #define TAWC_LDR_PATH_MAX 4096
+#define SIGSYS_BIT        (1ULL << (31 - 1))
 
 #define LOADER_FAIL(code) tawc_exit_group(code)
 
@@ -510,8 +512,13 @@ void tawcroot_loader_exec_child(int state_fd, const char *platform)
 			.shm_names        = st.shm_name,
 			.shm_fds          = st.shm_fd,
 			.n_shm            = st.n_shm,
+			.sigmask          = st.sigmask & ~SIGSYS_BIT,
 		};
 		tawcroot_supervisor_init(&sa);
+		if (st.sigmask & SIGSYS_BIT)
+			tawc_sigshadow_blocked_set(
+				(int)TAWC_RAW(TAWC_SYS_gettid, 0, 0, 0, 0, 0, 0),
+				1);
 
 		/* Root-view RO bit (guest chrooted into an RO bind before
 		 * this exec): restore alongside the rest of the view. */

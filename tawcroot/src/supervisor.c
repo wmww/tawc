@@ -141,23 +141,16 @@ void tawcroot_supervisor_init(const struct tawcroot_supervisor_args *args)
 	long inst = tawcroot_install_handler();
 	if (inst != 0) tawc_exit_group(94);
 
-	/* (8) Reset the inherited signal mask before any further trap-
-	 * driven syscalls. Several launchers inherit a non-empty mask:
-	 *   - The JVM that spawned `/system/bin/sh` -> ProcessBuilder routinely
-	 *     blocks SIGCHLD/SIGPIPE/SIGUSR1/SIGSYS; that bitset persists
-	 *     through fork+execve into us.
-	 *   - In the --exec-child path, the SIGSYS handler that re-exec'd
-	 *     us was running with SIGSYS auto-masked (siginfo handler
-	 *     contract), and the execveat inherits that bit. Bash and other
-	 *     shells additionally block SIGSYS before fork+execve.
-	 * With SIGSYS blocked, the kernel kills the process by default
-	 * instead of invoking our handler; with other signals blocked,
-	 * daemons spawned later (gpg-agent, anything that select()'s on
-	 * SIGCHLD) hang. Fresh empty mask matches a clean login shell. */
+	/* (8) Replace the inherited signal mask. A blocked SIGSYS makes
+	 * the kernel kill on the next trap. The top-level entry starts
+	 * empty: the JVM that spawns us routinely blocks SIGCHLD/SIGPIPE/
+	 * SIGUSR1/SIGSYS, and daemons started later would hang on them.
+	 * --exec-child restores the guest's mask (execve keeps it); its
+	 * inherited mask is the handler's block-all. */
 	{
-		uint64_t empty = 0;
+		uint64_t mask = args->sigmask;
 		(void)TAWC_RAW(TAWC_SYS_rt_sigprocmask, 2 /*SIG_SETMASK*/,
-		               (long)&empty, 0, 8, 0, 0);
+		               (long)&mask, 0, 8, 0, 0);
 	}
 
 	/* (9) Stash /proc/self/exe (libtawcroot's host path) so the

@@ -63,6 +63,7 @@
 #pragma once
 
 #include <stddef.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -81,6 +82,7 @@ struct tawcroot_exec_prep {
 long tawcroot_exec_handler_prepare(const char *path,
                                    const char *const *argv,
                                    const char *const *envp,
+                                   uint64_t sigmask,
                                    struct tawcroot_exec_prep *prep);
 
 /* Phase 2: execveat self as `--exec-child <mfd>`. Never returns on

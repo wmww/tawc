@@ -79,7 +79,7 @@ extern "C" {
  * Version 8: argv/envp become regions (no per-string offset arrays, no
  * argc/envc caps), and the proctitle string is replaced by
  * cmdline_bytes; commit() builds the title itself. */
-#define TAWCROOT_EXEC_STATE_VERSION 8
+#define TAWCROOT_EXEC_STATE_VERSION 9
 /* Must hold the whole bind and /dev/shm tables (TAWCROOT_MAX_BINDS,
  * TAWCROOT_SHM_MAX; asserted in exec_handler.c). */
 #define TAWCROOT_EXEC_STATE_MAX_BINDS 32
@@ -127,6 +127,7 @@ typedef struct {
 	 * (restore keeps the register-time root defaults). */
 	uint32_t      has_identity;
 	tawc_identity identity;
+	uint64_t      sigmask;   /* guest blocked mask, SIGSYS = shadow bit */
 } tawcroot_exec_state_header;
 
 /* Result of unpacking. Pointers reference the caller's buffer
@@ -158,6 +159,7 @@ typedef struct {
 	int          shm_fd[TAWCROOT_EXEC_STATE_MAX_SHM];
 	int           has_identity;
 	tawc_identity identity;      /* valid iff has_identity */
+	uint64_t      sigmask;
 } tawcroot_exec_state;
 
 /* Optional inputs for the writer — may all be NULL/0 to indicate "no
@@ -175,6 +177,7 @@ typedef struct {
 	const char *const *shm_name;        /* size n_shm */
 	const int         *shm_fd;          /* size n_shm */
 	const tawc_identity *identity;      /* may be NULL */
+	uint64_t           sigmask;
 } tawcroot_exec_state_extras;
 
 /* ---- Writer ----

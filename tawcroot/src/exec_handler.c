@@ -246,6 +246,7 @@ static long collect_strings(struct collect *c, const char *const *arr,
 long tawcroot_exec_handler_prepare(const char *path,
                                    const char *const *argv,
                                    const char *const *envp,
+                                   uint64_t sigmask,
                                    struct tawcroot_exec_prep *prep)
 {
 	if (!path || !prep) return TAWC_EINVAL;
@@ -363,6 +364,7 @@ long tawcroot_exec_handler_prepare(const char *path,
 	tawc_identity ident_snap;
 	tawcroot_identity_get(&ident_snap);
 	extras.identity = &ident_snap;
+	extras.sigmask  = sigmask;
 
 	if (tawcroot_rootfs_fd >= 0 && tawcroot_rootfs_host_path_len > 0) {
 		extras.rootfs_host = tawcroot_rootfs_host_path;
@@ -583,7 +585,7 @@ long tawcroot_exec_handler_perform(const char *path,
 		if (u < 0) return u;
 	}
 	struct tawcroot_exec_prep prep;
-	long r = tawcroot_exec_handler_prepare(path, argv, envp, &prep);
+	long r = tawcroot_exec_handler_prepare(path, argv, envp, 0, &prep);
 	if (r < 0) return r;
 	return tawcroot_exec_handler_commit(&prep);
 }

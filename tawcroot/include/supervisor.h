@@ -27,6 +27,7 @@
 #pragma once
 
 #include <stddef.h>
+#include <stdint.h>
 
 struct tawcroot_supervisor_args {
 	/* Canonical absolute host path to the rootfs. The caller is
@@ -61,6 +62,10 @@ struct tawcroot_supervisor_args {
 	const char *const *shm_names;
 	const int        *shm_fds;
 	size_t              n_shm;
+
+	/* Signal mask to install (never SIGSYS): 0 at the top-level entry,
+	 * the guest's pre-exec mask in --exec-child. */
+	uint64_t sigmask;
 };
 
 /* Sets up the tawcroot supervisor view in this process. On any step

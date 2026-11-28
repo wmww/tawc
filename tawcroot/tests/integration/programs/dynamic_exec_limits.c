@@ -1,5 +1,5 @@
-/* Exec-limit probe: runs a set of execve experiments around the
- * kernel's argv/envp limits and prints one "name: outcome" line each.
+/* Exec probe: runs a set of execve experiments (argv/envp limits,
+ * state that survives exec) and prints one "name: outcome" line each.
  * The test runs it natively and under tawcroot and requires identical
  * output, so tawcroot is compared against the kernel, not against
  * constants baked into the test.
@@ -8,7 +8,9 @@
  *
  * Exec targets are this binary in a check mode (argv[1] after shebang
  * rewriting): "ok" exits 0; "count N" exits 0 iff argc == N; "cmdline"
- * exits 0 iff /proc/self/cmdline is exactly the NUL-joined argv.
+ * exits 0 iff /proc/self/cmdline is exactly the NUL-joined argv;
+ * "sigmask [sys]" exits 0 iff SIGUSR1+SIGCHLD (+SIGSYS) are blocked
+ * and SIGUSR1 is pending.
  *
  * Outcomes: "ok", "exit N", "signal N", or the execve errno name.
  */
@@ -16,6 +18,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -27,6 +30,7 @@
 static const char *self;
 static char tmpdir[1024];
 static size_t max_strlen;       /* MAX_ARG_STRLEN incl. NUL */
+static sigset_t pre_block;      /* blocked (and SIGUSR1 raised) pre-exec */
 
 static size_t budget(rlim_t stack)
 {
@@ -72,6 +76,10 @@ static void try_exec(const char *name, const char *path, char **argv,
 		if (stack) setrlimit(RLIMIT_STACK, &rl);
 		struct rlimit al = { as, as };
 		if (as) setrlimit(RLIMIT_AS, &al);
+		if (sigismember(&pre_block, SIGUSR1)) {
+			sigprocmask(SIG_BLOCK, &pre_block, NULL);
+			raise(SIGUSR1);
+		}
 		execve(path, argv, envp);
 		int e = errno;
 		(void)!write(pfd[1], &e, sizeof e);
@@ -204,6 +212,38 @@ static void report(void)
 	if (f) fclose(f);
 	try_exec("small_exec_tight_as", self, plain, noenv, 8 * MiB,
 	         (rlim_t)vm * 1024 + 48 * MiB);
+
+	/* The blocked mask and pending signals survive execve. */
+	sigemptyset(&pre_block);
+	sigaddset(&pre_block, SIGUSR1);
+	sigaddset(&pre_block, SIGCHLD);
+	char *sm[] = { "x", "sigmask", NULL };
+	try_exec("sigmask_kept", self, sm, noenv, 8 * MiB, 0);
+	sigaddset(&pre_block, SIGSYS);
+	char *sms[] = { "x", "sigmask", "sys", NULL };
+	try_exec("sigmask_sigsys_kept", self, sms, noenv, 8 * MiB, 0);
+	sigemptyset(&pre_block);
+}
+
+static int check_sigmask(int argc, char **argv)
+{
+	int sys = argc > 2 && !strcmp(argv[2], "sys");
+	sigset_t cur, pend;
+	sigprocmask(SIG_BLOCK, NULL, &cur);
+	sigpending(&pend);
+	if (!sigismember(&cur, SIGUSR1) || !sigismember(&cur, SIGCHLD)) return 3;
+	if (sigismember(&cur, SIGSYS) != sys) return 4;
+	if (sigismember(&cur, SIGTERM)) return 5;
+	if (!sigismember(&pend, SIGUSR1)) return 6;
+	/* The kernel's view too (/proc never shows the SIGSYS shadow). */
+	FILE *f = fopen("/proc/self/status", "r");
+	char line[256];
+	unsigned long long blk = 0;
+	while (f && fgets(line, sizeof line, f))
+		if (sscanf(line, "SigBlk: %llx", &blk) == 1) break;
+	if (f) fclose(f);
+	unsigned long long want = 1ull << (SIGUSR1 - 1) | 1ull << (SIGCHLD - 1);
+	return (blk & want) == want ? 0 : 7;
 }
 
 static int check_cmdline(int argc, char **argv)
@@ -237,6 +277,7 @@ int main(int argc, char **argv)
 	if (!strcmp(argv[1], "count"))
 		return argc >= 3 && argc == atoi(argv[2]) ? 0 : 3;
 	if (!strcmp(argv[1], "cmdline")) return check_cmdline(argc, argv);
+	if (!strcmp(argv[1], "sigmask")) return check_sigmask(argc, argv);
 	if (!strcmp(argv[1], "report") && argc == 4) {
 		self = argv[2];
 		snprintf(tmpdir, sizeof tmpdir, "%s", argv[3]);

@@ -85,6 +85,7 @@ test(exec_limits_match_kernel)
 		"path_4095: ENOENT", "path_4096: ENAMETOOLONG",
 		"argv_bad_ptr: EFAULT", "argv_bad_array: EFAULT",
 		"small_exec_tight_as: ok",
+		"sigmask_kept: ok", "sigmask_sigsys_kept: ok",
 	};
 	for (size_t i = 0; i < sizeof expect / sizeof expect[0]; i++) {
 		if (!has_line(&native, expect[i]))

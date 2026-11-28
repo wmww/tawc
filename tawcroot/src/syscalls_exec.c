@@ -28,6 +28,7 @@
 #include "path.h"
 #include "raw_sys.h"
 #include "rescue.h"
+#include "signal_shadow.h"
 #include "syscalls_exec.h"
 #include "tawc_uapi.h"
 #include "usercopy.h"
@@ -36,6 +37,7 @@
  * PATH_MAX bytes or more; a dirfd-joined path can legally be longer. */
 #define EXEC_PATH_MAX 4096
 #define RESOLVED_MAX  (16 * 1024)
+#define SIGSYS_BIT    (1ULL << (31 - 1))
 
 /* The exec staging state (path_buf, guest_path/resolved below and
  * exec_handler.c's reader and bind/shm export buffers) is `static` —
@@ -69,9 +71,19 @@ static void exec_unlock(void)
 	__atomic_clear(&g_exec_lock, __ATOMIC_RELEASE);
 }
 
+/* The guest's blocked mask survives execve. The real mask never holds
+ * SIGSYS; the guest's own SIGSYS block lives in the shadow. */
+static uint64_t guest_sigmask(const ucontext_t *uc)
+{
+	uint64_t m = *(const uint64_t *)&uc->uc_sigmask & ~SIGSYS_BIT;
+	int tid = (int)TAWC_RAW(TAWC_SYS_gettid, 0, 0, 0, 0, 0, 0);
+	if (tawc_sigshadow_blocked_get(tid)) m |= SIGSYS_BIT;
+	return m;
+}
+
 static long do_exec(const void *guest_path,
                     char *const *guest_argv, char *const *guest_envp,
-                    struct tawcroot_exec_prep *prep)
+                    uint64_t sigmask, struct tawcroot_exec_prep *prep)
 {
 	if (!guest_path) return TAWC_EFAULT;
 
@@ -82,7 +94,7 @@ static long do_exec(const void *guest_path,
 	return tawcroot_exec_handler_prepare(path_buf,
 	                                     (const char *const *)guest_argv,
 	                                     (const char *const *)guest_envp,
-	                                     prep);
+	                                     sigmask, prep);
 }
 
 /* execve(path, argv, envp). Both x86_64 (NR 59) and aarch64 (NR 221)
@@ -95,11 +107,11 @@ static long do_exec(const void *guest_path,
  * an execveat trap that would never come. */
 static long handle_execve(const tawcroot_syscall_args *args, ucontext_t *uc)
 {
-	(void)uc;
 	struct tawcroot_exec_prep prep;
+	uint64_t mask = guest_sigmask(uc);
 	exec_lock();
 	long r = do_exec((const void *)args->a, (char *const *)args->b,
-	                 (char *const *)args->c, &prep);
+	                 (char *const *)args->c, mask, &prep);
 	exec_unlock();
 	if (r < 0) return r;
 	/* commit() returns only on failure; on success it execveats away —
@@ -114,7 +126,7 @@ static long handle_execve(const tawcroot_syscall_args *args, ucontext_t *uc)
  * shape: execveat(fd, "", argv, envp, AT_EMPTY_PATH), plus dirfd-relative
  * non-empty paths that can be reverse-translated into the rootfs view. */
 static long execveat_locked(const tawcroot_syscall_args *args,
-                            struct tawcroot_exec_prep *prep)
+                            uint64_t mask, struct tawcroot_exec_prep *prep)
 {
 	int dirfd = (int)args->a;
 	int flags = (int)args->e;
@@ -123,7 +135,7 @@ static long execveat_locked(const tawcroot_syscall_args *args,
 	if (flags & AT_SYMLINK_NOFOLLOW) return TAWC_ENOSYS;
 	if (dirfd == AT_FDCWD)
 		return do_exec((const void *)args->b, (char *const *)args->c,
-		               (char *const *)args->d, prep);
+		               (char *const *)args->d, mask, prep);
 
 	static char guest_path[EXEC_PATH_MAX];
 	long pn = tawc_copy_string_from_guest(guest_path, sizeof guest_path,
@@ -133,7 +145,8 @@ static long execveat_locked(const tawcroot_syscall_args *args,
 	const char *const *argv = (const char *const *)args->c;
 	const char *const *envp = (const char *const *)args->d;
 	if (guest_path[0] == '/')
-		return tawcroot_exec_handler_prepare(guest_path, argv, envp, prep);
+		return tawcroot_exec_handler_prepare(guest_path, argv, envp,
+		                                     mask, prep);
 
 	if (guest_path[0] == 0 && !(flags & AT_EMPTY_PATH))
 		return TAWC_ENOENT;
@@ -154,15 +167,15 @@ static long execveat_locked(const tawcroot_syscall_args *args,
 		if (ar < 0) return ar;
 	}
 
-	return tawcroot_exec_handler_prepare(resolved, argv, envp, prep);
+	return tawcroot_exec_handler_prepare(resolved, argv, envp, mask, prep);
 }
 
 static long handle_execveat(const tawcroot_syscall_args *args, ucontext_t *uc)
 {
-	(void)uc;
 	struct tawcroot_exec_prep prep;
+	uint64_t mask = guest_sigmask(uc);
 	exec_lock();
-	long r = execveat_locked(args, &prep);
+	long r = execveat_locked(args, mask, &prep);
 	exec_unlock();
 	if (r < 0) return r;
 	/* See handle_execve. */
