@@ -1,14 +1,6 @@
-/* SIGSYS handler.
- *
- * The foundation smoke uses the observation slot to prove the
- * filter/handler contract: record what it saw and return -ENOSYS via
- * ucontext rewrite. Production dispatch uses the same hot-path
- * constraints (no malloc, no stdio, no libc with hidden state). See notes/tawcroot/sigsys-handler.md
- * "SIGSYS handler" and "Why the handler is async-signal-safe".
- *
- * The foundation smoke reads `tawcroot_handler_observe()` after triggering
- * a TRAP to validate that the handler ran and saw the right thing.
- */
+/* SIGSYS handler (handler.c). The observation slot is a testhost-only
+ * hatch: the foundation smoke reads it after a trap to check what the
+ * handler saw. */
 
 #pragma once
 
@@ -28,10 +20,7 @@ typedef struct {
 /* Install the SIGSYS handler. Returns 0 / -errno (raw syscall). */
 long tawcroot_install_handler(void);
 
-/* Read the most-recent observation. Returns a snapshot — the caller may
- * inspect any field. Single-threaded testhost only (one writer, one
- * reader, plain stores). Defined only under TAWCROOT_TESTHOST; a
- * production caller fails at link. */
+/* The most recent trap's observation. Single-threaded testhost only. */
 #ifdef TAWCROOT_TESTHOST
 void tawcroot_handler_observe(tawcroot_handler_obs *out);
 #endif

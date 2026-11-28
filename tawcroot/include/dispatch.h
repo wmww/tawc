@@ -1,20 +1,13 @@
-/* Dispatch table — one function pointer per syscall number.
+/* Dispatch table: one handler per syscall number, plus optional filter
+ * predicates. Written at init only, so the SIGSYS handler reads it
+ * without locking.
  *
- * The SIGSYS handler reads the trapped syscall number, looks up the
- * corresponding handler, calls it with `(args, uc)`, and writes the
- * return value back into ucontext. Empty slots return -ENOSYS — see
- * notes/tawcroot/sigsys-handler.md "SIGSYS handler" (we deliberately do NOT abort on
- * unexpected TRAP because Android's stacked filter can hand us
- * syscalls we didn't ask for, and that should soft-fail to ENOSYS).
+ * Unregistered numbers dispatch to -ENOSYS rather than aborting:
+ * Android's stacked filter can trap syscalls we never asked for
+ * (notes/tawcroot/sigsys-handler.md "SIGSYS handler").
  *
- * Table size is one larger than the highest trapped syscall number;
- * we size it conservatively to cover both arches' top numbers we care
- * about. Storage is a flat C array — no malloc, no STC, async-signal
- * safe to read from the handler.
- *
- * Handlers must themselves stay async-signal-safe: no malloc, no
- * stdio, no libc with hidden mutable state. Local stack-only state.
- */
+ * Handlers must stay async-signal-safe: no malloc, no stdio, no libc
+ * with hidden state, stack-local state only. */
 
 #pragma once
 
@@ -52,13 +45,10 @@ long tawcroot_deny_enosys(const tawcroot_syscall_args *args, ucontext_t *uc);
 long tawcroot_deny_eperm(const tawcroot_syscall_args *args, ucontext_t *uc);
 tawcroot_handler_fn tawcroot_dispatch_get(int nr);
 
-/* Register every handler we ship today. Single source of
- * truth for "what's in the trap set"; the BPF filter generator reads
- * the same list. */
+/* Register every handler: the single source of truth for the trap
+ * set, which the filter reads. */
 void tawcroot_dispatch_init(void);
 
-/* Returns the trap-syscall list for the BPF filter generator. The caller
- * passes a buffer; we fill it with syscall numbers in ascending
- * NR order (a table scan, not install order) and return the count. The
- * list is the union of "every syscall with a non-NULL dispatch slot". */
+/* Fill `out` with every registered number, ascending; returns the
+ * total count, which may exceed `out_cap`. */
 size_t tawcroot_dispatch_trap_list(int *out, size_t out_cap);

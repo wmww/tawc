@@ -1,22 +1,11 @@
-/* SIGSYS handler.
+/* SIGSYS handler. Async-signal-safe by construction
+ * (notes/tawcroot/sigsys-handler.md "Why the handler is
+ * async-signal-safe"): reads the ucontext, dispatches, writes the
+ * return value back into the saved register frame.
  *
- * Async-signal-safe by construction (notes/tawcroot/sigsys-handler.md "Why the handler
- * is async-signal-safe"): no malloc, no stdio, no libc calls with hidden
- * mutable state. Just reads ucontext, optionally inspects siginfo, and
- * writes a return value back into the saved register frame.
- *
- * The recorded `tawcroot_handler_obs` is a single-slot snapshot — one
- * writer per TRAP, plain stores, single-threaded testhost only (see the
- * caveat at its definition). The dispatch table handles production
- * traps; the observation slot stays around as a test/debug hatch.
- *
- * We rely on rt_sigaction directly (not bionic's libc wrapper) because
- * we link `-nostdlib`. On x86_64 the kernel mandates SA_RESTORER and a
- * user-supplied trampoline. On aarch64 the kernel falls back to a VDSO
- * trampoline only when SA_RESTORER is unset — we DO set it, so our
- * trampoline is what actually runs on both arches. It lives in
- * arch/<arch>_stub.S as `tawcroot_sigreturn_trampoline`.
- */
+ * rt_sigaction is issued raw. Both arches get SA_RESTORER and our
+ * trampoline (arch/<arch>_stub.S): x86_64 requires one, and arm64 uses
+ * sa_restorer when the flag is set. */
 
 #include <stddef.h>
 #include <stdint.h>
@@ -55,24 +44,8 @@ struct kernel_sigaction {
 
 extern void tawcroot_sigreturn_trampoline(void);
 
-/* Foundation-smoke debug observation slot. Per review finding D2 the production
- * handler should not write to a mutable process-wide global on every
- * TRAP — that's contention for multi-threaded guests and violates the
- * "no mutable handler state without snapshot rules" principle from
- * notes/tawcroot/sigsys-handler.md "Threading and `vfork` invariants". Gate it behind
- * TAWCROOT_TESTHOST so production stays clean; testhost binaries keep
- * the slot for the smoke driver.
- *
- * Single-threaded-only: writes to g_obs are *not* race-free under a
- * multi-threaded guest. Two threads trapping concurrently will
- * interleave the field stores below, and tawcroot_handler_observe
- * may snapshot a half-updated record. This is acceptable because the
- * existing testhost smoke (smoke.c, child.c, rootfs_smoke.c) is
- * single-threaded by construction. The day someone writes a
- * multi-threaded handler test, this slot needs the same seqlock
- * treatment as the SIGSYS-shadow state in signal_shadow.c — until
- * then the simpler plain-store form keeps the test driver code
- * ergonomic. */
+/* Last-trap snapshot for the testhost smoke drivers, which are
+ * single-threaded: plain stores, no snapshot protocol. */
 #ifdef TAWCROOT_TESTHOST
 static volatile tawcroot_handler_obs g_obs;
 #endif
@@ -85,12 +58,9 @@ static void sigsys_handler(int sig, siginfo_t *info, void *ucontext)
 {
 	(void)sig;
 
-	/* Only seccomp-delivered SIGSYS carries a syscall frame. A
-	 * user-raised SIGSYS (kill/tgkill/raise — not trapped) would have
-	 * us read garbage "args" from an interrupted-code ucontext and,
-	 * worse, clobber a live register via write_return on resume. The
-	 * kernel default for SIGSYS is process death; match it loudly
-	 * (notes/tawcroot/sigsys-handler.md "SIGSYS handler": abort if not seccomp). */
+	/* Only seccomp-delivered SIGSYS carries a syscall frame; a
+	 * guest-raised one would have us clobber a live register. The
+	 * kernel default for SIGSYS is death; die. */
 	if (info->si_code != SYS_SECCOMP) {
 		tawc_io_str("tawcroot: non-seccomp SIGSYS (si_code=");
 		tawc_io_dec(info->si_code);
@@ -109,22 +79,11 @@ static void sigsys_handler(int sig, siginfo_t *info, void *ucontext)
 	tawc_sigalt_ensure(&uc->uc_stack, tawc_sigalt_apply_kernel);
 
 #ifdef TAWCROOT_TESTHOST
-	/* siginfo_t fields populated by the kernel for SIGSYS:
-	 *   si_signo, si_errno, si_code (== SYS_SECCOMP for our case),
-	 *   si_call_addr, si_syscall, si_arch.
-	 * Bionic exposes these as macros that expand to
-	 * `_sifields._sigsys._call_addr` etc., so don't reuse the names
-	 * for locals — the macro hides the field in unpredictable ways. */
+	/* Bionic's si_* macros expand to _sifields paths: don't reuse
+	 * the names for locals. */
 	int   sc_code     = info->si_code;
 	void *sc_addr     = info->si_call_addr;
-	int   sc_syscall  = info->si_syscall;
 	int   sc_arch     = info->si_arch;
-	(void)sc_syscall;
-
-	/* Update the snapshot. Plain stores; see the single-threaded-only
-	 * caveat above — under a multi-threaded testhost driver these
-	 * fields would race across CPUs. The volatile qualifier prevents
-	 * the compiler from caching reads in the test driver. */
 	g_obs.last_nr         = args.nr;
 	g_obs.last_arg0       = args.a;
 	g_obs.last_call_addr  = (uintptr_t)sc_addr;
@@ -134,12 +93,8 @@ static void sigsys_handler(int sig, siginfo_t *info, void *ucontext)
 	g_obs.calls          += 1;
 #endif
 
-	/* Dispatch. Empty slots fall through to -ENOSYS — see comment in
-	 * include/dispatch.h about Android's stacked filter potentially
-	 * delivering TRAPs we didn't ask for. The call goes through the
-	 * rescue wrapper (rescue.h), which owns the lazy DAC-override
-	 * retry; on everything but an -EACCES at virtual root it is a
-	 * plain table lookup plus a slot claim. */
+	/* Unregistered numbers (traps only Android's filter asked for)
+	 * get -ENOSYS; see dispatch.h. */
 	long rv = tawcroot_dispatch_call(&args, uc);
 #ifdef TAWCROOT_TRACE
 	{
@@ -167,9 +122,6 @@ static void sigsys_handler(int sig, siginfo_t *info, void *ucontext)
 #ifdef TAWCROOT_TESTHOST
 void tawcroot_handler_observe(tawcroot_handler_obs *out)
 {
-	/* Single-reader snapshot. Volatile reads + a compiler barrier are
-	 * enough on x86_64 / aarch64 for our purpose: the handler is the
-	 * only writer and runs synchronously on the trapping thread. */
 	tawcroot_handler_obs s;
 	s.calls          = g_obs.calls;
 	s.last_nr        = g_obs.last_nr;
@@ -195,18 +147,10 @@ long tawcroot_install_handler(void)
 	 * handle_sigaltstack keeps guest altstacks big enough for us. */
 	sa.sa_flags     = SA_SIGINFO | SA_RESTORER | SA_ONSTACK;
 	sa.sa_restorer  = tawcroot_sigreturn_trampoline;
-	/* Mask every catchable signal for the handler's duration. The
-	 * kernel auto-masks the trapping signal (SIGSYS) while we run,
-	 * but other queued signals stay deliverable — and a nested
-	 * signal handler that issues a seccomp-trapped syscall produces
-	 * a SIGSYS that's *blocked* (because our outer SIGSYS handler is
-	 * still in flight). RET_TRAP on a blocked-and-pending SIGSYS
-	 * has only one outcome: the kernel kills the process with
-	 * default-action SIGSYS, no handler dispatch. Repro: pacman-key
-	 * `gpg --import manjaro-arm.gpg` reaps a child via SIGCHLD that
-	 * fires inside our rt_sigprocmask handler; bash's SIGCHLD code
-	 * then calls rt_sigprocmask, RET_TRAP, kill. SIGKILL/SIGSTOP
-	 * can't be masked; the kernel silently drops those bits. */
+	/* Mask every signal while we run: a guest handler interrupting
+	 * us would trap with SIGSYS blocked, which the kernel turns into
+	 * a kill (bash's SIGCHLD handler during our rt_sigprocmask, in
+	 * pacman-key). */
 	sa.sa_mask      = ~(uint64_t)0;
 
 	/* sigsetsize = 8 (size of kernel sigset_t on lp64). */

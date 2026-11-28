@@ -59,21 +59,6 @@
 # define SIG_SETMASK 2
 #endif
 
-/* Shadow state for the guest's SIGSYS view lives in signal_shadow.c.
- * Two pieces, scoped differently:
- *   - The sigaction is process-global (POSIX dispositions are
- *     process-wide), protected by a seqlock against concurrent
- *     sigaction(SIGSYS) calls from multiple threads.
- *   - The "blocked" bit is per-thread (POSIX masks are per-thread),
- *     stored in a TID-keyed open-address table — the kernel mask in
- *     uc->uc_sigmask is per-thread for free, but we strip SIGSYS from
- *     it to keep traps coming, so the shadow has to live separately.
- * Sizing of the action buffer (TAWC_KERN_SIGACTION_SIZE) is exposed
- * via signal_shadow.h: handler ptr (8) + flags (8) + sa_restorer (8)
- * + mask (8) = 32 on both arches (both define SA_RESTORER).
- * (Earlier revs oversized to 64; over-read past the guest struct in
- * both directions, review finding B2.) */
-
 /* seccomp(2) filter-flag bits the kernel knows (kernel/seccomp.c, as of
  * 6.x). Unknown bits get the kernel's -EINVAL. */
 #define TAWC_SECCOMP_FLAG_TSYNC        0x01UL
@@ -274,16 +259,8 @@ static uint64_t *uc_sigmask_word(ucontext_t *uc)
 	return (uint64_t *)&uc->uc_sigmask;
 }
 
-/* State-mutation order:
- *  1. read guest_set into a local
- *  2. compute new kmask + new_blocked locally
- *  3. mutate uc->uc_sigmask in place
- *  4. copy_to_guest old mask; on EFAULT, roll back uc->uc_sigmask
- *  5. publish blocked shadow via tawc_sigshadow_blocked_set if and
- *     only if step 4 succeeded AND new_blocked changed
- *
- * Step 5 is conditional and unconditionally last, so there's no
- * shadow-rollback path. */
+/* The kernel mask change goes into uc_sigmask (applied by sigreturn);
+ * the shadow bit is published last, only once nothing can fail. */
 static long handle_rt_sigprocmask(const tawcroot_syscall_args *args,
 				  ucontext_t *uc)
 {
@@ -293,8 +270,8 @@ static long handle_rt_sigprocmask(const tawcroot_syscall_args *args,
 	size_t sigsetsize  = (size_t)args->d;
 
 	if (sigsetsize != 8) return TAWC_EINVAL;
-	/* No-op call (the kernel returns 0 immediately for this shape).
-	 * Short-circuit before issuing gettid + a shadow table probe. */
+	/* Nothing to set or report: the kernel returns 0 too, even for a
+	 * bad `how`. */
 	if (!guest_set && !guest_oldset) return 0;
 
 	uint64_t set_val = 0;
@@ -307,10 +284,6 @@ static long handle_rt_sigprocmask(const tawcroot_syscall_args *args,
 
 	uint64_t *kmask = uc_sigmask_word(uc);
 	uint64_t  cur_kmask = *kmask;
-	/* The shadow lives in a TID-keyed table — uc->uc_sigmask is
-	 * already per-thread (the kernel populated it for the trapping
-	 * thread), but we deliberately strip SIGSYS from it, so the
-	 * "guest blocked SIGSYS" bit needs its own per-thread store. */
 	long tid_l = TAWC_RAW(TAWC_SYS_gettid, 0, 0, 0, 0, 0, 0);
 	int  tid   = (int)tid_l;
 	int  prev_blocked = tawc_sigshadow_blocked_get(tid);
@@ -463,35 +436,18 @@ void tawcroot_control_register(void)
 	tawcroot_dispatch_install(TAWC_SYS_rt_sigaction,    handle_rt_sigaction);
 	tawcroot_dispatch_install(TAWC_SYS_rt_sigprocmask,  handle_rt_sigprocmask);
 	tawcroot_dispatch_install(TAWC_SYS_sigaltstack,     handle_sigaltstack);
-	/* io_uring_setup: deny with -ENOSYS so guest libraries fall back to
-	 * syscall-based I/O which we can translate. The plan
-	 * (notes/tawcroot/path-translation.md "Open questions" #1) classifies a passed-through
-	 * io_uring as a *correctness* hazard, not just a missing feature: the
-	 * kernel reads SQEs from app-shared memory, sees host-relative paths,
-	 * and silently opens host files — bypassing every translation rule.
-	 * Programs that probe with -ENOSYS fall back to non-uring paths
-	 * cleanly. (Review finding D4.)
-	 *
-	 * io_uring_register and io_uring_enter trap with the same -ENOSYS for
-	 * defense-in-depth: with io_uring_setup denied the guest can't create
-	 * a ring fd, but a ring fd inherited from a non-tawcroot parent across
-	 * exec would otherwise sail past us untranslated. Trapping the post-
-	 * setup syscalls makes "no io_uring traffic ever escapes" enforceable
-	 * independently of the stacked Android filter. See notes/tawcroot/path-translation.md
-	 * "io_uring MVP behavior". */
+	/* io_uring: -ENOSYS, so libraries fall back to plain syscalls we
+	 * translate. A ring would have the kernel read host-relative paths
+	 * from guest SQEs, bypassing translation; enter/register trap too
+	 * in case a ring fd is inherited across exec
+	 * (notes/tawcroot/path-translation.md "io_uring MVP behavior"). */
 	tawcroot_dispatch_install(TAWC_SYS_io_uring_setup,    tawcroot_deny_enosys);
 	tawcroot_dispatch_install(TAWC_SYS_io_uring_enter,    tawcroot_deny_enosys);
 	tawcroot_dispatch_install(TAWC_SYS_io_uring_register, tawcroot_deny_enosys);
 
-	/* clone3: deny with -ENOSYS so glibc's __clone falls back to the
-	 * older clone(2) syscall (NR 220 aarch64 / NR 56 x86_64). All stacked
-	 * seccomp filters are evaluated at syscall entry and the most
-	 * restrictive action wins, so this can't shield the guest from an
-	 * Android RET_KILL on clone3 — it works only because Android's policy
-	 * is empirically not KILL: on Android 14 our trap fires ([sigsys]
-	 * nr=435), i.e. Android allows-or-traps clone3. Returning -ENOSYS
-	 * causes glibc to set its "clone3 missing" flag and use clone()
-	 * going forward, keeping the guest off the risky syscall entirely. */
+	/* clone3: -ENOSYS makes glibc fall back to clone(2) for good.
+	 * (Android's filter allows-or-traps clone3; a KILL there would
+	 * win over anything we do.) */
 	tawcroot_dispatch_install(TAWC_SYS_clone3,          tawcroot_deny_enosys);
 
 	tawcroot_dispatch_install(TAWC_SYS_exit,            handle_exit);
