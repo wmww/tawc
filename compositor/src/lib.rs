@@ -1371,12 +1371,16 @@ pub fn set_pointer_icon_from_native(activity_id: &str, shape: &str) {
 
 /// Reverse-JNI: set a client-drawn cursor bitmap as the Activity's
 /// `PointerIcon`. `pixels` is packed `ARGB_8888`, row-major, `width * height`
-/// entries. Used for legacy `wl_pointer.set_cursor` surfaces (Xwayland).
+/// entries, scaled by Kotlin to `dst_w x dst_h` physical pixels; the hotspot
+/// is in those physical pixels. Used for legacy `wl_pointer.set_cursor`
+/// surfaces (Xwayland, GTK3 custom cursors).
 pub fn set_pointer_icon_bitmap_from_native(
     activity_id: &str,
     pixels: &[i32],
     width: i32,
     height: i32,
+    dst_w: i32,
+    dst_h: i32,
     hotspot_x: i32,
     hotspot_y: i32,
 ) {
@@ -1387,12 +1391,14 @@ pub fn set_pointer_icon_bitmap_from_native(
         env.call_static_method(
             class,
             "setPointerIconBitmap",
-            "(Ljava/lang/String;[IIIII)V",
+            "(Ljava/lang/String;[IIIIIII)V",
             &[
                 (&id_jstr).into(),
                 (&array).into(),
                 JValue::Int(width),
                 JValue::Int(height),
+                JValue::Int(dst_w),
+                JValue::Int(dst_h),
                 JValue::Int(hotspot_x),
                 JValue::Int(hotspot_y),
             ],

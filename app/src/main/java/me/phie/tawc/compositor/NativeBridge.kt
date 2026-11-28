@@ -523,8 +523,10 @@ object NativeBridge {
 
     /**
      * Called from native with a client-drawn cursor image, packed
-     * `ARGB_8888` row-major. Used by legacy `wl_pointer.set_cursor` clients —
-     * Xwayland is the main one.
+     * `ARGB_8888` row-major, to be shown at `dstWidth x dstHeight` physical
+     * pixels (the surface's logical size times the output scale). The hotspot
+     * is in those physical pixels. Used by legacy `wl_pointer.set_cursor`
+     * clients — Xwayland is the main one.
      */
     @JvmStatic
     fun setPointerIconBitmap(
@@ -532,14 +534,26 @@ object NativeBridge {
         pixels: IntArray,
         width: Int,
         height: Int,
+        dstWidth: Int,
+        dstHeight: Int,
         hotspotX: Int,
         hotspotY: Int,
     ) {
-        if (width <= 0 || height <= 0 || pixels.size < width * height) {
+        if (width <= 0 || height <= 0 || dstWidth <= 0 || dstHeight <= 0 ||
+            pixels.size < width * height
+        ) {
             Log.w(TAG, "setPointerIconBitmap: bad ${width}x$height for ${pixels.size} pixels")
             return
         }
-        val bitmap = Bitmap.createBitmap(pixels, width, height, Bitmap.Config.ARGB_8888)
+        val source = Bitmap.createBitmap(pixels, width, height, Bitmap.Config.ARGB_8888)
+        val bitmap = if (dstWidth == width && dstHeight == height) {
+            source
+        } else {
+            // Integer upscales stay crisp; anything else gets filtered.
+            val filter = dstWidth % width != 0 || dstHeight % height != 0 ||
+                dstWidth < width || dstHeight < height
+            Bitmap.createScaledBitmap(source, dstWidth, dstHeight, filter)
+        }
         mainHandler.post {
             val activity = serviceRef?.get()?.getActivity(activityId) ?: return@post
             val icon = runCatching {

@@ -22,10 +22,13 @@ use smithay::wayland::shm::with_buffer_contents;
 
 use crate::compositor::TawcState;
 use crate::host::ActivityId;
+use crate::scale::OutputScale;
 
 /// Cursor bitmap cap. Android pointer sprites are small; anything bigger is
 /// a client doing something unusual and not worth copying through JNI.
 const MAX_CURSOR_DIM: i32 = 256;
+/// Cap on the scaled (physical) sprite size handed to Android.
+const MAX_SPRITE_DIM: i32 = 512;
 
 pub(crate) struct State {
     /// Surface a client last handed us as its cursor image. Kept so a later
@@ -83,7 +86,7 @@ pub(crate) fn set_status(data: &mut TawcState, status: CursorImageStatus) {
         CursorImageStatus::Surface(surface) => {
             data.cursor.last_named = None;
             data.cursor.surface = Some(surface.clone());
-            push_surface(&activity_id, &surface);
+            push_surface(&activity_id, &surface, data.output_scale);
         }
     }
 }
@@ -96,7 +99,7 @@ pub(crate) fn after_commit(data: &mut TawcState, committed: &WlSurface) {
     let Some(activity_id) = data.desktop_visible_host_id() else {
         return;
     };
-    push_surface(&activity_id, committed);
+    push_surface(&activity_id, committed, data.output_scale);
 }
 
 /// The cursor surface went away, or the pointer capability did.
@@ -114,7 +117,7 @@ fn push_named(data: &mut TawcState, activity_id: &ActivityId, shape: Option<&'st
     crate::set_pointer_icon_from_native(activity_id, shape.unwrap_or(""));
 }
 
-fn push_surface(activity_id: &ActivityId, surface: &WlSurface) {
+fn push_surface(activity_id: &ActivityId, surface: &WlSurface, scale: OutputScale) {
     let hotspot = with_states(surface, |states| {
         states
             .data_map
@@ -122,21 +125,29 @@ fn push_surface(activity_id: &ActivityId, surface: &WlSurface) {
             .map(|attrs| attrs.lock().unwrap().hotspot)
             .unwrap_or_default()
     });
+    // Logical size after buffer_scale and viewport; Android draws the sprite
+    // in physical pixels, so the bitmap and hotspot are scaled to match.
+    let logical = with_renderer_surface_state(surface, |state| state.surface_size()).flatten();
 
-    match read_shm_argb(surface) {
-        Some((pixels, width, height)) => {
+    match (read_shm_argb(surface), logical) {
+        (Some((pixels, width, height)), Some(logical)) => {
+            let s = scale.fractional();
+            let phys = |v: i32| ((v as f64 * s).round() as i32).clamp(1, MAX_SPRITE_DIM);
+            let (dst_w, dst_h) = (phys(logical.w), phys(logical.h));
             crate::set_pointer_icon_bitmap_from_native(
                 activity_id,
                 &pixels,
                 width,
                 height,
-                hotspot.x.clamp(0, width - 1),
-                hotspot.y.clamp(0, height - 1),
+                dst_w,
+                dst_h,
+                ((hotspot.x as f64 * s).round() as i32).clamp(0, dst_w - 1),
+                ((hotspot.y as f64 * s).round() as i32).clamp(0, dst_h - 1),
             );
         }
         // Non-SHM (or not yet committed) cursor buffer: keep a usable arrow
         // rather than leaving whatever the last client asked for on screen.
-        None => crate::set_pointer_icon_from_native(activity_id, "default"),
+        _ => crate::set_pointer_icon_from_native(activity_id, "default"),
     }
 }
 

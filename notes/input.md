@@ -210,7 +210,9 @@ cursor_image` maps the client's request onto the Activity SurfaceView's
 - Hidden -> `TYPE_NULL`.
 - Legacy `wl_pointer.set_cursor` with a surface (Xwayland is the main user) is
   read out of its SHM buffer and becomes a `PointerIcon.create` bitmap, with
-  the hotspot smithay recorded. Re-read when that surface commits again, so
+  the hotspot smithay recorded, both scaled from the surface's logical size
+  (buffer_scale and viewport applied) to physical pixels by the output scale,
+  since Android draws the sprite 1:1. Re-read when that surface commits again, so
   animated cursors follow. Non-SHM cursor buffers (wlegl/AHB) are not worth
   importing — they fall back to the arrow.
 
