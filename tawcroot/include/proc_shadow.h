@@ -21,16 +21,12 @@
 struct stat;
 struct statx;
 
-/* Which shadowed /proc file `path` names, if any.
- *
- * ONE classifier feeds all four surfaces below (open, stat, statx,
- * access). Metadata calls used to translate the path and hand it to the
- * kernel, so `cat /proc/stat` read a synthesized file while
- * `stat /proc/stat` hit the real, SELinux-denied inode. A path that
- * stats fine but fails to open is a worse lie than one that fails both
- * ways, so the surfaces must never drift: a new shadow is one enum
- * value, one `open` case and one `content` case, and
- * hosted_proc_shadow_open_stat_lockstep fails CI if only one lands. */
+/* Which shadowed /proc file absolute `path` names, if any. One
+ * classifier feeds all four surfaces below (open, stat, statx, access)
+ * so they cannot drift: a file that stats but won't open is a worse lie
+ * than one that fails both ways. A new shadow is one kind, one open
+ * case and one content case; hosted_proc_shadow_open_stat_lockstep
+ * fails if only one lands. */
 #define TAWCROOT_PROC_SHADOW_NONE        0
 #define TAWCROOT_PROC_SHADOW_MAPS        1  /* /proc/<own>/maps */
 #define TAWCROOT_PROC_SHADOW_OVERFLOWUID 2  /* /proc/sys/kernel/overflowuid */

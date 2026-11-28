@@ -18,75 +18,27 @@
 #include "sysnr.h"
 #include "tawc_string.h"
 
-/* Linux's SYMLOOP_MAX is 40. Match it so an in-rootfs chain of
- * symlinks fails identically to a no-tawcroot equivalent. */
-#define TAWC_SYMLOOP_MAX 40
+#define TAWC_SYMLOOP_MAX 40   /* the kernel's MAXSYMLINKS */
 
-/* Splice a symlink target into `suf` at component [comp_start..comp_end).
- *
- * Output is written to `tmp` with a leading '/' so the caller can pass
- * it straight to `tawcroot_path_fold_absolute`. Two cases:
- *
- *   - Absolute target (target[0] == '/'): replaces the entire prefix
- *     up through comp_end. Path becomes "/<target><remainder>".
- *
- *   - Relative target: keeps the prefix up to comp_start, replaces the
- *     component, keeps the remainder. Path becomes
- *     "/<prefix>/<target><remainder>".
- *
- * Returns 0 on success, -ENAMETOOLONG on overflow.
- */
-static long splice_target(const char *suf, size_t suf_len,
-			  size_t comp_start, size_t comp_end,
-			  const char *target, size_t target_len,
-			  char *tmp, size_t tmp_cap)
+/* Replace component suf[start..end) by a symlink target into `tmp`, as
+ * an absolute path for the fold: "/<prefix>/<target><rest>", or
+ * "/<target><rest>" when the target is absolute. Slash runs are left to
+ * the fold. */
+static long splice_target(const char *suf, size_t len, size_t start,
+			  size_t end, const char *target, size_t tlen,
+			  char *tmp, size_t cap)
 {
-	if (tmp_cap < 2) return TAWC_ENAMETOOLONG;
-
-	size_t ti = 0;
-	int    absolute = (target_len > 0 && target[0] == '/');
-
-	tmp[ti++] = '/';
-
-	if (!absolute) {
-		/* Keep the prefix up to (but not including) the component
-		 * being replaced. Strip any trailing '/' so we don't double
-		 * up below. */
-		size_t copy_len = comp_start;
-		while (copy_len > 0 && suf[copy_len - 1] == '/') copy_len--;
-		for (size_t k = 0; k < copy_len; k++) {
-			if (ti >= tmp_cap - 1) return TAWC_ENAMETOOLONG;
-			tmp[ti++] = suf[k];
-		}
-		if (ti > 1) {
-			if (ti >= tmp_cap - 1) return TAWC_ENAMETOOLONG;
-			tmp[ti++] = '/';
-		}
-	}
-
-	/* Append target. For an absolute target, skip the leading '/'
-	 * since the loop above already wrote one. */
-	size_t target_off = absolute ? 1 : 0;
-	while (target_off < target_len && target[target_off] == '/') target_off++;
-	for (size_t k = target_off; k < target_len; k++) {
-		if (ti >= tmp_cap - 1) return TAWC_ENAMETOOLONG;
-		tmp[ti++] = target[k];
-	}
-
-	/* Append remainder of suf from comp_end. Insert a '/' separator
-	 * if the remainder doesn't already start with one. */
-	if (comp_end < suf_len) {
-		if (suf[comp_end] != '/') {
-			if (ti >= tmp_cap - 1) return TAWC_ENAMETOOLONG;
-			tmp[ti++] = '/';
-		}
-		for (size_t k = comp_end; k < suf_len; k++) {
-			if (ti >= tmp_cap - 1) return TAWC_ENAMETOOLONG;
-			tmp[ti++] = suf[k];
-		}
-	}
-
-	tmp[ti] = 0;
+	size_t keep = target[0] == '/' ? 0 : start;
+	if (1 + keep + tlen + (len - end) >= cap) return TAWC_ENAMETOOLONG;
+	size_t pos = 0;
+	tmp[pos++] = '/';
+	memcpy(tmp + pos, suf, keep);
+	pos += keep;
+	memcpy(tmp + pos, target, tlen);
+	pos += tlen;
+	memcpy(tmp + pos, suf + end, len - end);
+	pos += len - end;
+	tmp[pos] = 0;
 	return 0;
 }
 
@@ -247,7 +199,7 @@ long tawcroot_path_resolve_symlinks(int root_fd, char *suf, size_t cap,
 		if (!e) e = tawcroot_path_fold_absolute(tmp, suf, cap);
 		if (e < 0) return e;
 		/* Resume after the longest already-walked (symlink-free)
-		 * prefix the new path still starts with. tmp+1 holds the old
+		 * prefix the new path still starts with: tmp+1 holds the old
 		 * prefix for a relative target; an absolute one restarts. */
 		const char *pre = tmp + 1;
 		size_t plen = (splice[0] == '/' || start == 0) ? 0 : start - 1;

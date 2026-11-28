@@ -1,30 +1,24 @@
-/* Path translation.
- *
- * Current surface, intentionally narrow: a single translator that takes
- * a guest-absolute path and yields a (base_fd, suffix) pair we can use
- * with `*at` syscalls. Bind-mount lookup, `..`/symlink clamping, and
- * fd-relative resolution all hang off the same return shape — see
- * notes/tawcroot/path-translation.md "Path translation".
- *
- * No allocations. The caller passes a stack buffer for the suffix; we
- * write the (NUL-terminated) result into it. That keeps the API
- * handler-safe.
+/* Path translation: guest path → (base_fd, suffix) for *at syscalls,
+ * against the "current root view" (rootfs fd + host path, root RO bit,
+ * bind table, well-known-symlink memo), which chroot swaps. See
+ * notes/tawcroot/path-translation.md.
  */
 
 #pragma once
 
 #include <stddef.h>
 
-/* The CURRENT-ROOT fd kept O_PATH | O_DIRECTORY by init. Initially
- * the rootfs the supervisor opened; replaced by `tawcroot_chroot` on a
- * successful guest `chroot(2)`. Reserved into the high-fd range so the
- * guest can't close it.
- *
- * Every other piece of state in this header (rootfs_host_path, binds[],
- * the well-known-symlink memo) is co-named "current root view" and
- * updates atomically (well, in straight-line order) when chroot swaps
- * the root. See notes/tawcroot/path-translation.md §"chroot emulation". */
+/* Current root: O_PATH | O_DIRECTORY, reserved (guest can't close it).
+ * Replaced by chroot(2) emulation. */
 extern int tawcroot_rootfs_fd;
+
+/* Kernel-canonical host path of the current root. */
+extern char   tawcroot_rootfs_host_path[4096];
+extern size_t tawcroot_rootfs_host_path_len;
+
+/* The whole root view is read-only (the guest chrooted into an RO
+ * bind). Ferried across exec in exec_state. */
+extern int tawcroot_root_ro;
 
 /* True iff host[0..n) equals `prefix[0..pl)` or lies under it at a
  * component boundary. A prefix of "/" (the `-r /` rootfs, or a bind of
@@ -38,48 +32,29 @@ static inline int tawcroot_host_path_under(const char *host, size_t n,
 	return n == pl || host[pl] == '/' || prefix[pl - 1] == '/';
 }
 
-/* Result of translating a guest path:
- *   base_fd  — caller passes this as `dirfd` to *at syscalls
- *   suffix   — caller passes this as `pathname` (relative to base_fd).
- *              Empty string means "the directory referred to by base_fd
- *              itself" (use AT_EMPTY_PATH).
- * The translator writes `suffix` into the caller-provided buffer.
- *
- * Outcomes:
- *   - Path inside rootfs view  → base_fd = rootfs_fd, suffix = path[1..]
- *   - Path is "/" (the rootfs) → base_fd = rootfs_fd, suffix = ""
- *   - Path under a bind dst    → base_fd = bind src_fd, suffix relative
- *                                to the bind src
- *   - Otherwise: -errno (we deliberately don't escape outside the view).
- */
+/* Translation result: pass base_fd as dirfd and the suffix as pathname.
+ * An empty suffix means base_fd itself (the rootfs root or a bind dst;
+ * use AT_EMPTY_PATH or "."). */
 typedef struct {
 	int   base_fd;
-	long  err;       /* 0 on success, -errno otherwise */
-	int   ro;        /* final route landed on a read-only bind (or an
-	                  * RO root view). Informational for the few
-	                  * fidelity consumers (statfs ST_RDONLY, linkat's
-	                  * src EXDEV) — NEVER for enforcement, which
-	                  * already happened inside the translator. */
+	long  err;       /* 0 or -errno; the view is never escaped */
+	int   ro;        /* final route is read-only. Fidelity only (statfs
+	                  * ST_RDONLY, linkat EXDEV): enforcement already
+	                  * happened in the translator. */
 } tawcroot_path_result;
 
-/* Resolution mode: how the FINAL component is treated (parents are
- * always followed). See notes/tawcroot/path-translation.md
- * §"Translation rules".
+/* How the FINAL component is treated; parents are always followed.
  *
- *  - FOLLOW         : default. open without O_NOFOLLOW, stat, access,
- *                     chmod, chdir, exec target. Resolve every
- *                     component including the final.
- *  - NOFOLLOW       : lstat, readlink, openat(O_NOFOLLOW),
- *                     fstatat(...,AT_SYMLINK_NOFOLLOW), fchownat(...,
- *                     AT_SYMLINK_NOFOLLOW). Resolve parents only;
- *                     pass the final component through literally.
- *  - PARENT_CREATE  : mkdir, mknod, symlink dst, openat(O_CREAT) for
- *                     a non-existent leaf. Resolve parents; the leaf
- *                     may not exist and must not be followed.
- *  - PARENT_REMOVE  : unlink, rmdir, rename dst. Resolve parents;
- *                     preserve leaf-op kernel semantics (unlink
- *                     removes the symlink itself, etc.).
- */
+ *  - FOLLOW         open, stat, access, chmod, chdir, exec.
+ *  - NOFOLLOW       lstat, readlink, O_NOFOLLOW, AT_SYMLINK_NOFOLLOW:
+ *                   the leaf is passed through literally.
+ *  - PARENT_CREATE  mkdir, mknod, symlink, O_CREAT: leaf may not exist
+ *                   and is not followed.
+ *  - PARENT_REMOVE  unlink, rmdir, rename: leaf not followed (unlink
+ *                   removes the link itself).
+ *
+ * A trailing '/' or '/.' follows the leaf even under NOFOLLOW, like the
+ * kernel, except in the PARENT modes. */
 typedef enum {
 	TAWCROOT_PATH_FOLLOW         = 0,
 	TAWCROOT_PATH_NOFOLLOW       = 1,
@@ -87,112 +62,49 @@ typedef enum {
 	TAWCROOT_PATH_PARENT_REMOVE  = 3,
 } tawcroot_path_mode;
 
-/* Caller-declared access intent, enforced against read-only binds at
- * the single point in tawcroot_path_walk (after the
- * final bind route is known). Deliberately zero-defaulting to WRITE:
- * a forgotten/zero-initialized intent in future code degrades to a
- * visible -EROFS on RO binds — a testable functional break — never a
- * silent write-through. The two mutating modes (PARENT_CREATE /
- * PARENT_REMOVE) force write intent inside the translator regardless
- * of the declaration, so create/remove/rename syscalls are covered
- * even by a mislabeled call site. */
+/* Declared access, enforced against read-only binds at one point in
+ * the translator. Zero is WRITE so a forgotten intent fails closed
+ * (a visible -EROFS, never a silent write). The PARENT modes count as
+ * writes whatever is declared. */
 typedef enum {
 	TAWCROOT_PATH_INTENT_WRITE  = 0,  /* mutates; leaf must exist */
 	TAWCROOT_PATH_INTENT_READ   = 1,  /* observes only */
-	TAWCROOT_PATH_INTENT_CREATE = 2,  /* mutates; may materialize the
-	                                   * leaf (openat O_CREAT). Same
-	                                   * refusal as WRITE; exempt from
-	                                   * the missing-target ENOENT
-	                                   * fidelity in translate_local —
-	                                   * the kernel EROFSes a create
-	                                   * before the leaf lookup. */
+	TAWCROOT_PATH_INTENT_CREATE = 2,  /* may create the leaf (O_CREAT):
+	                                   * EROFS even when the leaf is
+	                                   * missing, as the kernel does */
 } tawcroot_path_intent;
 
-/* Translate a guest path. `out_suffix` must point to a buffer of at
- * least `out_cap` bytes (PATH_MAX is sane). On success, the suffix is
- * NUL-terminated; on failure, contents are unspecified.
- *
- * Absolute paths are clamped to the rootfs view: leading `/` is
- * stripped, internal `..` components are reduced, and a `..` that
- * would escape the rootfs gets clamped at the root (proot-compatible:
- * `/foo/../../etc` becomes `etc`).
- *
- * Relative paths (no leading `/`) reverse-translate through the
- * kernel cwd, then re-run the absolute translator on the joined path.
- *
- * `mode` controls final-component handling — see `tawcroot_path_mode`.
- * `intent` declares read vs write access for the RO-bind check (see
- * `tawcroot_path_intent`); a write route into an RO bind is -EROFS. */
+/* Translate a guest path into `out_suffix[out_cap]` (NUL-terminated on
+ * success). Absolute paths fold `.`/`..` clamped at the root; relative
+ * paths resolve through the kernel cwd (-ENOENT when it is out of
+ * view). Rootfs symlinks are resolved in-view, binds route their
+ * subtrees, /proc magic links are contained, and a write route into a
+ * read-only part of the view is -EROFS. */
 tawcroot_path_result tawcroot_path_translate(const char *guest_path,
 					     char *out_suffix, size_t out_cap,
 					     tawcroot_path_mode mode,
 					     tawcroot_path_intent intent);
 
-/* Configure paths to the host root and to the in-rootfs `/proc` mirror
- * for reverse-translation. Set at init from main.c / rootfs_smoke.c. */
-extern char tawcroot_rootfs_host_path[4096];
-extern size_t tawcroot_rootfs_host_path_len;
-
-/* Bind-mount table. One entry per `-b src:dst` on the command line.
- * Resolution: after the absolute path is folded, longest-prefix-match
- * against the bind dst paths; on match, base_fd = bind.src_fd and the
- * suffix is the bytes after bind.dst.
- *
- * Fixed size — no malloc reachable from the handler. The current cap
- * comfortably fits the proot-style mount set (/system /vendor /apex
- * /system_ext /dev /proc /sys + a couple of app-data
- * passthroughs). Bumps go through this header. */
+/* Bind table, one entry per `-b src:dst[:ro]`. Fixed size: no malloc
+ * reachable from the handler. */
 #define TAWCROOT_MAX_BINDS 32
 
 struct tawcroot_bind {
-	int    src_fd;               /* O_PATH | O_DIRECTORY of the host src */
-	int    read_only;            /* 1 → write-intent translations into
-	                              * this bind refuse with -EROFS (checked
-	                              * centrally in path_orchestrate.c).
-	                              * Survives chroot re-anchoring (structs
-	                              * are edited in place). */
-	int    active;               /* 0 → ignored by every iterator; the
-	                              * bind has been re-anchored out of the
-	                              * current root view by chroot. The
-	                              * src_fd stays reserved (un-closeable
-	                              * by guest) but routes nothing.         */
-	size_t dst_len;              /* length of `dst`, excluding NUL        */
-	char   dst[256];             /* current-root-relative dst (NO leading
-	                              * '/'). Re-anchored on chroot.          */
-	size_t src_len;              /* length of `src`, excluding NUL. 0 ⇒
-	                              * src not populated (test fixtures);
-	                              * dirfd_to_guest_abs skips such binds.  */
-	char   src[256];             /* canonicalized host src path (kernel
-	                              * view via /proc/self/fd of src_fd at
-	                              * add-bind time) — used by
-	                              * dirfd_to_guest_abs for reverse-
-	                              * translating bind-src dirfds, and
-	                              * ferried through to --exec-child so
-	                              * the new tawcroot can re-open it.
-	                              * Stable across chroot — host fs doesn't
-	                              * move.                                 */
+	int    src_fd;     /* O_PATH | O_DIRECTORY of the host src, reserved */
+	int    read_only;
+	int    active;     /* 0: dropped by a chroot; routes nothing */
+	size_t dst_len;
+	char   dst[256];   /* folded, current-root-relative, no leading '/' */
+	size_t src_len;    /* 0: no src (never matches in reverse) */
+	char   src[256];   /* kernel-canonical host src */
 };
 
 extern struct tawcroot_bind tawcroot_binds[TAWCROOT_MAX_BINDS];
 extern size_t               tawcroot_n_binds;
 
-/* Read-only bit for the CURRENT root view itself. 0 at init (the
- * rootfs is always writable); set by the chroot handler when the guest
- * chroots INTO an RO bind dst — after that swap the whole root view IS
- * the bind src, but routing goes through tawcroot_rootfs_fd rather
- * than the bind table, so the flag must live beside the other
- * current-root-view globals. Ferried through exec_state (root_ro)
- * because a guest can exec after chrooting. */
-extern int tawcroot_root_ro;
-
-/* Add a bind. `dst` is normalized through the lexical fold (leading
- * '/' optional; trailing '/', '//' runs, and '.'/'..' components are
- * collapsed) so it matches folded suffixes at lookup time. Returns 0
- * on success, -errno on failure (no slot left, src open failed, dst
- * too long or empty after folding). Must be called BEFORE the seccomp
- * filter is installed; the call opens the src dir via raw `openat`.
- * The new bind is added with `active = 1`. Non-zero `read_only` marks
- * the bind RO (write-intent translations into it are -EROFS). */
+/* Add a bind before the filter is installed. `dst` is folded (leading
+ * '/' optional). -errno when the table is full, src can't be opened,
+ * or dst is too long or folds to the root. */
 long tawcroot_path_add_bind(const char *src_host, const char *dst_guest,
                             int read_only);
 
@@ -211,27 +123,15 @@ void tawcroot_path_binds_reanchor(struct tawcroot_bind *binds, size_t n_binds,
  * readlink for those prefixes. At init and after every chroot. */
 void tawcroot_path_memoize_well_known(void);
 
-/* Lexical absolute-path canonicalizer (no symlink resolution; just `.`
- * and `..` folding with root-clamp). Input must start with '/' and be
- * NUL-terminated; output is rootfs-relative (no leading '/') in the
- * caller-supplied buffer. Returns 0 on success, -errno on failure
- * (-ENAMETOOLONG on overflow, -ENOENT on caller misuse). Public so
- * `path_resolve.c` can re-fold after splicing a symlink target. */
+/* Lexical fold of an absolute path: `.` dropped, `..` clamped at the
+ * root, '/' runs collapsed. Output has no leading '/'. -ENOENT for a
+ * relative input, -ENAMETOOLONG on overflow. */
 long tawcroot_path_fold_absolute(const char *path, char *out, size_t out_cap);
 
-/* Read the canonical kernel-side host path of `fd` via /proc/self/fd/<fd>.
- * Writes a NUL-terminated string into `out`, strips trailing slashes
- * (matches the supervisor's invariant), and returns the length on
- * success. -EINVAL if the readlink yields an empty / non-absolute
- * result (typically /proc not mounted), -ENAMETOOLONG if `out_cap` is
- * too small. Used at chroot, fd-relative path-translation, and rootfs
- * init. */
+/* Kernel-canonical host path of `fd` (its /proc/self/fd link, trailing
+ * slashes stripped). Returns the length, -EINVAL when /proc gives no
+ * absolute path, -ENAMETOOLONG. */
 long tawcroot_proc_fd_to_host_path(int fd, char *out, size_t out_cap);
-
-/* Reverse-translate an fd visible to the guest into a guest-absolute path.
- * The fd may point into the rootfs or an active bind source. Output starts
- * with "/" and is NUL-terminated. */
-long tawcroot_fd_to_guest_abs(int fd, char *out, size_t out_cap);
 
 /* Reverse-translate a host path `host[0..n)` into a guest-absolute path
  * by longest-prefix match against the rootfs host path and the active
@@ -244,6 +144,10 @@ long tawcroot_fd_to_guest_abs(int fd, char *out, size_t out_cap);
 long tawcroot_host_path_to_guest_abs(const char *host, size_t n,
 				     char *out, size_t out_cap);
 
+/* The same for an fd, and for the kernel cwd. */
+long tawcroot_fd_to_guest_abs(int fd, char *out, size_t out_cap);
+long tawcroot_cwd_to_guest_abs(char *out, size_t out_cap);
+
 /* True iff `host[0..n)` lies, by the same longest-prefix match, in a
  * read-only part of the view: an RO bind src, or the rootfs while
  * tawcroot_root_ro is set. Outside-view paths are 0. Stateless ground
@@ -251,58 +155,31 @@ long tawcroot_host_path_to_guest_abs(const char *host, size_t n,
  * readlink of the fd in question. */
 int tawcroot_host_path_in_ro_bind(const char *host, size_t n);
 
-/* Fast gate for the stage-2 RO checks: any RO surface in the current
- * view at all (an RO bind, or tawcroot_root_ro)? Lets the per-call
- * kernel probes be skipped for the all-RW configuration. */
+/* Any RO surface in the view at all? Gates the per-call RO probes. */
 int tawcroot_view_has_ro(void);
 
-/* Reverse-translate the kernel cwd into a guest-absolute path.
- * Returns the written length, -ENOENT when the cwd is outside the
- * view. Shared by the getcwd handler and relative-path translation. */
-long tawcroot_cwd_to_guest_abs(char *out, size_t out_cap);
-
-/* Open a guest path read-only through the current root view (host-fs
- * fallback when no rootfs is configured). Returns an O_RDONLY|O_CLOEXEC
- * fd or -errno; -EISDIR when the path names the rootfs/bind dir itself. */
+/* Open a guest path O_RDONLY | O_CLOEXEC through the view (the host fs
+ * when no rootfs is configured). -EISDIR when it names the rootfs or a
+ * bind dst itself. For the loader and the exec probe. */
 long tawcroot_open_in_view(const char *guest_path);
 
-/* `/proc/self/exe` synthesis (phase 2e).
- *
- * After manual-load the kernel's view of /proc/self/exe is the
- * libtawcroot binary, not the path the guest asked us to exec.
- * Programs that resolve $ORIGIN, parse argv[0] sanity-checking against
- * /proc/self/exe, or symlink-resolve to find their installed prefix
- * (Firefox, glibc dlopen) need the guest-visible path back. We stash
- * it here at production init and the readlinkat handler returns it
- * when the guest queries /proc/self/exe or /proc/<our-pid>/exe.
- *
- * Set BEFORE the seccomp filter is installed (or before the loader
- * jumps); read from the SIGSYS handler. The buffer is fixed-size and
- * immutable post-init — handler-safe per notes/tawcroot/sigsys-handler.md
- * "Threading and `vfork` invariants". */
+/* /proc/self/exe synthesis. After our manual load the kernel's exe link
+ * names libtawcroot, so the readlink handlers substitute the guest's
+ * exe: $ORIGIN lookups, argv[0] checks and prefix discovery (Firefox,
+ * glibc) need it. Set before the filter / loader jump; read-only from
+ * the SIGSYS handler afterwards. */
 extern char   tawcroot_guest_exe_path[4096];
 extern size_t tawcroot_guest_exe_path_len;
 
-/* Set the guest exe path. Called by production main / loader after
- * the guest's requested binary path is known. Truncates silently if
- * the path is longer than the buffer. */
+/* Stash `path` canonicalized through the view (NULL clears it). */
 void tawcroot_set_guest_exe_path(const char *path);
 
-/* Host-side view of /proc/self/exe at production init: the absolute
- * filesystem path of `libtawcroot.so` itself (the loader binary).
- * Stashed once so the readlink handlers can substitute the guest exe
- * path whenever a query routes through `/proc/self/fd/<n>` and lands
- * on the loader's own host path — the bypass that breaks Firefox's
- * XPCOM lookup via glibc `realpath("/proc/self/exe")`. Empty if the
- * init readlink failed; in that case the substitution is skipped and
- * callers see the raw host path (the pre-fix behaviour). */
+/* libtawcroot's own host path, so a /proc/self/fd/<n> readlink landing
+ * on it (glibc realpath("/proc/self/exe")) can be substituted too.
+ * Empty when the readlink failed: no substitution. */
 extern char   tawcroot_self_host_path[4096];
 extern size_t tawcroot_self_host_path_len;
 
-/* Read /proc/self/exe and stash it in `tawcroot_self_host_path`.
- * Called from `tawcroot_main` (production entry, after
- * `prod_rootfs_init` and before `tawcroot_loader_exec`) and from
- * `tawcroot_loader_exec_child` (post-execveat re-init, since execve
- * clears our globals and the fresh incarnation needs the path
- * re-stashed). Idempotent. */
+/* Read /proc/self/exe into tawcroot_self_host_path; at startup and in
+ * every --exec-child incarnation. Idempotent. */
 void tawcroot_init_self_host_path(void);

@@ -1,19 +1,6 @@
-/* Lexical absolute-path canonicalizer.
- *
- * `tawcroot_path_fold_absolute` takes a guest-absolute path and produces
- * a rootfs-relative suffix with `..` clamped at root and `.` collapsed.
- * No symlink resolution, no syscalls — just a pure string fold.
- *
- * Lives in its own translation unit so unit tests (cleat orchestrator,
- * hosted glibc) can link this + `path_resolve.c` without dragging in
- * `path.c`'s raw-syscall-using code (memo / probe / bind table).
- *
- * Algorithm: scan components left-to-right and emit kept components
- * directly into `out`. A small stack records the output length before
- * each component was appended, so `..` pops by rewinding `out_len` to
- * the previous component start (clamping at root if empty). `.` is
- * dropped; ordinary components are appended with separators as needed.
- */
+/* tawcroot_path_fold_absolute: emit kept components straight into
+ * `out`, with a stack of component start offsets so `..` rewinds (and
+ * clamps at the root). No syscalls. */
 
 #include <stddef.h>
 #include <stdint.h>

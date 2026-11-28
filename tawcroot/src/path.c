@@ -1,28 +1,8 @@
-/* Path translation.
- *
- * Today's policy:
- *   - Absolute guest path:
- *       Tokenize on `/`, fold `.` and `..` (clamp at root if they would
- *       escape — proot-compatible behavior described in
- *       notes/tawcroot/path-translation.md "..&symlink escapes are blocked"). The result
- *       is a rootfs-relative suffix used with the rootfs O_PATH fd via
- *       *at syscalls.
- *   - Relative guest path:
- *       Resolve against the kernel cwd via raw `getcwd`. Strip the host
- *       rootfs prefix (so a kernel cwd of `<rootfs>/foo` becomes guest
- *       `/foo`). Then concatenate the relative remainder and re-run the
- *       absolute translator on the joined path.
- *       If the kernel cwd is outside the rootfs, return -ENOENT (don't
- *       leak host paths through guest-visible errors).
- *   - Empty result ("/") → suffix = "", caller passes AT_EMPTY_PATH.
- *
- * No allocations, no libc, async-signal-safe. Path buffers live on the
- * caller's stack (4 KB PATH_MAX is the hard cap). The `..`-fold lives
- * in path_fold.c; symlink resolution (parameterized per syscall
- * semantics: follow / no-follow / parent-for-create / parent-for-remove
- * — see notes/tawcroot/path-translation.md §"Translation rules") is wired up through the
- * oracle in the translate ctx and implemented in path_resolve.c.
- */
+/* Path translation: the current root view (rootfs fd + host path,
+ * binds), host→guest reverse translation, and tawcroot_path_translate
+ * (one tawcroot_path_walk plus the /proc magic-link policy). No
+ * allocation, no libc, async-signal-safe; PATH_MAX buffers come from
+ * path_scratch. See notes/tawcroot/path-translation.md. */
 
 #include <stddef.h>
 #include <stdint.h>
@@ -35,7 +15,6 @@
 #include "linkstore.h"
 #include "path.h"
 #include "path_orchestrate.h"
-#include "path_resolve.h"
 #include "path_scratch.h"
 #include "proc_shadow.h"
 #include "raw_sys.h"
@@ -78,12 +57,11 @@ void tawcroot_set_guest_exe_path(const char *path)
 			tawc_close((int)fd);
 		}
 		/* Missing target: the walked rootfs path is still canonical. */
-		if (n < 0 && r.err == 0 && r.base_fd == tawcroot_rootfs_fd) {
-			size_t pos = 0;
-			n = tawc_str_append(exe, cap, &pos, "/");
-			if (!n) n = tawc_str_append(exe, cap, &pos, suffix);
-			n = n ? -1 : (long)pos;
-		}
+		size_t pos = 0;
+		if (n < 0 && r.err == 0 && r.base_fd == tawcroot_rootfs_fd &&
+		    !tawc_str_append(exe, cap, &pos, "/") &&
+		    !tawc_str_append(exe, cap, &pos, suffix))
+			n = (long)pos;
 	}
 	if (n < 0 && path) n = tawc_str_copy(exe, cap, path);
 	tawcroot_guest_exe_path_len = n < 0 ? 0 : (size_t)n;
@@ -121,11 +99,7 @@ long tawcroot_proc_fd_to_host_path(int fd, char *out, size_t out_cap)
 	long n = tawc_readlinkat(AT_FDCWD, link, out, out_cap - 1);
 	if (n < 0) return n;
 	if ((size_t)n >= out_cap - 1) return TAWC_ENAMETOOLONG;
-	/* Empty / non-absolute readlink result is a /proc-not-mounted style
-	 * failure. Surface as -EINVAL so callers can distinguish it from a
-	 * "path is too long" overflow. In practice we're already broken if
-	 * /proc isn't mounted (chroot init also depends on it), so the
-	 * precise errno doesn't matter much. */
+	/* Empty or relative: /proc is not mounted. */
 	if (n == 0 || out[0] != '/') return TAWC_EINVAL;
 	while (n > 1 && out[n - 1] == '/') n--;
 	out[n] = 0;
@@ -205,13 +179,8 @@ long tawcroot_path_add_bind(const char *src_host, const char *dst_guest,
 	if (tawcroot_n_binds >= TAWCROOT_MAX_BINDS) return TAWC_ENOSPC;
 	struct tawcroot_bind *b = &tawcroot_binds[tawcroot_n_binds];
 
-	/* Normalize dst through the lexical fold so it matches folded
-	 * suffixes at lookup time — a dst with a trailing '/', '//' runs,
-	 * or '.'/'..' components would otherwise be stored verbatim and
-	 * never match (route_through_binds compares against folded
-	 * suffixes). Empty after folding means root, which we don't allow
-	 * as a bind target — that's just "the rootfs itself" and is
-	 * handled by tawcroot_rootfs_fd. */
+	/* Store dst folded, the form routing compares against. Root is
+	 * not a bind target. */
 	{
 		TAWCROOT_PATH_SCRATCH_AUTO(scratch);
 		char *abs = scratch->buf[0];
@@ -240,18 +209,11 @@ long tawcroot_path_add_bind(const char *src_host, const char *dst_guest,
 	b->src_fd    = (int)resv;
 	b->read_only = read_only ? 1 : 0;
 	b->active    = 1;
-	b->dst_len   = n;   /* b->dst already holds the folded form */
+	b->dst_len   = n;
 
-	/* Stash the host src path canonicalized through the kernel's view —
-	 * /proc/self/fd of the just-opened src_fd resolves any symlinks /
-	 * `..` / trailing slash, giving us the bytes /proc/self/fd will
-	 * later return for any dirfd opened *through* this bind. That match
-	 * is what lets dirfd_to_guest_abs reverse-translate bind-src
-	 * dirfds and clamp fd-relative `..` at the bind-dst boundary.
-	 * The canonical form is also re-openable, so it's still safe to ferry
-	 * through to --exec-child. Fallback to the raw user-supplied path
-	 * if /proc/self/fd is unavailable: the ferry still works, the
-	 * reverse-translate just won't fire for symlink-traversed srcs. */
+	/* The kernel-canonical src (what /proc/self/fd will report for fds
+	 * opened through the bind) is what reverse translation matches;
+	 * it is also re-openable for the --exec-child ferry. */
 	{
 		long pn = tawcroot_proc_fd_to_host_path(b->src_fd, b->src,
 		                                        sizeof b->src);
@@ -263,12 +225,6 @@ long tawcroot_path_add_bind(const char *src_host, const char *dst_guest,
 	return 0;
 }
 
-/* Open a guest path read-only through the current root view. Falls
- * back to the host fs when no rootfs is configured (the legacy --exec /
- * --exec-via-handler diagnostics run before any rootfs exists).
- * Returns an O_RDONLY|O_CLOEXEC fd or -errno; a path that resolves to
- * the rootfs/bind directory itself is -EISDIR (exec/read of a dir).
- * Shared by the loader and the exec handler's pre-commit probe. */
 long tawcroot_open_in_view(const char *guest_path)
 {
 	if (tawcroot_rootfs_fd < 0)
@@ -284,15 +240,6 @@ long tawcroot_open_in_view(const char *guest_path)
 	return tawc_openat(r.base_fd, suffix, O_RDONLY | O_CLOEXEC, 0);
 }
 
-/* Kernel-cwd-to-guest-absolute resolver: read the kernel cwd via raw
- * `getcwd` and reverse-translate through the shared longest-prefix
- * walk (rootfs AND bind srcs — a `cd` into a bind dst leaves the
- * kernel cwd at the bind src; matching only the rootfs prefix here
- * made getcwd and every relative path fail ENOENT after such a cd).
- * Returns the written length, or -ENOENT if the cwd is outside the
- * view (we deliberately don't leak host paths through guest errors).
- * Public — the getcwd handler reverse-translates through the same
- * function so the two can't drift. */
 long tawcroot_cwd_to_guest_abs(char *out, size_t out_cap)
 {
 	if (tawcroot_rootfs_host_path_len == 0) return TAWC_ENOENT;
@@ -305,9 +252,7 @@ long tawcroot_cwd_to_guest_abs(char *out, size_t out_cap)
 	if (r < 0) return r;
 	if ((size_t)r == 0) return TAWC_ENOENT;
 
-	/* getcwd returns the length INCLUDING the NUL on aarch64+x86_64
-	 * Linux. Older kernels may return without NUL — the manpage is
-	 * fuzzy; we treat trailing NULs defensively. */
+	/* The raw syscall's length counts the NUL. */
 	size_t cwd_len = (size_t)r;
 	while (cwd_len > 0 && cwd[cwd_len - 1] == 0) cwd_len--;
 
@@ -318,10 +263,6 @@ long tawcroot_cwd_to_guest_abs(char *out, size_t out_cap)
 /* /proc magic-link policy and RO companions, applied by              */
 /* tawcroot_path_translate on top of tawcroot_path_walk.              */
 
-/* Fast gate: any RO surface in the current view at all? Skips the
- * per-call kernel probes for the (universal today) all-RW
- * configuration. Shared with the fd-based stage-2 checks in
- * syscalls_fs.c. */
 int tawcroot_view_has_ro(void)
 {
 	if (tawcroot_root_ro) return 1;

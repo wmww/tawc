@@ -15,14 +15,10 @@
 #include "rescue.h"
 #include "tawc_string.h"
 
-/* Re-route the folded suffix through a bind if it matches the longest
- * `dst` prefix. The folded suffix has NO leading '/'. The bind dst is
- * stored the same way. Match condition:
- *   suffix == dst                    (exact)        OR
- *   suffix starts with dst + '/'    (prefix component boundary)
- * Without the boundary check, "/system_ext" would be matched by a
- * bind with dst "system" (would be misrouted). Returns the matched
- * bind (for the RO check at the end of the orchestration), or NULL. */
+/* Route the folded suffix into the bind with the longest dst that is
+ * it or a component-boundary prefix of it ("system" must not take
+ * "system_ext"), rewriting base_fd and suffix. Returns the bind or
+ * NULL. */
 static const struct tawcroot_bind *route_through_binds(
 				tawcroot_path_result *r, char *suf)
 {
@@ -38,8 +34,6 @@ static const struct tawcroot_bind *route_through_binds(
 	}
 	if (!best) return 0;
 
-	/* Rewrite: base_fd = best->src_fd, suffix = bytes after best->dst
-	 * (skipping any leading '/'). */
 	r->base_fd = best->src_fd;
 	size_t k = best->dst_len;
 	while (suf[k] == '/') k++;
@@ -49,43 +43,21 @@ static const struct tawcroot_bind *route_through_binds(
 	return best;
 }
 
-/* Kernel trailing-slash semantics (fs/namei.c lookup_last /
- * open_last_lookups): bytes after the final component — trailing '/'
- * runs and '/.' components — force LOOKUP_FOLLOW | LOOKUP_DIRECTORY
- * on the last step, even under O_NOFOLLOW / AT_SYMLINK_NOFOLLOW. The
- * lexical fold erases those bytes, so detect them on the raw guest
- * string and re-attach the meaning in two places: resolve the leaf
- * symlink in-handler even in NOFOLLOW mode (the kernel-side follow
- * must not chase an unclamped rootfs-absolute target), and re-append
- * one '/' to the final suffix so the kernel enforces the directory
- * requirement with its native errno shapes. PARENT modes keep the
- * leaf verbatim — the kernel does NOT follow the leaf for
- * unlink/mkdir/rename even with a trailing slash; the appended '/'
- * alone reproduces their ENOTDIR/EEXIST/EISDIR behavior.
- *
- * A trailing `..` component is NOT a marker: it folds away lexically
- * (see the `..`-after-symlink divergence in notes/tawcroot/status.md
- * §"Accepted syscall-fidelity divergences"). */
+/* Kernel trailing-slash semantics (fs/namei.c): a trailing '/' or '/.'
+ * forces LOOKUP_FOLLOW | LOOKUP_DIRECTORY on the last step, even under
+ * NOFOLLOW. The fold erases those bytes, so the walk detects them on
+ * the raw path, follows the leaf itself (the kernel must not chase an
+ * unclamped rootfs symlink), and re-appends one '/' so the kernel
+ * applies the directory rule with its own errnos. The PARENT modes keep
+ * the leaf verbatim, as the kernel does. A trailing `..` is not a
+ * marker: it folds away (status.md, `..`-after-symlink divergence). */
 static int has_trailing_dir_marker(const char *p)
 {
-	size_t n = 0;
-	while (p[n]) n++;
-	int marker = 0;
-	for (;;) {
-		if (n > 1 && p[n - 1] == '/') { marker = 1; n--; continue; }
-		if (n > 1 && p[n - 1] == '.' && p[n - 2] == '/') {
-			marker = 1;
-			n--;
-			continue;
-		}
-		break;
-	}
-	return marker;
+	size_t n = tawc_strlen(p);
+	return n > 1 && (p[n - 1] == '/' || (p[n - 1] == '.' && p[n - 2] == '/'));
 }
 
-/* Re-append the directory-requirement slash to a folded suffix. An
- * empty suffix is the rootfs root or a bind dst — already a directory
- * fd, the is_root contract needs the suffix to stay empty. */
+/* An empty suffix (root or bind dst) stays empty: it means base_fd. */
 static long append_dir_slash(char *suf, size_t cap)
 {
 	size_t n = tawc_strlen(suf);
@@ -96,10 +68,7 @@ static long append_dir_slash(char *suf, size_t cap)
 	return 0;
 }
 
-/* Build the joined absolute path "<cwd_abs>/<rel>" into `out`. Both
- * inputs are NUL-terminated; `cwd_abs` must start with '/'. Returns 0
- * on success, -ENAMETOOLONG on overflow. The result may contain
- * "//" runs if cwd_abs == "/" — the absolute fold collapses those. */
+/* "<cwd_abs>/<rel>" into `out`; the fold collapses any "//". */
 static long join_cwd_rel(const char *cwd_abs, const char *rel,
 			 char *out, size_t out_cap)
 {

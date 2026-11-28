@@ -18,13 +18,9 @@
 #include "tawc_string.h"
 #include "tawc_uapi.h"
 
-/* Fast-out: does this guest-relative leaf even have a chance of
- * composing into a /proc/<x> path that we shadow? Legitimate first chars
- * are {b,c,s,t,m,e,l,u,v,digit} — covering "bus/" (pci/devices), "cwd",
- * "self/", "stat", "sys/", "task/", "maps", "exe", "loadavg", "uptime",
- * "version", and numeric "<tid>/" forms. Anything else (the vast
- * majority of fd-relative opens and stats — config files, dotfiles,
- * library names, etc.) skips the readlinkat. */
+/* Could a /proc-relative leaf name a shadow? First chars of bus/, cwd,
+ * self/, stat, sys/, task/, maps, exe, loadavg, uptime, version and
+ * <tid>/; everything else skips the dirfd readlink. */
 int tawcroot_could_be_proc_relative(const char *p)
 {
 	char c = p[0];
@@ -34,14 +30,8 @@ int tawcroot_could_be_proc_relative(const char *p)
 }
 
 
-/* Return 1 iff `n` names our process: either our TGID (== getpid()) or
- * a TID belonging to it. Validation reads `/proc/<n>/status` and checks
- * the `Tgid:` line. Unknown / non-existent / cross-process TIDs return 0.
- *
- * Not cached: only the /proc/<n>/<x> path-classification call sites
- * reach here, and the common case (n == TGID) short-circuits without
- * any syscall. Per-thread crash dumpers walking every TID is the worst
- * case; if it ever shows up as hot we can stick a small MRU here. */
+/* 1 iff `n` is our TGID or one of our TIDs (the `Tgid:` line of
+ * /proc/<n>/status). Our TGID costs no syscall; not cached otherwise. */
 static int is_my_tid(long n)
 {
 	if (n <= 0 || n > 0x7fffffff) return 0;
@@ -64,10 +54,7 @@ static int is_my_tid(long n)
 	if (r <= 0) return 0;
 	buf[r] = 0;
 
-	/* Walk lines looking for "Tgid:". The kernel emits it within the
-	 * first ~12 lines, well inside the 511-byte read. Anchor at start
-	 * of line so a hypothetical other field whose value happens to
-	 * contain the byte sequence "Tgid:" can't fool the scan. */
+	/* "Tgid:" is within the first lines, at the start of a line. */
 	const char *p = buf;
 	while (*p) {
 		if ((p == buf || p[-1] == '\n') &&
@@ -88,26 +75,13 @@ static int is_my_tid(long n)
 	return 0;
 }
 
-/* If `path` is "/proc/self/<x>", "/proc/thread-self/<x>" or
- * "/proc/<tid>/<x>", return a pointer to "<x>" and set `*tid_out` to
- * the effective tid: -1 for a literal "self"/"thread-self" (both name
- * our process; every synthesized target — maps, exe, cwd, fd — is
- * per-mm/per-process, so the thread distinction doesn't matter here,
- * and letting thread-self fall through leaked untranslated host paths
- * via thread-self/maps and libtawcroot.so via thread-self/exe), else
- * the numeric tid. Ownership is NOT resolved here — the
- * caller decides via resolve_mine(), so classifications that don't
- * care (fd links) skip the /proc/<n>/status read entirely. Also peels
- * an optional "task/<tid>/" segment after `self/` or `<tid>/`, since
- * /proc/<pid>/task/<tid>/maps is per-mm (identical to .../maps) and
- * /exe is a symlink to the same exe; a peeled inner tid replaces the
- * effective tid (the kernel ENOENTs a task dir under the wrong pid, so
- * a mixed self/foreign pairing never produces output anyway). Returns
- * NULL when the shape doesn't match at all.
- *
- * Strict on the prefix bytes: paths like "/proc/foo/../self/exe" are
- * caught only after the guest's libc canonicalizes them (the typical
- * flow). */
+/* For a /proc-relative "self/<x>", "thread-self/<x>" or "<tid>/<x>",
+ * with an optional "task/<tid>/" after it, return "<x>" and set
+ * *tid_out to the effective tid: -1 for self/thread-self (every
+ * synthesized target is per-process, so the thread doesn't matter),
+ * else the innermost numeric tid. Ownership is left to resolve_mine()
+ * so callers that don't care skip the status read. NULL when the shape
+ * doesn't match. */
 static const char *strip_pid_prefix_rel(const char *t, long *tid_out)
 {
 	*tid_out = -1;
@@ -134,12 +108,8 @@ static const char *strip_pid_prefix_rel(const char *t, long *tid_out)
 		return 0;
 	}
 
-	/* Optional "task/<tid>/" peel. On any structural problem with the
-	 * inner segment (no digits, overflow, missing trailing slash) we
-	 * leave `after_pid` alone; the caller's tail-match (e.g. against
-	 * "maps") then fails and synthesis doesn't fire. `/proc/self/task/`
-	 * itself is never a synthesis target, so the difference is
-	 * academic. */
+	/* A malformed task segment is left in the tail, where the
+	 * caller's match fails. */
 	if (after_pid[0] == 't' && after_pid[1] == 'a' &&
 	    after_pid[2] == 's' && after_pid[3] == 'k' &&
 	    after_pid[4] == '/') {
@@ -166,8 +136,7 @@ static const char *strip_proc_pid_prefix(const char *path, long *tid_out)
 	return strip_pid_prefix_rel(path + 6, tid_out);
 }
 
-/* Resolve a strip_proc_pid_prefix tid to "names our process". -1
- * ("self") is ours by definition; numeric tids pay the status read. */
+/* Does a strip_pid_prefix_rel tid name our process? */
 static int resolve_mine(long tid)
 {
 	return tid < 0 ? 1 : is_my_tid(tid);
@@ -209,12 +178,7 @@ size_t tawcroot_proc_magic_link_classify(const char *suf, int *kind)
 	return (size_t)(p - suf);
 }
 
-/* Compose `dirfd`'s host path (resolved via /proc/self/fd/<n>) with a
- * relative guest path into `out`. Used to catch fd-relative /proc/self
- * accesses (e.g. openat(proc_dir_fd, "self/maps", ...)) before
- * strip_proc_self_prefix runs. Returns the composed length on success
- * or -errno. Caller passes the literal guest-supplied relative string;
- * dirfd must be non-negative and != AT_FDCWD. */
+
 long tawcroot_compose_fd_relative(int dirfd, const char *gpath_str,
 				char *out, size_t cap)
 {
@@ -327,21 +291,11 @@ int tawcroot_proc_shadow_classify(const char *path)
 	return shadow_classify_rel(scratch->buf[0]);
 }
 
-/* /proc/self/maps shadow fd. Read the kernel's maps file in full,
- * reverse-translate each path field via the rootfs/bind tables, and
- * write the result into a memfd that we hand back to the guest.
- *
- * Both buffers GROW as needed rather than capping at a fixed size: a
- * Firefox-scale process (>10k mappings) overflows a 1 MiB cap, and the
- * old code truncated the read mid-line (the rewriter then processed a
- * cut-off partial line) and ENOSPC'd when reverse-translation made the
- * output longer than the input. We start at 1 MiB (covers most
- * processes in one allocation, minimising self-perturbation of the
- * maps we're reading) and double on demand.
- *
- * All allocations are anonymous mmaps (not on the SIGSYS handler's tiny
- * stack) and freed before return. memfd_create needs no privileges and
- * works on every kernel we target (≥ 3.17). */
+/* /proc/self/maps shadow: read the kernel's file in full, rewrite each
+ * path, hand back a memfd. Both buffers are anonymous mmaps that grow
+ * by doubling from 1 MiB (one allocation for most processes, little
+ * self-perturbation of the maps being read; a Firefox-scale process
+ * needs more). */
 #define MAPS_BUF_SIZE  ((size_t)1 << 20)
 /* Hard ceiling so a runaway never exhausts address space; 256 MiB is
  * orders of magnitude past any real /proc/self/maps. */
@@ -466,26 +420,15 @@ static long open_proc_maps_shadow(void)
 	return memfd;
 }
 
-/* /proc/sys/kernel/overflow{uid,gid} shadow fd. Returns a memfd preloaded
- * with the Linux-conventional "65534\n" (documented in
- * Documentation/admin-guide/sysctl/kernel.rst). Stays in lockstep with
- * the kernel default; the value hasn't changed since the sysctl landed,
- * and uid/gid have always shared it. The `memfd_name` distinguishes
- * the two in /proc/self/fd/<fd> readlinks — "/memfd:tawcroot-overflowuid
- * (deleted)" — which is useful when reading the diagnostic output of a
- * guest that strerror()s its way through bwrap. */
+/* /proc/sys/kernel/overflow{uid,gid}: the kernel default "65534\n".
+ * The memfd name tells the two apart in fd readlinks. */
 static long open_proc_overflow_id_shadow(const char *memfd_name)
 {
 	return memfd_from_bytes(memfd_name, "65534\n", 6);
 }
 
-/* /proc/bus/pci/devices shadow fd. Returns an empty memfd — that's the
- * legitimate "no PCI devices visible" state that libpci's procfs back-
- * end is designed to handle. See the head-of-handle_openat comment for
- * why this matters (Mozilla glxtest -> WebRender disable cascade). The
- * memfd starts at offset 0 with size 0, so no write loop or lseek is
- * needed; -errno from memfd_create flows back to the guest verbatim,
- * same as the other two shadows. */
+/* /proc/bus/pci/devices: empty, the "no PCI devices" state libpci
+ * handles (the real file's EACCES makes it exit(1); see handle_openat). */
 static long open_proc_bus_pci_devices_shadow(void)
 {
 	return tawc_memfd_create("tawcroot-pci-devices",
