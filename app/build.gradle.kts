@@ -575,8 +575,9 @@ tawcAbis.forEach { abi ->
         environment("ANDROID_NDK_HOME", "${android.ndkDirectory}")
         commandLine("tawcroot/build.sh", "--abi=$scriptAbi")
         inputs.file("$tawcRoot/tawcroot/build.sh")
+        inputs.file("$tawcRoot/tawcroot/Makefile")
         // Source + header changes must invalidate the cache. Without this,
-        // adding a new .c file (and listing it in `tawcroot/build.sh`) is the
+        // adding a new .c file is the
         // only kind of edit that gets noticed — pure source/header edits
         // are silently dropped, leaving a stale binary in jniLibs. The
         // chroot.c regression (added in commit 4244bbb but not rebuilt

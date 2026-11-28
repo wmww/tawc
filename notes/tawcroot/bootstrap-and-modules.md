@@ -125,11 +125,10 @@ and its `syscalls_{stat,link,xattr,fs_legacy}.c` siblings).
 ```
 tawcroot/                            # everything tawcroot-specific lives here
 ├── README.md           # short: "see notes/tawcroot/"
-├── build               # cross-ABI NDK build (also stages into APK jniLibs)
-├── build-fixtures.sh   # NDK build for guest fixtures (loader smoke)
+├── build.sh            # build driver (also stages into APK jniLibs)
 ├── test.sh             # runs the cleat orchestrator (host) or pushes
 │                       #   testhost via adb (device)
-├── Makefile            # incremental host build (production + testhost + cleat tests)
+├── Makefile            # the build, any ABI (production, testhost, cleat tests, fixtures)
 ├── include/                            # production headers — no test scaffolding
 │   ├── tawcroot.h      # entry-point contract (tawcroot_main)
 │   ├── arch.h          # syscall_args struct, includes arch/<arch>.h

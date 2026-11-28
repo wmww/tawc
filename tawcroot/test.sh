@@ -115,7 +115,6 @@ esac
 
 if [ "$BUILD" = "1" ]; then
     "$TAWCROOT_DIR/build.sh" "--abi=$BUILD_ABI" --testhost --tests
-    "$TAWCROOT_DIR/build-fixtures.sh" "$BUILD_ABI"
 fi
 
 LOCAL_BIN="$REPO_DIR/build/tawcroot-$BUILD_ABI/libtawcroot-testhost.so"
@@ -126,9 +125,7 @@ LOCAL_FIXTURES_DIR="$REPO_DIR/build/tawcroot-$BUILD_ABI/programs"
 [ -f "$LOCAL_PROD" ]  || { echo "ERROR: $LOCAL_PROD missing — drop --no-build?" >&2; exit 1; }
 [ -f "$LOCAL_TESTS" ] || { echo "ERROR: $LOCAL_TESTS missing — drop --no-build?" >&2; exit 1; }
 
-# On-device layout — must match the -D paths baked into LOCAL_TESTS by
-# build_tests in tawcroot/build.sh (TAWCROOT_TESTHOST_BIN, TAWCROOT_PROD_BIN,
-# TAWCROOT_*_BIN, TAWCROOT_ANDROID_FILTER_WRAP, TAWCROOT_TEST_TMPDIR).
+# On-device layout — must match RUN_DIR / TEST_TMPDIR in tawcroot/Makefile.
 TESTS=$TAWC_SCRATCH/tests
 TR=$TAWC_SCRATCH/tawcroot-testhost
 PROD=$TAWC_SCRATCH/tawcroot
@@ -148,38 +145,7 @@ push_one "$LOCAL_BIN"   "$TR"
 push_one "$LOCAL_PROD"  "$PROD"
 push_one "$LOCAL_TESTS" "$TESTS"
 
-# Cross-check programs.list against locally-built binaries before
-# pushing. A missing fixture (typical cause: build-fixtures bailed
-# mid-list because of an aarch64 .S that doesn't assemble; less
-# common: a manual `rm`) otherwise surfaces as
-# `test_true(build_rootfs())` panicking inside an unrelated test —
-# test_prod_features.c shares one build_rootfs across every test
-# in the file, so one missing fixture takes out tests that don't
-# even reference it. Fail loudly with the actual list of missing
-# fixtures so the operator knows what to rebuild.
-PROGRAMS_LIST="$TAWCROOT_DIR/tests/integration/programs/programs.list"
-MISSING_FIXTURES=()
-while IFS= read -r name; do
-    [[ -z "$name" || "$name" =~ ^[[:space:]]*# ]] && continue
-    name="$(echo "$name" | awk '{print $1}')"
-    if [ ! -f "$LOCAL_FIXTURES_DIR/$name" ]; then
-        MISSING_FIXTURES+=("$name")
-    fi
-done < "$PROGRAMS_LIST"
-# `wrap` (handler/test_androidfilter's host-bionic helper) is built by
-# build-fixtures.sh but lives outside programs.list — give it the same
-# fail-loudly treatment instead of an unrelated-looking runtime error.
-if [ ! -f "$LOCAL_FIXTURES_DIR/wrap" ]; then
-    MISSING_FIXTURES+=("wrap")
-fi
-if [ "${#MISSING_FIXTURES[@]}" -gt 0 ]; then
-    {
-        echo "ERROR: ${#MISSING_FIXTURES[@]} fixture(s) missing from $LOCAL_FIXTURES_DIR/:"
-        for n in "${MISSING_FIXTURES[@]}"; do echo "  - $n"; done
-        echo "Rebuild with: tawcroot/build-fixtures.sh $BUILD_ABI"
-    } >&2
-    exit 1
-fi
+[ -f "$LOCAL_FIXTURES_DIR/wrap" ] || { echo "ERROR: fixtures missing — drop --no-build?" >&2; exit 1; }
 
 for f in "$LOCAL_FIXTURES_DIR"/*; do
     [ -f "$f" ] || continue

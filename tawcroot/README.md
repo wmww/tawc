@@ -4,8 +4,8 @@ Layout:
 - `src/`, `include/`              — production C sources (no libc, freestanding)
 - `tests/{unit,handler,integration}/` — cleat-orchestrated test suite
 - `tests/testhost/`               — sources for the test-driving twin binary
-- `Makefile`                      — host-incremental build
-- `build.sh`, `build-fixtures.sh` — cross-ABI NDK build scripts (Android packaging too)
+- `Makefile`                      — the build, for host or an Android ABI
+- `build.sh`                      — build driver (NDK lookup, jniLibs staging)
 - `test.sh`                       — runs the cleat orchestrator on the host, or
                                     cross-builds and pushes the orchestrator +
                                     tawcroot + testhost + fixtures to a device

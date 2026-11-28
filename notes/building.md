@@ -570,16 +570,18 @@ Gradle's `buildTawcroot<Abi>` task; standalone:
 tawcroot/build.sh --abi=aarch64      # explicit Android ABI
 tawcroot/build.sh --abi=both         # both Android ABIs
 tawcroot/build.sh --abi=host         # native glibc, runs on dev box
-tawcroot/build.sh --testhost         # also build testhost twin
-tawcroot/build.sh --tests            # also build cleat orchestrator
+tawcroot/build.sh --testhost         # also build testhost twin (no jniLibs staging)
+tawcroot/build.sh --tests            # also build cleat runner + fixtures (no staging)
 ```
 
-The host test build (`--abi=host`, driven by `tawcroot/Makefile`) is
-sanitized: the cleat `tests` orchestrator gets ASan+UBSan, the host
-`tawcroot`/`tawcroot-testhost` binaries get trap-mode UBSan. Needs
-gcc's `libasan`/`libubsan` runtimes, which ship with the same
-distro gcc packages listed above — no extra host package. The NDK
-cross-builds (the shipped artifacts) are untouched.
+`build.sh` drives `tawcroot/Makefile` (GNU make, also in F-Droid's
+buildserver image), which describes all ABIs; see
+[tawcroot/build-and-install.md](tawcroot/build-and-install.md).
+The host test build is sanitized: the cleat `tests` orchestrator gets
+ASan+UBSan, the host `tawcroot`/`tawcroot-testhost` binaries get
+trap-mode UBSan. Needs gcc's `libasan`/`libubsan` runtimes, which ship
+with the same distro gcc packages listed above — no extra host package.
+The NDK cross-builds (the shipped artifacts) are uninstrumented.
 
 See [tawcroot](tawcroot/README.md) for the design.
 
