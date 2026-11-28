@@ -417,11 +417,11 @@ static long prepare(struct exec_scratch *s, const char *path,
 	}
 	size_t left = limit - ptrs - charged;
 
-	/* (3) Collect into a non-CLOEXEC memfd (it must survive the
-	 * execveat into our own re-exec), growing it on demand so a small
-	 * exec never maps megabytes. */
+	/* (3) Collect into a memfd, growing it on demand so a small exec
+	 * never maps megabytes. CLOEXEC until commit, like exec_fd: a
+	 * sibling thread's fork child must not inherit it. */
 	struct collect c = { .fd = -1 };
-	long mfd = tawc_memfd_create("tawcroot-exec-state", 0);
+	long mfd = tawc_memfd_create("tawcroot-exec-state", MFD_CLOEXEC);
 	if (mfd < 0) { tawc_close((int)probe); return mfd; }
 	c.fd = (int)mfd;
 	c.soft_max = sizeof(tawcroot_exec_state_header) + limit + 64 * 1024;
@@ -616,10 +616,12 @@ static long commit(struct exec_prep *prep, const char *const *envp)
 	new_argv[npieces + 2] = (char *)0;
 
 	/* The child loads from the probed fd: no re-open by path, so no
-	 * window for the file to change. The guest's envp makes the
-	 * kernel's env region (/proc/<pid>/environ, ps e) the guest's;
-	 * the new tawcroot reads the copy in the state. */
+	 * window for the file to change. Both fds lose CLOEXEC only here,
+	 * so a sibling's fork can catch them only in this window. The
+	 * guest's envp makes the kernel's env region (/proc/<pid>/environ,
+	 * ps e) the guest's; the new tawcroot reads the copy in the state. */
 	long er = tawc_fcntl(prep->exec_fd, F_SETFD, 0);
+	if (er == 0) er = tawc_fcntl(prep->mfd, F_SETFD, 0);
 	if (er == 0)
 		er = tawc_execveat((int)exe_fd, "", new_argv,
 		                   (char *const *)envp, AT_EMPTY_PATH);

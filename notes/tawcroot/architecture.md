@@ -108,13 +108,17 @@ This is a correctness requirement: a shell that runs
 translated `openat`.
 
 **Re-exec state handoff.** The exec handler writes the request into a
-non-CLOEXEC memfd (`include/exec_state.h`): a fixed versioned header,
+memfd (`include/exec_state.h`): a fixed versioned header,
 then a string pool with the exec path, the final argv and envp back to
 back (regions, so nothing caps argc/envc), and the extras — rootfs and
 store host paths, every bind (src, dst, ro), the `/dev/shm` table, the
 virtual identity, the probed ELF fd, and the guest's signal mask with
 SIGSYS as a shadow bit. Writer and reader are the same binary, so there
-is no back-compat; bump the version on any change.
+is no back-compat; bump the version on any change. The memfd and the probed
+ELF fd stay CLOEXEC until just before the `execveat`, so a sibling
+thread's fork child does not carry them into its own exec. They are not
+reserved fds: a sibling that closes or `dup2`s onto one in that window
+still breaks the exec.
 
 The re-exec argv is `[t0, "--exec-child", "<fd>", t1, t2, ...]`: the
 title pieces `tN` size the kernel arg region to exactly the guest's
