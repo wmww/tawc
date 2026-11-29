@@ -796,9 +796,19 @@ static long handle_utimensat(const tawcroot_syscall_args *args,
 			if (tawcroot_fd_is_reserved(dirfd)) return TAWC_EBADF;
 			if (tawcroot_fs_fd_in_ro_bind(dirfd, 0))
 				return TAWC_EROFS;
-			return TAWC_RAW(TAWC_SYS_utimensat, dirfd,
-					gpath ? (long)"" : 0, args->c, flags,
-					0, 0);
+			long rv = TAWC_RAW(TAWC_SYS_utimensat, dirfd,
+					   gpath ? (long)"" : 0, args->c,
+					   flags, 0, 0);
+			if (rv != TAWC_EINVAL || !gpath) return rv;
+			/* Pre-5.8 kernels: no AT_EMPTY_PATH here. */
+			if (dirfd == AT_FDCWD)
+				return TAWC_RAW(TAWC_SYS_utimensat, AT_FDCWD,
+						(long)".", args->c, 0, 0, 0);
+			TAWCROOT_PATH_SCRATCH_AUTO(ps);
+			long e = tawcroot_fs_proc_path(ps, dirfd, NULL);
+			if (e) return e;
+			return TAWC_RAW(TAWC_SYS_utimensat, AT_FDCWD,
+					(long)ps->buf[2], args->c, 0, 0, 0);
 		}
 	}
 	TAWCROOT_PATH_SCRATCH_AUTO(scratch);

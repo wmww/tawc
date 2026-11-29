@@ -489,10 +489,13 @@ test(hosted_truncate_kernel_shapes)
 			   &st, 0, 0, 0), 0);
 	test_int_eq((long)st.st_size, 1);
 
-	test_int_eq(th_sys(TAWC_SYS_mknodat, AT_FDCWD, "/run/fifo",
-			   S_IFIFO | 0600, 0, 0, 0), 0);
-	test_int_eq(th_sys(TAWC_SYS_truncate, "/run/fifo", 0, 0, 0, 0, 0),
-		    TAWC_EINVAL);
+	/* Android's shell domain may not create FIFOs. */
+	if (th_sys(TAWC_SYS_mknodat, AT_FDCWD, "/run/fifo",
+		   S_IFIFO | 0600, 0, 0, 0) == 0)
+		test_int_eq(th_sys(TAWC_SYS_truncate, "/run/fifo",
+				   0, 0, 0, 0, 0), TAWC_EINVAL);
+	else
+		printf("    skipping FIFO truncate (mknod denied)\n");
 	test_int_eq(th_sys(TAWC_SYS_truncate, "/etc/sub", 0, 0, 0, 0, 0),
 		    TAWC_EISDIR);
 	test_int_eq(th_sys(TAWC_SYS_truncate, "/", 0, 0, 0, 0, 0),
