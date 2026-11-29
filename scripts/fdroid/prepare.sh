@@ -73,7 +73,7 @@ else
     git -C "$MIRROR" fetch --prune origin '+refs/*:refs/*'
 fi
 
-SHA="$(git -C "$REPO" rev-parse "$COMMIT")"
+SHA="$(git -C "$REPO" rev-parse "$COMMIT^{commit}")"
 
 # verify mode tests what is in the working tree, not just what is
 # committed: if the tree is dirty, snapshot it as a commit that exists only
