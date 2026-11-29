@@ -389,7 +389,7 @@ val xkbForAbi = mapOf(
 )
 
 val tawcRootForSmithay = rootProject.projectDir
-val smithayCargoToml = "$tawcRootForSmithay/deps/smithay/Cargo.toml"
+val smithayCargoToml = "$tawcRootForSmithay/compositor/deps/smithay/Cargo.toml"
 
 // Working-tree fingerprint (HEAD + tracked-edit hash) for the named deps,
 // via `ensure-deps.sh --tree-state`. Declared as an input property on every
@@ -420,7 +420,7 @@ tasks.withType<Exec>().configureEach {
 }
 
 // Ensure the smithay checkout exists before cargo runs. Cargo's
-// `[patch.crates-io] smithay = { path = "../deps/smithay" }` errors
+// `[patch.crates-io] smithay = { path = "deps/smithay" }` errors
 // up front if the dir is missing — so this has to come before the
 // per-ABI `buildRustLibrary*` tasks. Pin lives in deps/deps.list.
 val setupSmithayTask = tasks.register<Exec>("setupSmithay") {
@@ -435,11 +435,11 @@ val setupSmithayTask = tasks.register<Exec>("setupSmithay") {
 // Apply our rutabaga_gfx patches (in particular
 // `03-kumquat-server-as-lib.patch`, which exposes the `KumquatBuilder`
 // type the compositor links against). The compositor's
-// `kumquat_virtio = { path = "../deps/rutabaga_gfx/kumquat/server" }`
+// `kumquat_virtio = { path = "deps/rutabaga_gfx/kumquat/server" }`
 // dep resolves at cargo metadata time, so this has to run before
 // `buildRustLibrary<Abi>`. Sentinel-gated inside the script, so
 // gradle just re-invokes it cheaply when patches change.
-val rutabagaPatchSentinel = "$tawcRootForSmithay/deps/rutabaga_gfx/kumquat/server/src/lib.rs"
+val rutabagaPatchSentinel = "$tawcRootForSmithay/compositor/deps/rutabaga_gfx/kumquat/server/src/lib.rs"
 val setupRutabagaTask = tasks.register<Exec>("setupRutabaga") {
     workingDir = tawcRootForSmithay
     commandLine("scripts/ensure-deps.sh", "--patches", "rutabaga_gfx", "deps/rutabaga-patches/rutabaga_gfx")
@@ -482,7 +482,7 @@ tawcAbis.forEach { abi ->
         // setupRutabaga runs even without gfxstream: cargo resolves
         // `kumquat_virtio`'s path dep while parsing the manifest, whether or
         // not the feature that uses it is enabled, so a clone missing
-        // deps/rutabaga_gfx fails before any code is compiled. Only a fresh
+        // compositor/deps/rutabaga_gfx fails before any code is compiled. Only a fresh
         // checkout hits this — a dev tree already has the dir.
         dependsOn(buildLibxkbcommonTask, setupSmithayTask, setupRutabagaTask)
         workingDir = file("${rootProject.projectDir}/compositor")
@@ -512,12 +512,12 @@ tawcAbis.forEach { abi ->
         inputs.dir("${rootProject.projectDir}/remote/src")
         inputs.dir("${rootProject.projectDir}/compositor/protocols")
         inputs.dir("${rootProject.projectDir}/compositor/native")
-        inputs.files(fileTree("$tawcRoot/deps/smithay") {
+        inputs.files(fileTree("$tawcRoot/compositor/deps/smithay") {
             exclude(".git/**", "target/**")
         })
         inputs.property("gfxstreamEnabled", gfxstreamEnabled)
         if (gfxstreamEnabled) {
-            inputs.files(fileTree("$tawcRoot/deps/rutabaga_gfx") {
+            inputs.files(fileTree("$tawcRoot/compositor/deps/rutabaga_gfx") {
                 exclude(".git/**", "build/**", "target/**")
             })
         }

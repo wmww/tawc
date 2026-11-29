@@ -5,7 +5,8 @@
 #
 #   scripts/fetch-release-deps.sh [--offline]
 #
-# This is the F-Droid recipe's prebuild step (fdroid/me.phie.tawc.yml).
+# This is the F-Droid recipe's prebuild step (fdroiddata's
+# metadata/me.phie.tawc.yml).
 # F-Droid scans the source tree right after prebuild, so every dep has to
 # be on disk by then; whatever the build clones later is never scanned.
 # --offline then creates deps/.offline, after which scripts/lib/deps.sh

@@ -54,15 +54,18 @@ tawc_remote = { path = "../remote" }
 #
 # Built only when the `gfxstream` crate feature is enabled. Disabled
 # builds do not link libgfxstream_backend.so or start kumquat.
+# Path-dep checkouts live under compositor/deps/ so F-Droid's scanner finds
+# this crate's Cargo.lock above their Cargo.tomls; under the top-level
+# deps/ they are flagged as unlocked and deleted (notes/building.md).
 [target.'cfg(target_os = "android")'.dependencies]
-kumquat_virtio = { path = "../deps/rutabaga_gfx/kumquat/server", features = ["gfxstream"], optional = true }
+kumquat_virtio = { path = "deps/rutabaga_gfx/kumquat/server", features = ["gfxstream"], optional = true }
 
 [build-dependencies]
 cc = "1.0"
 
-# Pin smithay to our patched fork. The checkout lives at deps/smithay/,
+# Pin smithay to our patched fork. The checkout lives at compositor/deps/smithay/,
 # auto-cloned by scripts/lib/deps.sh — gradle's setupSmithay task does it
 # automatically, or run `scripts/ensure-deps.sh smithay` standalone.
 # The actual repo + commit pin lives in deps/deps.list.
 [patch.crates-io]
-smithay = { path = "../deps/smithay" }
+smithay = { path = "deps/smithay" }

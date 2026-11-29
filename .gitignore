@@ -7,6 +7,8 @@ local.properties
 
 # Rust
 target/
+# compositor path-dep checkouts (deps/deps.list)
+compositor/deps/
 
 # JNI libs (built artifacts, not source)
 **/jniLibs/

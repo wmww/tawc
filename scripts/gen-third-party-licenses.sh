@@ -80,7 +80,7 @@ SOURCE_URL = "https://github.com/wmww/tawc"
 NATIVE = {
     "libhybris (TAWC fork)": "deps/libhybris",
     "libxkbcommon": "deps/libxkbcommon",
-    "smithay (TAWC fork)": "deps/smithay",
+    "smithay (TAWC fork)": "compositor/deps/smithay",
     "cleat": "deps/cleat",
     "OpenSSH (sftp-server)": "deps/openssh-portable",
     "termux-app (terminal-emulator, terminal-view, termux-shared extra-keys)": "deps/termux-app",

@@ -668,17 +668,16 @@ zip-level 16 KB alignment doesn't matter.
 ```bash
 scripts/fdroid/prepare.sh verify     # stage the local tree
 scripts/fdroid/run.sh                # build it in F-Droid's image (hours)
-scripts/fdroid/lint.sh               # lint/rewritemeta/schema the recipe
 scripts/fdroid/clean.sh              # drop all rig state (GBs, re-downloads)
 ```
 
-Runs `fdroid build` on `fdroid/me.phie.tawc.yml` inside F-Droid's own
+Runs `fdroid build` on fdroiddata's recipe (see below) inside F-Droid's own
 buildserver image (`registry.gitlab.com/fdroid/fdroidserver:buildserver-trixie`)
 under rootless podman, as close as it gets to how fdroiddata's CI does
 it. State — container storage, the fdroiddata checkout, a mirror of this
 repo, the caches and logs — lives under `build/fdroid/`.
 
-Two modes:
+Modes (`reproduce` is in [reproducible-builds.md](reproducible-builds.md)):
 
 - `verify` builds the working tree (dirty included, snapshotted into the
   mirror without touching any ref here) with `fdroid build --test`, and
@@ -695,22 +694,32 @@ Two modes:
 `run.sh --cpuset-cpus <spec>` and `--fresh-cache` vary core count and
 cache warmth, which is how a build gets checked for determinism.
 
-### Working on the fdroiddata recipe
+### The fdroiddata recipe
 
-The recipe lives at `fdroid/me.phie.tawc.yml` here and is submitted from
-a branch (`me.phie.tawc`) on the maintainer's fork,
-`gitlab.com/sphi/fdroiddata`. To update it:
+The recipe lives only upstream, at
+`gitlab.com/fdroid/fdroiddata/-/blob/master/metadata/me.phie.tawc.yml`
+(merged via !49349). `fdroid checkupdates` adds each `vN` tag as a copy
+of the last `Builds` entry with new version fields, the tag's commit
+hash, and `disable` cleared, so a release needs no recipe change unless
+the build itself changes (new host package, prebuild step, NDK).
+`prepare.sh` reproduces that copy locally, so the rig always builds
+F-Droid's current recipe.
 
-1. Copy `fdroid/me.phie.tawc.yml` over `metadata/me.phie.tawc.yml` in
-   the fork checkout, then run `fdroid rewritemeta me.phie.tawc` in the
-   buildserver image — fdroiddata CI enforces canonical formatting and
-   strips every comment. The repo copy keeps its comments; the fork copy
-   is the canonical one.
-2. Rebase onto current `upstream/master` before submitting.
-3. Keep it a single commit, message `New app: TAWC (me.phie.tawc)`,
-   authored by the maintainer, with no trailers — that is fdroiddata's
-   house style for new-app MRs.
+Upstream uses `scandelete: deps`: anything the scanner flags under
+`deps/` is deleted before the build rather than failing it. A dep bump
+that adds a flagged file the build needs will break F-Droid's build (or
+change its output) while dev builds stay fine; the rig catches it.
+The scanner flags any `Cargo.toml` with no `Cargo.lock` in its own or a
+parent directory as "dependency file without lock". The compositor's
+path deps (smithay, rutabaga_gfx) are therefore checked out under
+`compositor/deps/`, below `compositor/Cargo.lock`, which really does
+lock them. Under the top-level `deps/` they were flagged, and
+`scandelete: deps` deleted them and broke the Rust build. Keep any new
+Cargo path dep there too.
 
+Recipe changes go through an MR from the maintainer's fork
+(`gitlab.com/sphi/fdroiddata`). Run `fdroid rewritemeta me.phie.tawc`
+in the buildserver image first; their CI enforces canonical formatting.
 Two traps, both hit for real:
 
 - **GitLab refuses pushes from a shallow clone** ("shallow update not
@@ -721,14 +730,8 @@ Two traps, both hit for real:
 - In a blobless clone with both `origin` (the fork) and `upstream`
   remotes, checking out `upstream/master` makes git lazily fetch blobs
   from the `origin` promisor, which does not have them:
-  `fatal: git upload-pack: not our ref …`. Harmless when only committing
-  a new file (the commit is built from the index), but verify the result
-  with `git diff --name-status upstream/master HEAD` before pushing.
-
-`scripts/fdroid/lint.sh` lints the repo recipe in place of the staged
-one and restores the staged copy afterwards; before that fix a lint run
-between `prepare.sh` and `run.sh` silently made the rig build the GitHub
-tag instead of the snapshot.
+  `fatal: git upload-pack: not our ref …`. Verify the result with
+  `git diff --name-status upstream/master HEAD` before pushing.
 
 `fdroid checkupdates` writes `AutoName:` into the recipe when it is
 absent and the CI job then fails its own `git diff --exit-code`, so that

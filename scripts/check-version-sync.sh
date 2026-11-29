@@ -33,26 +33,6 @@ elif [ "$(wc -c <"$CHANGELOG")" -gt 500 ]; then
     err "${CHANGELOG#"$ROOT_DIR"/} exceeds F-Droid's 500-character limit"
 fi
 
-# The fdroiddata recipe draft, until it is merged upstream. After that
-# F-Droid's AutoUpdateMode maintains the version fields in *their* repo and
-# this file should be deleted — see plans/f-droid.md step 4.
-RECIPE="$ROOT_DIR/fdroid/me.phie.tawc.yml"
-if [ -f "$RECIPE" ]; then
-    check_field() {
-        local field="$1" want="$2" got
-        # Fields sit at the top level or as the first key of a Builds
-        # list entry ("  - versionName: '1'"), hence the optional dash.
-        got="$(sed -n "s/^ *-\{0,1\} *$field: *'\{0,1\}\([^']*\)'\{0,1\} *$/\1/p" "$RECIPE" | head -1)"
-        [ -n "$got" ] || { err "no $field in ${RECIPE#"$ROOT_DIR"/}"; return; }
-        [ "$got" = "$want" ] || err "${RECIPE#"$ROOT_DIR"/}: $field is '$got', expected '$want'"
-    }
-    check_field versionName "$VERSION"
-    check_field versionCode "$VERSION"
-    check_field commit "v$VERSION"
-    check_field CurrentVersion "$VERSION"
-    check_field CurrentVersionCode "$VERSION"
-fi
-
 if [ "$errors" -gt 0 ]; then
     echo "$errors error(s), $warnings warning(s)" >&2
     exit 1

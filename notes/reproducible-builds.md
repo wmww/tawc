@@ -76,7 +76,7 @@ from v2, so updates install over it.
 
 ## Recipe
 
-`fdroid/me.phie.tawc.yml` carries `Binaries:` (the `v%v`/`tawc-v%v.apk`
+fdroiddata's `metadata/me.phie.tawc.yml` carries `Binaries:` (the `v%v`/`tawc-v%v.apk`
 GitHub asset pattern) and `AllowedAPKSigningKeys:` (`0b2262d2…`, the
 release cert's SHA-256). The asset name must match exactly, and a
 published asset must never be replaced.
@@ -116,3 +116,7 @@ in the container trust store: fdroidserver's downloader has no plain
   their image tracks it.
 - **Commitment.** Every release must reproduce or it does not reach
   F-Droid. Every new native dep is a determinism suspect.
+- **Tag pinning.** `checkupdates` records the tag's commit hash, and
+  their build fetches the GitHub asset. Only push a tag once it is
+  final, and upload `tawc-vN.apk` right after: a moved tag or a missing
+  asset fails the build, and the fix is vN+1.

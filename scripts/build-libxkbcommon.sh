@@ -6,7 +6,7 @@
 # master so behaviour is reproducible across machines.
 #
 # The checkout lives at ./deps/libxkbcommon/ (gitignored via deps/.gitignore,
-# alongside deps/libhybris/, deps/smithay/, etc.). Pin lives in deps/deps.list — bump
+# alongside deps/libhybris/, compositor/deps/smithay/, etc.). Pin lives in deps/deps.list — bump
 # there, then run
 # `scripts/update-deps.sh libxkbcommon`.
 #

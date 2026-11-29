@@ -1,6 +1,7 @@
 # Release Process
 
-Releases are signed APKs published as GitHub release assets. No app-store distribution yet.
+Releases are signed APKs published as GitHub release assets; F-Droid
+rebuilds each tag and ships the same signed APK.
 
 Release APKs are **built in F-Droid's buildserver image, not on a dev
 machine** — that is what lets F-Droid rebuild the tag, get a byte-identical
@@ -19,16 +20,16 @@ keys, so the agent runs it; the maintainer only signs. See
 
 Everything else derives the version rather than repeating it: the app reads
 it from `PackageManager` at runtime, and `build-release-apk.sh` reads it
-back out of the built APK with aapt2. Only two things in the repo name a
-version statically, both because their formats demand it:
+back out of the built APK with aapt2. Only one thing in the repo names a
+version statically, because its format demands it:
 
 | File | Why | On bump |
 |------|-----|---------|
 | `fastlane/metadata/android/en-US/changelogs/<versionCode>.txt` | F-Droid reads one changelog file per version code | add a new file; old ones stay |
-| `fdroid/me.phie.tawc.yml` | fdroiddata recipe draft — needs a concrete `Builds` entry | re-sync its five version fields, until the recipe is merged upstream and the file is deleted |
 
-`scripts/check-version-sync.sh` verifies both against
-`app/build.gradle.kts`, so a bump cannot silently miss them.
+`scripts/check-version-sync.sh` verifies it against
+`app/build.gradle.kts`. The F-Droid recipe lives in fdroiddata, whose
+`checkupdates` adds each new tag itself.
 
 ## Prep steps (agent)
 
@@ -51,10 +52,8 @@ When asked to prep a release:
 4. Write the F-Droid changelog for this release:
    `fastlane/metadata/android/en-US/changelogs/<N>.txt`, a condensed
    version of the notes from step 3 (max 500 characters — F-Droid
-   truncates past that). If `fdroid/me.phie.tawc.yml` still exists, re-sync
-   its `versionName`, `versionCode`, `commit`, `CurrentVersion` and
-   `CurrentVersionCode` to this release. Then run
-   `scripts/check-version-sync.sh` and fix anything it reports.
+   truncates past that). Then run `scripts/check-version-sync.sh` and fix
+   anything it reports.
 5. Commit as `release: vN` (the prep request counts as the explicit ask to commit/tag; do not push).
 6. Build the release APK in F-Droid's image, from that commit:
 
@@ -62,7 +61,8 @@ When asked to prep a release:
        scripts/fdroid/run.sh
 
    `release` mode refuses a dirty tree and re-clones the mirror, so what
-   it builds is exactly what the tag will name. The unsigned APK lands in
+   it builds is exactly what the tag will name. It builds fdroiddata's
+   current recipe with the entry `checkupdates` will add for this tag. The unsigned APK lands in
    `app/build/outputs/apk/release/me.phie.tawc_N-unsigned.apk`. Build it
    close to publishing: the rig `dist-upgrade`s inside the container, so a
    trixie package update between this build and F-Droid's rebuild is the
@@ -110,12 +110,16 @@ two transfers; each call prompts the user.
        scripts/fdroid/run.sh
 
 3. Smoke-test that exact APK on the physical phone: fresh install + launch + distro install + run an app (e.g. lxterminal); for later releases also install *over* the previous release to catch signing/versionCode upgrade breakage. The release build differs from the dev loop (no debug methods, production graphics set), so dev-loop testing does not cover it.
-4. Push `main` and the tag.
-5. `gh release create vN tawc-vN.apk --title "TAWC vN" --notes-file <notes>`.
+4. Push `main` and the tag, then immediately
+   `gh release create vN tawc-vN.apk --title "TAWC vN" --notes-file <notes>`.
+   F-Droid's `checkupdates` picks up the tag on its own and pins its
+   commit hash; its build then fetches the asset.
    The asset name must be exactly `tawc-vN.apk` — the recipe's `Binaries:`
    URL pattern depends on it. **Never replace a published asset:** F-Droid
    pins the binary it verified, and swapping it out breaks that pin.
-6. Close out any upstream issues the release fixes.
+5. Close out any upstream issues the release fixes. Watch
+   `https://monitor.f-droid.org/builds/log/me.phie.tawc/N` for F-Droid's
+   build; a reproducibility failure names the differing APK entry.
 
 ## Debuggability over size
 

@@ -2,8 +2,9 @@
 # Shared config for the F-Droid buildserver rig. Sourced by the other
 # scripts in this dir; not useful on its own.
 #
-# The rig runs `fdroid build` on `fdroid/me.phie.tawc.yml` inside F-Droid's
-# own buildserver image, as close as fdroiddata's CI gets. Two modes:
+# The rig runs `fdroid build` on fdroiddata's metadata/me.phie.tawc.yml
+# inside F-Droid's own buildserver image, as close as fdroiddata's CI
+# gets. Three modes:
 #
 #   verify   throwaway check that the recipe still builds (`--test`).
 #            Builds the local working tree, dirty or not.

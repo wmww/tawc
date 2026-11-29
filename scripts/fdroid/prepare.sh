@@ -52,6 +52,11 @@ if [ -n "$(find "$FDROIDDATA" -maxdepth 1 ! -user "$(id -u)" -print -quit)" ]; t
     podman unshare chown -R 0:0 "$FDROIDDATA"
 fi
 
+# The recipe under test is F-Droid's own, so track their master.
+# Build outputs (tmp/, unsigned/, ...) are untracked and survive this.
+git -C "$FDROIDDATA" fetch --quiet --depth 1 origin master
+git -C "$FDROIDDATA" reset --quiet --hard FETCH_HEAD
+
 # A release build must be of exactly what gets tagged, so it comes from a
 # mirror cloned fresh — no WIP snapshot refs, no stale objects.
 if [ "$MODE" = release ]; then
@@ -94,12 +99,47 @@ if ! git -C "$MIRROR" cat-file -e "$SHA^{commit}" 2>/dev/null; then
     git -C "$REPO" push --quiet "$MIRROR" "+$SHA:refs/heads/fdroid-rig-wip"
 fi
 
-# The recipe in the repo builds a GitHub tag; point it at the mirror and
-# the commit under test instead. Everything else is used verbatim.
+# fdroiddata's recipe builds GitHub tags. When it has no entry for this
+# version yet, add the one `fdroid checkupdates` will: a copy of the last
+# entry with the version fields replaced and `disable` dropped. Then point
+# that entry at the commit under test, and the recipe at the mirror.
+# Everything else is used verbatim.
 RECIPE="$FDROIDDATA/metadata/me.phie.tawc.yml"
+python3 -I - "$RECIPE" "$(fdroid_version)" "$SHA" <<'PYEOF'
+import re, sys
+path, ver, sha = sys.argv[1:4]
+lines = open(path).read().split("\n")
+b = lines.index("Builds:")
+starts = [i for i in range(b + 1, len(lines)) if lines[i].startswith("  - ")]
+end = next(i for i in range(b + 1, len(lines))
+           if lines[i] and not lines[i].startswith(" "))
+last = lines[starts[-1]:end]
+while last and not last[-1]:
+    last.pop()
+code = re.search(r"versionCode: (\d+)", "\n".join(last)).group(1)
+if code != ver:
+    new = []
+    for l in last:
+        if l.startswith("    disable:"):
+            continue
+        l = re.sub(r"^(  - versionName: ).*", rf"\1'{ver}'", l)
+        l = re.sub(r"^(    versionCode: ).*", rf"\g<1>{ver}", l)
+        new.append(l)
+    at = starts[-1] + len(last)
+    lines[at:at] = [""] + new
+    print(f"added a v{ver} build entry from the v{code} one")
+    starts[-1], last = at + 1, new
+elif "    disable:" in "\n".join(last):
+    sys.exit(f"fdroiddata disabled the v{ver} entry; fix it upstream first")
+i = next(i for i, l in enumerate(last) if l.startswith("    commit: "))
+lines[starts[-1] + i] = f"    commit: {sha}"
+text = "\n".join(lines)
+text = re.sub(r"(?m)^CurrentVersion: .*", f"CurrentVersion: '{ver}'", text)
+text = re.sub(r"(?m)^CurrentVersionCode: .*", f"CurrentVersionCode: {ver}", text)
+open(path, "w").write(text)
+PYEOF
 sed_args=(
     -e "s|^Repo: .*|Repo: /srv/tawc.git|"
-    -e "s|^    commit: .*|    commit: $SHA|"
 )
 if [ "$MODE" = reproduce ]; then
     # Point `Binaries:` at a copy of the signed APK, served inside the
@@ -129,7 +169,7 @@ else
     # reference-binary check.
     sed_args+=(-e "/^Binaries: /d")
 fi
-sed "${sed_args[@]}" "$REPO/fdroid/me.phie.tawc.yml" > "$RECIPE"
+sed -i "${sed_args[@]}" "$RECIPE"
 
 fdroid_write_mode "$MODE"
 grep -n '^Repo:\|commit:' "$RECIPE"

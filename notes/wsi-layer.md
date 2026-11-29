@@ -200,7 +200,7 @@ from draining.
 We therefore rely on Smithay's standard behaviour:
 `SurfaceAttributes::merge_into` sends `wl_buffer.release` for the
 previous buffer whenever a new one is attached on the next commit
-(see `deps/smithay/src/wayland/compositor/handlers.rs:125`). Our own code
+(see `compositor/deps/smithay/src/wayland/compositor/handlers.rs:125`). Our own code
 does not emit `wl_buffer.release` anywhere.
 
 This has a correctness benefit as well: because we hold
