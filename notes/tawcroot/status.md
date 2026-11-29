@@ -136,10 +136,12 @@ one.
   `EROFS` even when the parent is missing.
 - **Exec loader limits.** More than 16 PT_LOADs, a program-header table
   over 4 KiB, or an ET_EXEC `PT_INTERP` are `ENOEXEC` (the kernel runs
-  them); the guest stack is 8 MiB (Linux's default; stack-clash-probed
-  frames such as coreutils `wc`'s 256 KiB buffer need real room) whatever
-  `RLIMIT_STACK` says, but at most half the room a finite `RLIMIT_AS`
-  leaves (floor 128 KiB), as a native stack could grow only that far; scripts
+  them); the guest stack is mapped up front at `RLIMIT_STACK` (8 MiB by
+  default; stack-clash-probed frames such as coreutils `wc`'s 256 KiB
+  buffer need real room), capped at 1 GiB so "unlimited" is not, and at
+  most half the room a finite `RLIMIT_AS` leaves (floor 128 KiB), as a
+  native stack could grow only that far; raising the limit after exec
+  does not grow it; scripts
   on a `noexec` mount still run (only what the loader maps is checked).
 - **`execveat(AT_SYMLINK_NOFOLLOW)` → `-ENOSYS`** (exec_handler.c).
   Nothing we run uses it (`fexecve(3)` is AT_EMPTY_PATH), and ENOSYS is

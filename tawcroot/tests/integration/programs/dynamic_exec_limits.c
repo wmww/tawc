@@ -113,6 +113,15 @@ static rlim_t glycin_as(void)
 	return lim;
 }
 
+/* Touch `left` bytes of stack, page by page from the top down. */
+__attribute__((noinline)) static int burn_stack(size_t left)
+{
+	volatile char b[65536];
+	for (long i = sizeof b - 1; i >= 0; i -= 4096) b[i] = 1;
+	if (left <= sizeof b) return b[0];
+	return burn_stack(left - sizeof b) + b[4096] - 1;
+}
+
 /* Fork, optionally set RLIMIT_STACK / RLIMIT_AS, execve, and describe
  * the result. */
 static void try_exec(const char *name, const char *path, char **argv,
@@ -389,6 +398,15 @@ static void report(void)
 	try_exec("glycin_as_shebang", gsb, plain, noenv, 8 * MiB, AS_GLYCIN);
 	unlink(gsb);
 
+	/* The main stack is as deep as RLIMIT_STACK says. */
+	char *su48[] = { "x", "stackuse", "48", NULL };
+	char *su4[] = { "x", "stackuse", "4", NULL };
+	try_exec("stack_64m_use_48m", self, su48, noenv, 64 * MiB, 0);
+	try_exec("stack_unlimited_use_48m", self, su48, noenv,
+	         RLIM_INFINITY, 0);
+	try_exec("stack_1m_use_4m", self, su4, noenv, 1 * MiB, 0);
+	try_exec("stack_8m_use_4m", self, su4, noenv, 8 * MiB, 0);
+
 	/* The blocked mask and pending signals survive execve. */
 	sigemptyset(&pre_block);
 	sigaddset(&pre_block, SIGUSR1);
@@ -488,6 +506,8 @@ int main(int argc, char **argv)
 	max_strlen = 32 * (size_t)sysconf(_SC_PAGESIZE);
 	if (argc < 2) return 2;
 	if (!strcmp(argv[1], "ok")) return 0;
+	if (!strcmp(argv[1], "stackuse") && argc == 3)
+		return burn_stack((size_t)atol(argv[2]) << 20) ? 0 : 1;
 	if (!strcmp(argv[1], "count"))
 		return argc >= 3 && argc == atoi(argv[2]) ? 0 : 3;
 	if (!strcmp(argv[1], "cmdline")) return check_cmdline(argc, argv);

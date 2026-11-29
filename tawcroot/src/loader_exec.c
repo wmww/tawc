@@ -159,22 +159,36 @@ void load_and_jump(int fd, const char *exec_path, int argc,
 		.host_auxv   = g_host_auxv,
 	};
 
-	/* Linux's default 8 MiB RLIMIT_STACK of usable stack plus room for
-	 * the argv/envp/auxv block, committed up front (MAP_GROWSDOWN is
-	 * unreliable). Real programs need it: coreutils' wc probes a 256
-	 * KiB stack frame page by page. Untouched pages cost no RSS. */
+	/* RLIMIT_STACK of usable stack (capped at 1 GiB, so "unlimited"
+	 * fits) plus room for the argv/envp/auxv block, mapped up front
+	 * (MAP_GROWSDOWN is unreliable). Real programs need the default
+	 * 8 MiB: coreutils' wc probes a 256 KiB frame page by page.
+	 * Untouched pages cost no RSS. */
+	enum { STACK_DEFAULT = 8 << 20, STACK_MAX = 1 << 30 };
+	const size_t STACK_MIN = (128 << 10) + PAGE;
 	size_t blk = (tawc_loader_stack_bytes(&in) + PAGE - 1) & ~(PAGE - 1);
-	size_t usable = 8 * 1024 * 1024;
+	size_t usable = STACK_DEFAULT;
+	struct { unsigned long long cur, max; } srl;
+	if (tawc_getrlimit64(3 /* RLIMIT_STACK */, &srl) == 0)
+		usable = srl.cur > STACK_MAX ? STACK_MAX
+					     : (size_t)srl.cur & ~(PAGE - 1);
 	/* Under a guest-lowered RLIMIT_AS a native stack could only grow
 	 * so far: take at most half of what is left (the rest is for
-	 * ld.so and the guest), but the kernel's initial 128 KiB. */
+	 * ld.so and the guest). */
 	size_t room = as_room();
-	if (room && room / 2 < usable) {
-		usable = (room / 2) & ~(PAGE - 1);
-		if (usable < 128 * 1024 + PAGE) usable = 128 * 1024 + PAGE;
-	}
+	if (room && room / 2 < usable) usable = (room / 2) & ~(PAGE - 1);
+	/* The kernel's initial 128 KiB, whatever the limits say. */
+	if (usable < STACK_MIN) usable = STACK_MIN;
 	size_t STACK_SZ = usable + blk;
-	long stack_rv = tawc_mmap((void *)0, STACK_SZ, PROT_RW, MAP_PA, -1, 0);
+	long stack_rv = tawc_mmap((void *)0, STACK_SZ, PROT_RW,
+				  MAP_PA | 0x4000 /* MAP_NORESERVE */, -1, 0);
+	if (tawc_loader_mmap_is_err((uintptr_t)stack_rv) &&
+	    usable > STACK_DEFAULT) {
+		/* A big reservation is a courtesy, not worth dying for. */
+		STACK_SZ = STACK_DEFAULT + blk;
+		stack_rv = tawc_mmap((void *)0, STACK_SZ, PROT_RW, MAP_PA,
+				     -1, 0);
+	}
 	if (tawc_loader_mmap_is_err((uintptr_t)stack_rv)) LOADER_FAIL(70);
 	void *stack = (void *)stack_rv;
 	/* Guard page: overflow is a clean SIGSEGV. */
