@@ -1,0 +1,4 @@
+- Fixed F-Droid reproducible builds
+- Pasting into X11 apps works more reliably
+- Cursors are scaled correctly
+- Assortment of tawcroot tweaks and fixes
