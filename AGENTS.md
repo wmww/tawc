@@ -3,6 +3,7 @@ Tess's Android Wayland Compositor (TAWC) is an Android app plus rootfs/build scr
 ## Quick Reference
 - Build APK: `scripts/build-app.sh`
 - Build/install/launch: `scripts/app-build-install.sh` (`--no-build`, `--no-launch` supported)
+- Launch an installed package: `adb shell am start -n <pkg>/me.phie.tawc.MainActivity`. Never launch with `adb shell monkey`: it injects a rotation event that turns the phone's auto-rotate on.
 - App IDs: debug/dev iteration uses `me.phie.tawc.dev` ("TAWC (dev)", purple icon), the default for every build/test script; release builds the user signs are `me.phie.tawc`. Don't override with `TAWC_PACKAGE=me.phie.tawc` unless asked. See [notes/building.md](notes/building.md) ("App IDs").
 - Compositor Rust check: use the Android build path (`scripts/build-app.sh` or Gradle app tasks). Do **not** run host `cargo check --manifest-path compositor/Cargo.toml`; `ndk-sys` only compiles for Android.
 - Run in rootfs: `scripts/rootfs-run.sh '<command>'` or interactive with no command
