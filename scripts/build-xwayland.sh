@@ -64,16 +64,16 @@ done
 
 # libmd ships as a release tarball rather than a git repo, so it can't
 # live in deps/deps.list. Version + hash are the pin; bump both together.
-# sha512 of this tarball matches Alpine 3.19's libmd APKBUILD; Debian's
-# .orig.tar.xz is byte-identical and serves as the mirror.
+# Debian's .orig.tar.xz is upstream's release tarball byte for byte
+# (sha512 matches Alpine 3.19's libmd APKBUILD); fetched from Debian
+# because the build already depends on its mirrors.
 LIBMD_VERSION="1.1.0"
 LIBMD_SHA256="1bd6aa42275313af3141c7cf2e5b964e8b1fd488025caf2f971f43b00776b332"
 LIBMD_TARBALL="$SRC_ROOT/libmd-$LIBMD_VERSION.tar.xz"
 fetch_libmd_tarball() {
     dep_fetch_tarball \
-        "https://archive.hadrons.org/software/libmd/libmd-$LIBMD_VERSION.tar.xz" \
-        "$LIBMD_SHA256" "$LIBMD_TARBALL" \
-        "https://deb.debian.org/debian/pool/main/libm/libmd/libmd_$LIBMD_VERSION.orig.tar.xz"
+        "https://deb.debian.org/debian/pool/main/libm/libmd/libmd_$LIBMD_VERSION.orig.tar.xz" \
+        "$LIBMD_SHA256" "$LIBMD_TARBALL"
 }
 
 # Ensure $name is checked out at its pinned commit (from deps/deps.list)

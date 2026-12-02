@@ -397,7 +397,7 @@ spawning Xwayland. That is where the compositor mkdirs `.X11-unix/`,
 | `libxfont2` | xorg/lib/libxfont | libXfont2-2.0.7 |
 | `libdrm` | mesa/drm | libdrm-2.4.125 |
 | `libxshmfence` | xorg/lib/libxshmfence | libxshmfence-1.3.3 |
-| `libmd` | hadrons.org tarball | 1.1.0 |
+| `libmd` | Debian `.orig` tarball (= upstream release) | 1.1.0 |
 | `xkeyboard-config` | xkeyboard-config | xkeyboard-config-2.45 |
 | `xkbcomp` | xorg/app/xkbcomp | xkbcomp-1.4.7 |
 | `xwayland` | xorg/xserver | xwayland-24.1.11 (`-Dglamor=false`) |

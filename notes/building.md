@@ -231,7 +231,7 @@ doesn't leak across commits; a same-pin reset leaves untracked files
 alone.
 
 **Fetching everything up front.** `scripts/fetch-release-deps.sh` clones
-every dep the release configuration builds (30 git trees plus the libmd
+every dep the release configuration builds (29 git trees plus the libmd
 tarball, via `scripts/build-xwayland.sh --fetch-only`) without building
 anything. With `--offline` it then creates `deps/.offline`, and from
 then on `dep_ensure`/`dep_fetch_tarball` fail instead of fetching. The
