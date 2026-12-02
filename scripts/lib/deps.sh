@@ -21,10 +21,13 @@
 #                         from its pin. Missing checkouts are skipped
 #                         (cloned on demand by whichever build needs them).
 #   deps_all_names     -- echo every dep name, one per line, in manifest order.
-#   dep_fetch_tarball <url> <sha256> <dest>
+#   dep_retry <cmd...> -- run cmd, retrying with backoff (10s, 30s, 90s,
+#                         270s; DEPS_RETRY_DELAYS overrides) so a host
+#                         outage of a few minutes doesn't fail a build.
+#   dep_fetch_tarball <url> <sha256> <dest> [mirror-url...]
 #                      -- download (if absent) and sha256-verify a tarball
-#                         dep. For the few deps that ship as release
-#                         tarballs instead of git repos.
+#                         dep, trying mirrors in order. For the few deps
+#                         that ship as release tarballs instead of git repos.
 #   deps_tree_state <name|dest-prefix/>...
 #                      -- emit a working-tree fingerprint line per dep
 #                         (HEAD + tracked-edit hash). Read-only; used by
@@ -65,6 +68,18 @@ _deps_check_online() {
     [ -e "$DEPS_OFFLINE_MARKER" ] || return 0
     echo "ERROR: $1 is not fetched and ${DEPS_OFFLINE_MARKER#$DEPS_REPO_DIR/} forbids fetching." >&2
     echo "  Add it to scripts/fetch-release-deps.sh, which runs before the marker is set." >&2
+    return 1
+}
+
+dep_retry() {
+    local delay
+    for delay in ${DEPS_RETRY_DELAYS:-10 30 90 270} done; do
+        "$@" && return 0
+        [ "$delay" = done ] && break
+        echo "warning: '$*' failed; retrying in ${delay}s" >&2
+        sleep "$delay"
+    done
+    echo "error: '$*' failed after retries" >&2
     return 1
 }
 
@@ -123,8 +138,9 @@ _dep_have_commit() {
 
 # Fetch from origin until $DEP_COMMIT is present, or give up. Tries
 # (cheapest first): the ref-hint, the commit by name, unshallow,
-# fetch-everything.
-_dep_fetch_commit() {
+# fetch-everything; the whole sequence is retried.
+_dep_fetch_commit() { dep_retry _dep_fetch_commit_once; }
+_dep_fetch_commit_once() {
     _dep_have_commit && return 0
     if [ "$DEP_REF" != "-" ] && [ -n "$DEP_REF" ]; then
         git -C "$DEP_DEST" fetch --quiet origin "$DEP_REF" 2>/dev/null || true
@@ -149,18 +165,25 @@ _dep_fetch_commit() {
 _dep_clone() {
     [ -e "$DEP_DEST" ] && [ ! -d "$DEP_DEST/.git" ] && rm -rf "$DEP_DEST"
     mkdir -p "$(dirname "$DEP_DEST")"
+    local args=(--quiet)
+    # `--branch` accepts both branches and tags. We don't pass --depth:
+    # the commit pin may not be at the ref tip, and a shallow clone forces
+    # an --unshallow round-trip later. The repos in deps.list are small
+    # enough (~tens of MB at most) that a full clone is faster end-to-end
+    # than depth-juggling.
     if [ "$DEP_REF" != "-" ] && [ -n "$DEP_REF" ]; then
         echo "==> cloning $DEP_NAME @ $DEP_REF -> ${DEP_DEST#$DEPS_REPO_DIR/}"
-        # `--branch` accepts both branches and tags. We don't pass
-        # --depth: the commit pin may not be at the ref tip, and a
-        # shallow clone forces an --unshallow round-trip later. The
-        # repos in deps.list are small enough (~tens of MB at most)
-        # that a full clone is faster end-to-end than depth-juggling.
-        git clone --quiet --branch "$DEP_REF" "$DEP_REPO" "$DEP_DEST"
+        args+=(--branch "$DEP_REF")
     else
         echo "==> cloning $DEP_NAME -> ${DEP_DEST#$DEPS_REPO_DIR/}"
-        git clone --quiet "$DEP_REPO" "$DEP_DEST"
     fi
+    dep_retry _dep_clone_once "${args[@]}"
+}
+
+# A failed clone leaves a partial checkout behind; clear it each try.
+_dep_clone_once() {
+    rm -rf "$DEP_DEST"
+    git clone "$@" "$DEP_REPO" "$DEP_DEST"
 }
 
 # After cloning or resetting, check the resolved tip matches the pin. If
@@ -381,24 +404,53 @@ dep_reset() {
     _dep_with_lock _dep_reset_inner
 }
 
+# One pass over the URLs; true once $dest holds the wanted bytes.
+_dep_fetch_tarball_once() {
+    local want="$1" dest="$2" u actual
+    shift 2
+    for u in "$@"; do
+        echo "==> downloading $u"
+        rm -f "$dest.part"
+        if ! curl -fsSL --connect-timeout 30 -o "$dest.part" "$u"; then
+            echo "warning: download failed: $u" >&2
+            continue
+        fi
+        actual="$(sha256sum "$dest.part" | awk '{print $1}')"
+        if [ "$actual" != "$want" ]; then
+            echo "warning: sha256 mismatch from $u (got $actual)" >&2
+            continue
+        fi
+        mv "$dest.part" "$dest"
+        return 0
+    done
+    return 1
+}
+
 # ---------------------------------------------------------------------------
 # Tarball deps. A handful of deps ship as release tarballs rather than git
 # repos (libmd, talloc); their version lives in the fetching script's URL,
 # not deps.list. Download them through this so the bytes are pinned by
 # hash the way git deps are pinned by commit.
 #
-#   dep_fetch_tarball <url> <sha256> <dest-file>
+#   dep_fetch_tarball <url> <sha256> <dest-file> [mirror-url...]
 #
-# Re-verifies an already-present file, so a truncated or tampered cached
-# download fails the same way a fresh bad one does.
+# Mirrors are tried in order if a download fails or its hash mismatches,
+# so one dead upstream host doesn't fail the (F-Droid) build; the round
+# over all of them is retried. Re-verifies an already-present file, so a
+# truncated or tampered cached download fails the same way a fresh bad
+# one does.
 dep_fetch_tarball() {
     local url="$1" want="$2" dest="$3" actual
+    shift 3
     if [ ! -f "$dest" ]; then
         _deps_check_online "tarball $url" || return 1
-        echo "==> downloading $url"
         mkdir -p "$(dirname "$dest")"
-        curl -fsSL -o "$dest.part" "$url"
-        mv "$dest.part" "$dest"
+        dep_retry _dep_fetch_tarball_once "$want" "$dest" "$url" "$@" || true
+        rm -f "$dest.part"
+        if [ ! -f "$dest" ]; then
+            echo "error: could not fetch $(basename "$dest") (want sha256 $want)" >&2
+            return 1
+        fi
     fi
     actual="$(sha256sum "$dest" | awk '{print $1}')"
     if [ "$actual" != "$want" ]; then

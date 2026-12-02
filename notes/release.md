@@ -3,11 +3,11 @@
 Releases are signed APKs published as GitHub release assets; F-Droid
 rebuilds each tag and ships the same signed APK.
 
-Release APKs are **built in F-Droid's buildserver image, not on a dev
-machine** — that is what lets F-Droid rebuild the tag, get a byte-identical
+Release APKs are **built in a local copy of F-Droid's buildserver, not on
+a dev machine** — that is what lets F-Droid rebuild the tag, get a byte-identical
 result, and distribute the maintainer-signed APK instead of one signed with
 their own key. One signing lineage means nobody ever has to uninstall (which
-would delete their distros) to switch channels. The container build needs no
+would delete their distros) to switch channels. The rig build needs no
 keys, so the agent runs it; the maintainer only signs. See
 [reproducible-builds.md](reproducible-builds.md) and
 [building.md](building.md) ("F-Droid buildserver rig").
@@ -55,28 +55,19 @@ When asked to prep a release:
    truncates past that). Then run `scripts/check-version-sync.sh` and fix
    anything it reports.
 5. Commit as `release: vN` (the prep request counts as the explicit ask to commit/tag; do not push).
-6. Build the release APK in F-Droid's image, from that commit:
+6. Build the release APK in the F-Droid buildserver rig, from that
+   commit:
 
-       scripts/fdroid/prepare.sh release
-       scripts/fdroid/run.sh
+       scripts/fdroid/build.sh release
 
-   `release` mode refuses a dirty tree and re-clones the mirror, so what
-   it builds is exactly what the tag will name. It builds fdroiddata's
-   current recipe with the entry `checkupdates` will add for this tag. The unsigned APK lands in
+   It refuses a dirty tree, rebuilds the builder VM if it is over a day
+   old, and builds fdroiddata's current recipe with the entry
+   `checkupdates` will add for this tag. The unsigned APK lands in
    `app/build/outputs/apk/release/me.phie.tawc_N-unsigned.apk`. Build it
-   close to publishing: the rig `dist-upgrade`s inside the container, so a
-   trixie package update between this build and F-Droid's rebuild is the
-   one thing that can break reproducibility.
-7. Spot-check determinism: run it a second time with `--fresh-cache` (and
-   optionally `--cpuset-cpus 0-5`) and compare:
-
-       scripts/fdroid/compare-apks.py <first> <second>
-
-   Anything other than "all entries identical" means a new
-   non-determinism crept in — find it before tagging, not after F-Droid
-   refuses to publish.
-8. Tag `vN` (annotated) on the release commit. Do not push.
-9. Hand off: `sudo` the unsigned APK into the signing user's handoff
+   close to publishing: a trixie update between this build and F-Droid's
+   rebuild can break reproducibility.
+7. Tag `vN` (annotated) on the release commit. Do not push.
+8. Hand off: `sudo` the unsigned APK into the signing user's handoff
    directory and give it to that user:
 
        sudo sh -c 'mv app/build/outputs/apk/release/me.phie.tawc_N-unsigned.apk /home/code/tawc/ && chown code:code /home/code/tawc/me.phie.tawc_N-unsigned.apk'
@@ -84,7 +75,7 @@ When asked to prep a release:
    Then print the human steps below with the concrete version filled in
    and the drafted notes (a `--notes-file` in scratch, or inline). After
    signing, fetch `tawc-vN.apk` back with `sudo` for the remaining steps
-   (step 2's reproduce check, `gh release create`).
+   (`gh release create`, and step 2 if wanted).
 
 Signing cannot be run by the agent: the keystore lives in a different
 user account (`code`) where Claude does not run. Use `sudo` only for these
@@ -92,7 +83,7 @@ two transfers; each call prompts the user.
 
 ## Publish steps (human, as the key-owning user)
 
-1. Sign the container's APK — not a fresh local build, which would not
+1. Sign the rig's APK — not a fresh local build, which would not
    reproduce. From `/home/code/tawc` (the signing user's checkout), where
    the agent left it:
 
@@ -103,11 +94,12 @@ two transfers; each call prompts the user.
    The signed `tawc-vN.apk` lands next to the APK passed in, i.e. in
    `/home/code/tawc/`, where the agent fetches it with `sudo`. Needs
    `apksigcopier` and build-tools 35+.
-2. Optionally run F-Droid's own verification end to end before anything is
-   public (no key needed, so the agent can do this given the signed APK):
+2. Optional: F-Droid's own verification end to end (no key needed, so
+   the agent can do this given the signed APK). It repeats the step 6
+   build, and `build-release-apk.sh` already runs the same
+   `apksigcopier` check, so it's only worth it after signing changes:
 
-       scripts/fdroid/prepare.sh reproduce --apk <tawc-vN.apk> --commit vN
-       scripts/fdroid/run.sh
+       scripts/fdroid/build.sh reproduce --apk <tawc-vN.apk> --commit vN
 
 3. Smoke-test that exact APK on the physical phone: fresh install + launch + distro install + run an app (e.g. lxterminal); for later releases also install *over* the previous release to catch signing/versionCode upgrade breakage. The release build differs from the dev loop (no debug methods, production graphics set), so dev-loop testing does not cover it.
 4. Push `main` and the tag, then immediately

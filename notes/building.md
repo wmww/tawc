@@ -53,7 +53,7 @@ and launch as documented in AGENTS.md's Common Commands.
 | `patchelf` (libhybris GL shims) | `patchelf`                  | `patchelf`                                           |
 | `file` (libhybris build verify step) | `file`                 | `file`                                               |
 | nginx (dev-time mirror cache, optional) | `nginx`                       | `nginx`                                              |
-| podman (release builds + the F-Droid rig, rootless) | `podman`      | `podman`                                             |
+| QEMU + KVM with nested virtualization (release builds: the F-Droid rig) | `qemu-system-x86 qemu-img` | `qemu-system-x86 qemu-utils` |
 | `apksigcopier` (release signing check) | `apksigcopier`             | `apksigcopier`                                       |
 
 On a clean Debian trixie the whole set is one line — the same set the
@@ -92,7 +92,7 @@ shell's default `java` is newer.
 (`scripts/cache-proxy.sh`, see notes/cache-proxy.md). Skip if you
 don't iterate on installs.
 
-`podman` and `apksigcopier` are only needed to cut a release or test the
+QEMU and `apksigcopier` are only needed to cut a release or test the
 F-Droid recipe — see "F-Droid buildserver rig" below. Skip for ordinary
 dev builds. Release signing also needs build-tools 35 or newer, for
 `apksigner --alignment-preserved`.
@@ -240,7 +240,7 @@ scans the source tree right after prebuild and never sees what the
 build clones later; the marker turns a dep missing from the script into
 a build failure rather than an unscanned clone. A new release-build dep
 therefore goes in that script too — the rig's verify mode
-(`scripts/fdroid/prepare.sh verify` + `run.sh`) is what catches it.
+(`scripts/fdroid/build.sh verify`) is what catches it.
 Delete `deps/.offline` if one ever ends up in a dev checkout.
 
 | Path                                  | Used by                                       |
@@ -666,33 +666,35 @@ zip-level 16 KB alignment doesn't matter.
 ### F-Droid buildserver rig (release builds + recipe testing)
 
 ```bash
-scripts/fdroid/prepare.sh verify     # stage the local tree
-scripts/fdroid/run.sh                # build it in F-Droid's image (hours)
-scripts/fdroid/clean.sh              # drop all rig state (GBs, re-downloads)
+scripts/fdroid/build.sh verify    # build the working tree like F-Droid (1h+)
+scripts/fdroid/build.sh release   # the APK a release ships
+scripts/fdroid/vm.sh makebs|ssh|down|destroy
 ```
 
-Runs `fdroid build` on fdroiddata's recipe (see below) inside F-Droid's own
-buildserver image (`registry.gitlab.com/fdroid/fdroidserver:buildserver-trixie`)
-under rootless podman, as close as it gets to how fdroiddata's CI does
-it. State — container storage, the fdroiddata checkout, a mirror of this
-repo, the caches and logs — lives under `build/fdroid/`.
+A local copy of F-Droid's production buildserver: a Debian trixie VM
+(QEMU/KVM, 30 vCPUs, 40 GB) provisioned like their buildserver host,
+which runs fdroidserver master's `makebuildserver` and then
+`fdroid build --server` on fdroiddata's recipe in a nested libvirt
+builder VM. Needs `/dev/kvm` with nested virtualization
+(`/sys/module/kvm_*/parameters/nested` = 1 or Y), ~30 GB of disk at rest
+(the builder box is stored twice, as vagrant-libvirt does) plus ~15 GB
+during a build, and ~45 GB of free RAM while building. The first `build.sh` (or `vm.sh up`)
+downloads Debian's cloud image and runs `makebs`, which takes an hour or
+more. State, including logs, lives under `build/fdroid-vm/`. Details and
+known deviations from production:
+[reproducible-builds.md](reproducible-builds.md).
 
 Modes (`reproduce` is in [reproducible-builds.md](reproducible-builds.md)):
 
-- `verify` builds the working tree (dirty included, snapshotted into the
-  mirror without touching any ref here) with `fdroid build --test`, and
-  throws the APK away. Use it to check the recipe still builds.
-- `release` builds a clean tree from a freshly cloned mirror, keeps the
-  result, and copies it to
+- `verify` builds the working tree (dirty included, snapshotted as a
+  commit object without touching any ref here). Use it to check the
+  recipe still builds.
+- `release` builds a clean tree and copies the result to
   `app/build/outputs/apk/release/me.phie.tawc_<version>-unsigned.apk`.
-  This is the APK a release ships: building it in F-Droid's image at
-  F-Droid's path is what makes their independent rebuild of the tag come
-  out byte-identical, so they can distribute the maintainer-signed APK.
-  `scripts/fdroid/compare-apks.py A.apk B.apk` is the entry-by-entry
-  check. See [reproducible-builds.md](reproducible-builds.md).
-
-`run.sh --cpuset-cpus <spec>` and `--fresh-cache` vary core count and
-cache warmth, which is how a build gets checked for determinism.
+  Building it the way F-Droid does is what makes their independent
+  rebuild of the tag come out byte-identical, so they can distribute the
+  maintainer-signed APK. `scripts/fdroid/compare-apks.py A.apk B.apk`
+  finds the differing entries when two builds don't match.
 
 ### The fdroiddata recipe
 
@@ -702,8 +704,8 @@ The recipe lives only upstream, at
 of the last `Builds` entry with new version fields, the tag's commit
 hash, and `disable` cleared, so a release needs no recipe change unless
 the build itself changes (new host package, prebuild step, NDK).
-`prepare.sh` reproduces that copy locally, so the rig always builds
-F-Droid's current recipe.
+`scripts/fdroid/build.sh` reproduces that copy locally, so the rig always
+builds F-Droid's current recipe.
 
 Upstream uses `scandelete: deps`: anything the scanner flags under
 `deps/` is deleted before the build rather than failing it. A dep bump
@@ -719,7 +721,7 @@ Cargo path dep there too.
 
 Recipe changes go through an MR from the maintainer's fork
 (`gitlab.com/sphi/fdroiddata`). Run `fdroid rewritemeta me.phie.tawc`
-in the buildserver image first; their CI enforces canonical formatting.
+first (`scripts/fdroid/vm.sh ssh` has fdroidserver on PATH); their CI enforces canonical formatting.
 Two traps, both hit for real:
 
 - **GitLab refuses pushes from a shallow clone** ("shallow update not

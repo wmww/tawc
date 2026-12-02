@@ -2,60 +2,53 @@
 # Shared config for the F-Droid buildserver rig. Sourced by the other
 # scripts in this dir; not useful on its own.
 #
-# The rig runs `fdroid build` on fdroiddata's metadata/me.phie.tawc.yml
-# inside F-Droid's own buildserver image, as close as fdroiddata's CI
-# gets. Three modes:
+# The rig is F-Droid's production build setup, run locally: a Debian
+# trixie VM stands in for their buildserver host and runs fdroidserver's
+# own `makebuildserver` and `fdroid build --server`, which build inside
+# a nested libvirt "builder" VM restored from a clean snapshot per build.
+# Settings come from gitlab.com/fdroid/fdroid-bootstrap-buildserver
+# (production group vars); see notes/reproducible-builds.md.
 #
-#   verify   throwaway check that the recipe still builds (`--test`).
-#            Builds the local working tree, dirty or not.
-#   release  build the APK we actually publish, from a clean tree, and
-#            copy the unsigned result out. Its whole point is that the
-#            build path and toolchain match what F-Droid will use when it
-#            rebuilds the tag, so the two APKs are byte-identical —
-#            see notes/reproducible-builds.md.
-#   reproduce rebuild and check the result against a signed APK, the way
-#            F-Droid will once the recipe carries `Binaries:`. Run it on
-#            the signed release before publishing anything.
-#
-# All mutable state lives under build/fdroid/ (gitignored): the container
-# storage, the fdroiddata checkout, the mirror of this repo, the caches
-# and the logs. `clean.sh` removes the lot.
-
-FDROID_IMAGE=registry.gitlab.com/fdroid/fdroidserver:buildserver-trixie
+# All state lives under build/fdroid-vm/ (gitignored). `vm.sh destroy`
+# removes it.
 
 FDROID_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 FDROID_REPO_DIR="$(cd "$FDROID_SCRIPT_DIR/../.." && pwd)"
-FDROID_STATE_DIR="$FDROID_REPO_DIR/build/fdroid"
+FDROID_STATE_DIR="$FDROID_REPO_DIR/build/fdroid-vm"
 
-# versionName in app/build.gradle.kts is the single source of the version
-# (notes/release.md); versionCode is the same number, and that is what
-# fdroid addresses a build entry by.
-fdroid_version() {
-    local v
-    v="$(sed -n 's/^ *versionName *= *"\([^"]*\)".*/\1/p' \
-        "$FDROID_REPO_DIR/app/build.gradle.kts" | head -1)"
-    [ -n "$v" ] || { echo "no versionName in app/build.gradle.kts" >&2; return 1; }
-    echo "$v"
+# Host VM. Its vCPUs only need to cover the builder's.
+FDROID_VM_CPUS="${FDROID_VM_CPUS:-30}"
+FDROID_VM_MEMORY_MB="${FDROID_VM_MEMORY_MB:-40960}"
+FDROID_VM_DISK=400G
+FDROID_VM_SSH_PORT="${FDROID_VM_SSH_PORT:-2232}"
+FDROID_VM_IMAGE_URL=https://cloud.debian.org/images/cloud/trixie/latest/debian-13-genericcloud-amd64.qcow2
+
+# Builder VM. Production uses 30 vCPUs and 65536 MB. The CPU count is
+# matched; the memory is not, because a 64 GB guest nested in a laptop
+# risks the host. Memory only bounds what fits, it doesn't change output.
+FDROID_BUILDER_CPUS=30
+FDROID_BUILDER_MEMORY_MB="${FDROID_BUILDER_MEMORY_MB:-32768}"
+FDROID_DEBIAN_MIRROR=https://debian.osuosl.org/debian/
+
+_fdroid_ssh_opts=(
+    -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
+    -o LogLevel=ERROR -o ServerAliveInterval=30
+)
+
+# Run a command in the host VM as the `fdroid` user (production's
+# buildserver user, which owns ~/fdroidserver and ~/fdroiddata).
+fdroid_vm_ssh() {
+    ssh "${_fdroid_ssh_opts[@]}" -i "$FDROID_STATE_DIR/ssh/id_ed25519" \
+        -p "$FDROID_VM_SSH_PORT" fdroid@127.0.0.1 "$@"
 }
 
-# `me.phie.tawc:<versionCode>` — the build entry fdroid is asked for.
-fdroid_app_id() { echo "me.phie.tawc:$(fdroid_version)"; }
-
-# Rootless podman with the rig's own storage, so the rig's images never
-# mix with anything else on the host. Note that podman records the
-# absolute storage path in build/fdroid/containers/storage/db.sql, so
-# moving or renaming the repo makes it refuse to start ("database
-# configuration mismatch"); either rewrite DBConfig's StaticDir/
-# GraphRoot/VolumeDir with sqlite3 or run clean.sh and re-download.
-fdroid_podman() {
-    podman --root "$FDROID_STATE_DIR/containers/storage" \
-           --runroot "/run/user/$(id -u)/tawc-fdroid" "$@"
+# For `git push` to the host VM.
+fdroid_vm_git_ssh() {
+    echo "ssh ${_fdroid_ssh_opts[*]} -i $FDROID_STATE_DIR/ssh/id_ed25519 -p $FDROID_VM_SSH_PORT"
 }
 
-# prepare.sh writes the mode; run.sh reads it back, so the two cannot
-# disagree about what is staged in fdroiddata/.
-fdroid_write_mode() { printf '%s\n' "$1" > "$FDROID_STATE_DIR/mode"; }
-fdroid_read_mode() {
-    cat "$FDROID_STATE_DIR/mode" 2>/dev/null \
-        || { echo "no mode staged; run scripts/fdroid/prepare.sh first" >&2; return 1; }
+fdroid_vm_running() {
+    local pid
+    pid="$(cat "$FDROID_STATE_DIR/qemu.pid" 2>/dev/null)" || return 1
+    kill -0 "$pid" 2>/dev/null
 }

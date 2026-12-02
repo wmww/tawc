@@ -14,7 +14,8 @@
 #   --apk <path>
 #              sign this exact unsigned APK instead of building one.
 #              This is the release path: the APK comes from
-#              scripts/fdroid/run.sh, built in F-Droid's own image, so
+#              scripts/fdroid/build.sh release, built the way F-Droid
+#              builds it, so
 #              F-Droid's rebuild of the tag reproduces it and can ship
 #              our signature. Signing must change nothing but the
 #              signing block, so the file is verified already-aligned
