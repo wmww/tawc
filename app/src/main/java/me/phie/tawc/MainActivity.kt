@@ -128,6 +128,12 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        // A killed compositor process cannot remove its window tasks. If no
+        // compositor is running in this process, any such task is stale.
+        if (!me.phie.tawc.compositor.NativeBridge.nativeIsCompositorRunning()) {
+            CompositorTasks.removeStale(this, this)
+        }
+
         requestNotificationPermissionIfNeeded()
         // A new home task: any earlier self-removal is over, whether or
         // not onTaskRemoved saw it.
@@ -402,6 +408,9 @@ class MainActivity : AppCompatActivity() {
         }
         menu.item(ORDER_APP, R.string.title_task_manager) {
             startActivity(Intent(this, TaskManagerActivity::class.java))
+        }
+        menu.item(ORDER_APP, R.string.action_restart_compositor) {
+            AppRestart.restart(this)
         }
         popup.show()
     }

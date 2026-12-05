@@ -56,6 +56,15 @@
              onNewIntent. configChanges keeps rotation from rebuilding
              the terminal; adjustResize lets the IME shrink the panes. -->
         <activity
+            android:name=".RestartActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:process=":restart"
+            android:taskAffinity=""
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
+        <activity
             android:name=".MainActivity"
             android:exported="true"
             android:launchMode="singleTask"

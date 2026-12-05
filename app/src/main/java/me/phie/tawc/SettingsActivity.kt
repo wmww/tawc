@@ -11,6 +11,7 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import me.phie.tawc.compositor.NativeBridge
 import me.phie.tawc.install.AllFilesAccess
@@ -24,6 +25,7 @@ import me.phie.tawc.licenses.LicensesActivity
 import me.phie.tawc.ui.buildChildScreen
 import me.phie.tawc.ui.graphicsBackendGroup
 import me.phie.tawc.ui.pointerEmulationGroup
+import me.phie.tawc.ui.serverRendererGroup
 import me.phie.tawc.ui.tawcCard
 import me.phie.tawc.ui.tonalButton
 import me.phie.tawc.ui.verticalLp
@@ -189,8 +191,23 @@ class SettingsActivity : AppCompatActivity() {
     }
 
     private fun buildGraphicsSettings(): android.view.View {
+        val pad = (12 * resources.displayMetrics.density).toInt()
         return LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+            if (MesaServerSupport.isSupported()) {
+                addView(
+                    graphicsSubheading(R.string.settings_compositor_renderer),
+                    LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT),
+                )
+                addView(
+                    serverRendererGroup(Settings.serverRenderer) { showServerRendererRestartPrompt(it) },
+                    LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT),
+                )
+                addView(
+                    graphicsSubheading(R.string.settings_client_graphics),
+                    LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = pad / 2 },
+                )
+            }
             addView(
                 graphicsBackendGroup(Settings.graphicsBackend) { Settings.graphicsBackend = it },
                 LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT),
@@ -198,6 +215,27 @@ class SettingsActivity : AppCompatActivity() {
             addView(buildTintBuffersCheckbox(), LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         }
     }
+
+    private fun showServerRendererRestartPrompt(renderer: ServerRenderer) {
+        if (renderer == Settings.serverRenderer) return
+        Settings.serverRenderer = renderer
+        AlertDialog.Builder(this)
+            .setTitle(R.string.server_renderer_restart_title)
+            .setMessage(getString(R.string.server_renderer_restart_message, renderer.displayName))
+            .setPositiveButton(R.string.server_renderer_restart_now) { _, _ ->
+                AppRestart.restart(this)
+            }
+            .setNegativeButton(R.string.server_renderer_restart_later, null)
+            .show()
+    }
+
+    private fun graphicsSubheading(stringRes: Int): TextView =
+        TextView(this).apply {
+            text = getString(stringRes)
+            textSize = 14f
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(0, (6 * resources.displayMetrics.density).toInt(), 0, 0)
+        }
 
     private fun buildTintBuffersCheckbox(): CheckBox {
         val cardPad = (12 * resources.displayMetrics.density).toInt()
