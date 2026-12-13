@@ -8,6 +8,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import me.phie.tawc.BuildConfig
 import me.phie.tawc.compositor.NativeBridge
 import me.phie.tawc.install.InstallationStore
+import me.phie.tawc.install.SessionBus
 import me.phie.tawc.install.TawcrootMethod
 import me.phie.tawc.session.Hold
 import me.phie.tawc.session.Reason
@@ -113,9 +114,12 @@ object RemoteSession {
     /**
      * Start for [distroId] with a prepared [request] (see
      * [buildRequest]). Blocking; not on the main thread. Null when
-     * started, else why not.
+     * started, else why not. With [context], also make sure the
+     * install has its [SessionBus]: logins get its address in their env
+     * ([buildRequest]'s envelope), so scripts that check it don't start
+     * their own.
      */
-    fun start(distroId: String, request: String): String? {
+    fun start(distroId: String, request: String, context: Context? = null): String? {
         synchronized(lock) {
             if (mutableState.value.running || hold != null) return "already running"
         }
@@ -124,6 +128,11 @@ object RemoteSession {
         synchronized(lock) {
             hold = SessionHolds.acquire(Reason.Remote(distroId, 0))
             mutableState.value = RemoteState(distroId, status)
+        }
+        // After the hold: SessionBus.stopIfIdle never stops a bus while
+        // something is held.
+        context?.let {
+            SessionBus.ensure(TawcrootMethod(it), InstallationStore(it).rootfsDir(distroId).absolutePath)
         }
         return null
     }

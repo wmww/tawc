@@ -28,10 +28,10 @@ internal object UserRootfsSession {
         CompositorService.ensureActivation(context)
         // The hold follows the process, so no caller has to cooperate.
         val hold = SessionHolds.acquire(Reason.Command(commandLabel(command)))
-        // After the hold: SessionBus.stopIfIdle never stops a bus while
-        // something is held.
-        SessionBus.ensure(method, rootfs)
         val proc = try {
+            // After the hold: SessionBus.stopIfIdle never stops a bus while
+            // something is held.
+            SessionBus.ensure(method, rootfs)
             method.startInside(rootfs, command, graphics)
         } catch (t: Throwable) {
             hold.release()

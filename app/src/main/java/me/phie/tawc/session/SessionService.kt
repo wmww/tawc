@@ -144,11 +144,13 @@ class SessionService : Service() {
                 val count = withContext(Dispatchers.IO) { countGuests() }
                 // An acquire may have landed during the scan.
                 if (SessionHolds.reasons.value.isNotEmpty()) return@launch
-                // No suspension between the check and stopSelf: starts are
-                // posted to this thread (see install), so none can land
-                // in between and be torn down unanswered.
-                // Only the session bus left: it goes with the session.
+                // Only the session bus left: it goes with the session. An
+                // acquire during this suspension finds the service still
+                // registered (no start posted), and serviceStopIfIdle sees it.
                 if (count == 0) withContext(Dispatchers.IO) { SessionBus.stopIfIdle() }
+                // No suspension between serviceStopIfIdle and stopSelf: starts
+                // are posted to this thread (see install), so none can land
+                // in between and be torn down unanswered.
                 if (count == 0 && SessionHolds.serviceStopIfIdle(this@SessionService)) {
                     stopped = true
                     SessionWake.serviceStopped(this@SessionService)

@@ -53,21 +53,24 @@ to the running instance over D-Bus, and without a bus it reports
 check for it start their own bus. A bus already running stays until
 `stopIfIdle`.
 
-- **Start:** `UserRootfsSession.startInside` (after taking its hold) and
-  terminal spawns (on a thread) call `ensure`. The first call in an app
-  process spawns `dbus-daemon --nofork --print-address` through
-  `method.startInside` and waits up to 3 s for the address line. A bus
-  that already answers (one left by a previous app process) is used, not
-  replaced. No `dbus-daemon` in the rootfs: skipped, rechecked after a
-  minute.
+- **Start:** `UserRootfsSession.startInside` (after taking its hold),
+  terminal spawns (on a thread, after the tab took its hold) and remote
+  access (`RemoteSession.start`, after its `Reason.Remote` hold; its
+  logins get the address too) call `ensure`. The first call in an app process spawns `dbus-daemon --nofork
+  --print-address` through `method.startInside` and waits up to 3 s for
+  the address line. A bus that already answers (one left by a previous
+  app process) is adopted, not replaced: `GetConnectionUnixProcessID` on
+  the bus driver names its pid. No `dbus-daemon` in the rootfs: skipped,
+  rechecked after a minute.
 - **Identity:** the bus runs in its own session (`startInside` setsids),
   so the bus and the services it activates are the processes in that
-  session id.
+  session id. The leader's start time is kept, so a later process that
+  reuses its pid is not taken for the bus.
 - **Stop:** the session service's stray watch does not count those
   processes. Once nothing else runs, `stopIfIdle` SIGKILLs the session
-  before the service stops. It never stops while a hold exists, and
-  every spawn takes its hold before `ensure`. Exit kills it like any
-  other guest; the next spawn starts a new one.
+  before the service stops and deletes `/tmp/bus`. It never stops while
+  a hold exists, and every spawn takes its hold before `ensure`. Exit
+  kills it like any other guest; the next spawn starts a new one.
 - **tawcroot:** GDBus authenticates by sending `SCM_CREDENTIALS`, which
   tawcroot rewrites from virtual root to the real ids
   ([tawcroot/path-translation.md](tawcroot/path-translation.md)).

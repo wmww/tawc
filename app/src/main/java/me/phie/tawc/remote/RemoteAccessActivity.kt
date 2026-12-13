@@ -290,7 +290,7 @@ class RemoteAccessActivity : AppCompatActivity() {
                         else -> RemoteSession.Login.Secret
                     }
                     val req = RemoteSession.buildRequest(applicationContext, installId, transport, login, idle)
-                    RemoteSession.start(installId, req)
+                    RemoteSession.start(installId, req, applicationContext)
                 } catch (e: Exception) {
                     // IOException: fetch, spawn prep, no network. Anything
                     // else is a bug, but a message beats a crash.

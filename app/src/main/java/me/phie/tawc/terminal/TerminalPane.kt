@@ -4,6 +4,8 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Color
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import android.util.TypedValue
 import android.view.KeyEvent
@@ -208,21 +210,25 @@ internal class TerminalPane(
         // GUI programs typed into the shell start the compositor by
         // connecting; its sockets must be listening first.
         CompositorService.ensureActivation(activity)
-        // Off the main thread: starting the bus waits for it to listen.
-        // Nothing is typed before it is up.
         val rootfs = store.rootfsDir(distroId).absolutePath
-        thread(name = "tawc-session-bus-ensure", isDaemon = true) {
-            SessionBus.ensure(method, rootfs)
-        }
         val exec = try {
             method.ptyShellExec(
-                store.rootfsDir(distroId).absolutePath,
+                rootfs,
                 graphics = command?.graphics,
                 command = command?.exec?.let { "$it$HOLD_OPEN_TRAILER" },
             )
         } catch (e: IOException) {
             Toast.makeText(activity, e.message, Toast.LENGTH_LONG).show()
             return null
+        }
+        // Posted: the caller adds the session, taking its hold, first;
+        // SessionBus.stopIfIdle never stops a bus while something is
+        // held. Then off the main thread, as starting the bus waits for
+        // it to listen (a command tab may already be running).
+        Handler(Looper.getMainLooper()).post {
+            thread(name = "tawc-session-bus-ensure", isDaemon = true) {
+                SessionBus.ensure(method, rootfs)
+            }
         }
         return TerminalSession(
             exec.argv[0],

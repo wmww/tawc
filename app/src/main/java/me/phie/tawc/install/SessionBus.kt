@@ -28,24 +28,40 @@ internal object SessionBus {
     private const val READY_TIMEOUT_MS = 3000L
     private const val UNAVAILABLE_RETRY_MS = 60_000L
 
-    private class Bus(val proc: Process, val sid: Int)
+    /**
+     * [proc] is null for a bus adopted from a previous app process.
+     * [leaderStart] (the session leader's start time) tells it apart from
+     * a later process that reused its pid.
+     */
+    private class Bus(val proc: Process?, val sid: Int, val leaderStart: Long) {
+        /** The daemon still runs. */
+        fun alive(): Boolean = proc?.isAlive ?: (startTime(sid) == leaderStart)
+
+        /** The leader's pid now belongs to someone else. Linux never reuses
+         *  an id a live process has as its session, so until then every
+         *  process in [sid] is the bus's. */
+        fun stale(): Boolean = startTime(sid).let { it >= 0 && it != leaderStart }
+    }
 
     private val buses = HashMap<String, Bus>()
     /** rootfs -> when it last had no dbus-daemon. */
     private val unavailable = HashMap<String, Long>()
 
     /**
-     * Prints `none` without dbus-daemon, `running` if a bus (say from a
-     * previous app process) already answers, else its pid then, once
-     * listening, the address. dbus-daemon replaces a stale socket file.
+     * Prints `none` without dbus-daemon, `running <pid>` if a bus (say
+     * from a previous app process) already answers (no pid if it won't
+     * say), else its pid then, once listening, the address. dbus-daemon
+     * replaces a stale socket file.
      */
     private val SCRIPT = """
         command -v dbus-daemon >/dev/null 2>&1 || { echo none; exit 0; }
-        if command -v dbus-send >/dev/null 2>&1 &&
-            dbus-send --bus=$ADDRESS --dest=org.freedesktop.DBus \
-                /org/freedesktop/DBus org.freedesktop.DBus.Peer.Ping \
-                >/dev/null 2>&1; then
-            echo running; exit 0
+        if command -v dbus-send >/dev/null 2>&1; then
+            set -- --bus=$ADDRESS --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus
+            if reply=$(dbus-send "$@" org.freedesktop.DBus.GetConnectionUnixProcessID \
+                    string:org.freedesktop.DBus 2>/dev/null) ||
+                dbus-send "$@" org.freedesktop.DBus.Peer.Ping >/dev/null 2>&1; then
+                echo "running ${'$'}{reply##*uint32 }"; exit 0
+            fi
         fi
         echo $$
         exec dbus-daemon --session --address=$ADDRESS --nofork --nopidfile \
@@ -63,7 +79,7 @@ internal object SessionBus {
         if (!Settings.sessionBus) return
         val bus = buses[rootfs]
         if (bus != null) {
-            if (bus.proc.isAlive) return
+            if (bus.alive()) return
             buses.remove(rootfs)
         }
         val since = unavailable[rootfs]
@@ -97,7 +113,11 @@ internal object SessionBus {
                     synchronized(st) {
                         if (st.result != null) return@synchronized
                         when {
-                            line == "none" || line == "running" -> st.result = line
+                            line == "none" -> st.result = line
+                            line == "running" || line.startsWith("running ") -> {
+                                st.pid = line.removePrefix("running").trim().toIntOrNull() ?: -1
+                                st.result = "running"
+                            }
                             st.pid < 0 && line.toIntOrNull() != null -> st.pid = line.toInt()
                             st.pid > 0 && line.startsWith("unix:") -> st.result = "ready"
                         }
@@ -111,26 +131,35 @@ internal object SessionBus {
         }
         st.settled.await(READY_TIMEOUT_MS, TimeUnit.MILLISECONDS)
         val (pid, result) = synchronized(st) { st.pid to st.result }
-        if (result == "ready") {
+        if (result == "ready" || result == "running") {
+            // A bus that already answers (left by a previous app process)
+            // is adopted too, so the stray watch skips it and stopIfIdle
+            // stops it.
             val sid = sessionId(pid)
+            val leaderStart = startTime(sid)
             // Never adopt the app's own session: stopIfIdle kills by it.
-            if (sid > 0 && sid != sessionId(android.os.Process.myPid())) {
-                buses[rootfs] = Bus(proc, sid)
+            if (sid > 0 && leaderStart >= 0 && sid != sessionId(android.os.Process.myPid())) {
+                buses[rootfs] = Bus(proc.takeIf { result == "ready" }, sid, leaderStart)
                 return
             }
         }
-        if (result == "none") unavailable[rootfs] = System.currentTimeMillis()
-        // Not ours to keep: an existing bus, no dbus-daemon, or a start
-        // that never listened.
-        if (result == null || result == "ready") {
-            Log.w(TAG, "session bus: did not come up")
-            proc.destroy()
+        when (result) {
+            "none" -> unavailable[rootfs] = System.currentTimeMillis()
+            null -> {
+                Log.w(TAG, "session bus: did not come up")
+                proc.destroy()
+            }
+            "ready" -> {
+                Log.w(TAG, "session bus: not in its own session")
+                proc.destroy()
+            }
         }
     }
 
-    /** True if [pid] belongs to a bus this process started. */
+    /** True if [pid] belongs to a bus this process started or adopted. */
     @Synchronized
     fun owns(pid: Int): Boolean {
+        buses.values.removeAll { it.stale() }
         if (buses.isEmpty()) return false
         val sid = sessionId(pid)
         return sid > 0 && buses.values.any { it.sid == sid }
@@ -144,22 +173,38 @@ internal object SessionBus {
     @Synchronized
     fun stopIfIdle() {
         if (buses.isEmpty() || SessionHolds.reasons.value.isNotEmpty()) return
+        buses.values.removeAll { it.stale() }
         val sids = buses.values.map { it.sid }.toSet()
         for (pid in File("/proc").list().orEmpty().mapNotNull { it.toIntOrNull() }) {
             if (sessionId(pid) in sids) {
                 try { Os.kill(pid, OsConstants.SIGKILL) } catch (_: Exception) {}
             }
         }
-        for (bus in buses.values) bus.proc.destroy()
+        for ((rootfs, bus) in buses) {
+            bus.proc?.destroy()
+            // Else GDBus would still find $XDG_RUNTIME_DIR/bus with the
+            // setting off, and fail instead of starting its own.
+            File(rootfs, "tmp/bus").delete()
+        }
         buses.clear()
     }
 
     /** Field 6 of `/proc/<pid>/stat`, or -1. */
-    private fun sessionId(pid: Int): Int = try {
-        val stat = File("/proc/$pid/stat").readText()
-        stat.substring(stat.lastIndexOf(')') + 2).split(' ')[3].toInt()
+    private fun sessionId(pid: Int): Int = statField(pid, 6)?.toIntOrNull() ?: -1
+
+    /** Field 22 of `/proc/<pid>/stat` (start time), or -1. */
+    private fun startTime(pid: Int): Long = statField(pid, 22)?.toLongOrNull() ?: -1
+
+    /** Field [n] (1-based, past `comm`) of `/proc/<pid>/stat`, or null. */
+    private fun statField(pid: Int, n: Int): String? = try {
+        if (pid <= 0) {
+            null
+        } else {
+            val stat = File("/proc/$pid/stat").readText()
+            stat.substring(stat.lastIndexOf(')') + 2).split(' ')[n - 3]
+        }
     } catch (_: Exception) {
-        -1
+        null
     }
 
     private object NullSink : java.io.OutputStream() {

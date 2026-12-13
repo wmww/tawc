@@ -698,7 +698,7 @@ struct tawc_cmsghdr {
 _Static_assert(sizeof(struct tawc_cmsghdr) == 16, "cmsghdr ABI");
 
 /* Largest control buffer scanned for SCM_CREDENTIALS: the creds plus an
- * SCM_RIGHTS of up to 22 fds. Larger buffers forward untouched. */
+ * SCM_RIGHTS of up to 20 fds. Larger buffers forward untouched. */
 #define CRED_CONTROL_MAX 128
 
 /* SCM_CREDENTIALS carries the sender's claimed uid/gid, which the kernel

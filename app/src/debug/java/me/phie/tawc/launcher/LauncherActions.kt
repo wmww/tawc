@@ -62,12 +62,6 @@ internal object LauncherActions {
             val focusExisting = args["focusExisting"]?.let {
                 it.toBooleanStrictOrNull() ?: return ctx.fail("launcher-launch: invalid boolean for focusExisting '$it'")
             } ?: false
-            if (focusExisting && Settings.switchToRunningApps) {
-                EntryLauncher.focusOpenWindow(ctx.appContext, id, entryId)?.let {
-                    ctx.out("focused $it")
-                    return 0
-                }
-            }
             val store = InstallationStore(ctx.appContext)
             val inst = store.load(id) ?: return ctx.fail("launcher-launch: no installation '$id'")
             val method = InstallationMethod.forKey(ctx.appContext, inst.method)
@@ -76,6 +70,12 @@ internal object LauncherActions {
             val entry = LauncherEntry.find(ctx.appContext, inst, entryId)
                 ?: return ctx.fail("launcher-launch: no entry '$entryId'")
             if (entry.terminal) return ctx.fail("launcher-launch: '$entryId' is a terminal entry")
+            if (focusExisting && Settings.switchToRunningApps) {
+                EntryLauncher.focusOpenWindow(ctx.appContext, id, entryId)?.let {
+                    ctx.out("focused $it")
+                    return 0
+                }
+            }
             val launch = EntryLauncher.launchGui(
                 ctx.appContext,
                 id,

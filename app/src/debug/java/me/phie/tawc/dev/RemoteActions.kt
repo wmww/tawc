@@ -46,7 +46,7 @@ internal object RemoteActions {
                 ctx.err("remote-start: ${e.message}")
                 return 1
             }
-            RemoteSession.start(id, request)?.let {
+            RemoteSession.start(id, request, ctx.appContext)?.let {
                 ctx.err("remote-start: $it")
                 return 1
             }
