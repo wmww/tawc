@@ -50,6 +50,9 @@ static inline long tawc_setsid(void)
 static inline long tawc_getuid(void)
 { return TAWC_RAW(TAWC_SYS_getuid, 0, 0, 0, 0, 0, 0); }
 
+static inline long tawc_getgid(void)
+{ return TAWC_RAW(TAWC_SYS_getgid, 0, 0, 0, 0, 0, 0); }
+
 static inline long tawc_prctl(int op, long a, long b, long c, long d)
 { return TAWC_RAW(TAWC_SYS_prctl, op, a, b, c, d, 0); }
 

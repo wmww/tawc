@@ -4,6 +4,8 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Color
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import android.util.TypedValue
 import android.view.KeyEvent
@@ -30,10 +32,12 @@ import me.phie.tawc.GraphicsBackend
 import me.phie.tawc.Settings
 import me.phie.tawc.compositor.CompositorService
 import me.phie.tawc.install.InstallationStore
+import me.phie.tawc.install.SessionBus
 import me.phie.tawc.install.TawcrootMethod
 import java.io.File
 import java.io.IOException
 import java.lang.ref.WeakReference
+import kotlin.concurrent.thread
 
 /**
  * The home screen's terminal surface: interactive shells into one
@@ -206,15 +210,25 @@ internal class TerminalPane(
         // GUI programs typed into the shell start the compositor by
         // connecting; its sockets must be listening first.
         CompositorService.ensureActivation(activity)
+        val rootfs = store.rootfsDir(distroId).absolutePath
         val exec = try {
             method.ptyShellExec(
-                store.rootfsDir(distroId).absolutePath,
+                rootfs,
                 graphics = command?.graphics,
                 command = command?.exec?.let { "$it$HOLD_OPEN_TRAILER" },
             )
         } catch (e: IOException) {
             Toast.makeText(activity, e.message, Toast.LENGTH_LONG).show()
             return null
+        }
+        // Posted: the caller adds the session, taking its hold, first;
+        // SessionBus.stopIfIdle never stops a bus while something is
+        // held. Then off the main thread, as starting the bus waits for
+        // it to listen (a command tab may already be running).
+        Handler(Looper.getMainLooper()).post {
+            thread(name = "tawc-session-bus-ensure", isDaemon = true) {
+                SessionBus.ensure(method, rootfs)
+            }
         }
         return TerminalSession(
             exec.argv[0],

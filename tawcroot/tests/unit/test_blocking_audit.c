@@ -60,7 +60,7 @@ static const struct {
 	{ "syscalls_legacy_x86.c", "ppoll", 1, "zero timeout" },
 	{ "syscalls_legacy_x86.c", "pselect6", 1, "zero timeout" },
 	{ "syscalls_socket.c", "futex", 2, "sock_parents writers' lock" },
-	{ "syscalls_socket.c", "sendmsg", 4, "non-blocking; blocking ones are "
+	{ "syscalls_socket.c", "sendmsg", 3, "non-blocking; blocking ones are "
 					     "handoffs" },
 	{ "syscalls_socket.c", "sendto", 3, "non-blocking; blocking ones are "
 					    "handoffs" },

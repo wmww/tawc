@@ -323,6 +323,69 @@ test(hosted_so_peercred_reports_virtual_root)
 	th_teardown(&v);
 }
 
+/* ----- SCM_CREDENTIALS on send ------------------------------------- */
+
+/* Send one byte claiming virtual root in SCM_CREDENTIALS; return the
+ * uid the receiver saw, or -1. */
+static long send_root_creds(TestCtx *test_ctx, int sv[2], long flags)
+{
+	char cbuf[CMSG_SPACE(sizeof(struct test_ucred))];
+	memset(cbuf, 0, sizeof cbuf);
+	char byte = 'x';
+	struct iovec iov = { .iov_base = &byte, .iov_len = 1 };
+	struct msghdr mh = {
+		.msg_iov = &iov, .msg_iovlen = 1,
+		.msg_control = cbuf, .msg_controllen = sizeof cbuf,
+	};
+	struct cmsghdr *cm = CMSG_FIRSTHDR(&mh);
+	cm->cmsg_level = SOL_SOCKET;
+	cm->cmsg_type  = SCM_CREDENTIALS;
+	cm->cmsg_len   = CMSG_LEN(sizeof(struct test_ucred));
+	struct test_ucred claim = { .pid = getpid(), .uid = 0, .gid = 0 };
+	memcpy(CMSG_DATA(cm), &claim, sizeof claim);
+	if (th_sys(TAWC_SYS_sendmsg, sv[0], &mh, flags, 0, 0, 0) != 1)
+		return -1;
+	/* The guest's own buffer is never written. */
+	if (memcmp(CMSG_DATA(cm), &claim, sizeof claim) != 0) return -1;
+
+	char rbuf[CMSG_SPACE(sizeof(struct test_ucred))];
+	char c;
+	struct iovec riov = { .iov_base = &c, .iov_len = 1 };
+	struct msghdr rmh = {
+		.msg_iov = &riov, .msg_iovlen = 1,
+		.msg_control = rbuf, .msg_controllen = sizeof rbuf,
+	};
+	if (recvmsg(sv[1], &rmh, 0) != 1) return -1;
+	struct cmsghdr *rc = CMSG_FIRSTHDR(&rmh);
+	if (!rc || rc->cmsg_type != SCM_CREDENTIALS) return -1;
+	struct test_ucred got;
+	memcpy(&got, CMSG_DATA(rc), sizeof got);
+	return got.uid;
+}
+
+/* GDBus sends getuid() (virtual root) in SCM_CREDENTIALS; the kernel
+ * refuses that from an unprivileged uid with EPERM, which broke every
+ * GLib D-Bus client. Both the native (MSG_DONTWAIT) and the blocking
+ * handoff path send the real ids instead. */
+test(hosted_sendmsg_scm_credentials_use_real_ids)
+{
+	th_view v;
+	th_setup(&v, "sock-scmcred");
+
+	int sv[2];
+	test_int_eq(socketpair(AF_UNIX, SOCK_STREAM, 0, sv), 0);
+	int on = 1;
+	test_int_eq(setsockopt(sv[1], SOL_SOCKET, SO_PASSCRED, &on,
+			       sizeof on), 0);
+
+	test_int_eq(send_root_creds(test_ctx, sv, MSG_DONTWAIT), (long)getuid());
+	test_int_eq(send_root_creds(test_ctx, sv, 0), (long)getuid());
+
+	test_int_eq(close(sv[0]), 0);
+	test_int_eq(close(sv[1]), 0);
+	th_teardown(&v);
+}
+
 /* ----- uevent monitor socket --------------------------------------- */
 
 /* libudev's device_monitor_new_full() sequence must complete, or every

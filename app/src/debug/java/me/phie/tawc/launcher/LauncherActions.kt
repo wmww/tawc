@@ -2,6 +2,7 @@ package me.phie.tawc.launcher
 
 import me.phie.tawc.GraphicsBackend
 import me.phie.tawc.PointerEmulation
+import me.phie.tawc.Settings
 import me.phie.tawc.compositor.NativeBridge
 import me.phie.tawc.dev.ActionContext
 import me.phie.tawc.dev.ActionRegistry
@@ -25,7 +26,7 @@ import org.json.JSONObject
  * | `delete-shortcut` | `installId`, `entryId` | remove a shortcut |
  * | `launcher-icons` | `installId` | print the icon picker's name list (`[{name, user}]`) |
  * | `launcher-resolve-icon` | `installId`, `value` | print the PNG path an `Icon=` value resolves to (empty line if none) |
- * | `launcher-launch` | `installId`, `entryId`, optional `timeoutMs` | launch a GUI entry like a tap (splash + reserved host); print the launch id |
+ * | `launcher-launch` | `installId`, `entryId`, optional `timeoutMs`, optional `focusExisting` ∈ true|false | launch a GUI entry (splash + reserved host); print the launch id. With `focusExisting=true`, first do what a tap does (with `Settings.switchToRunningApps` on): bring an open window of the entry forward instead and print `focused <host>` |
  * | `launch-state` | `launchId` | print `{state, code, message, taskId, log}` for a launch; `state` is `released` once its splash closed |
  *
  * `launcher-list` mirrors what [me.phie.tawc.launcher.AppsPane] renders: hidden
@@ -58,6 +59,9 @@ internal object LauncherActions {
             val timeoutMs = args["timeoutMs"]?.let {
                 it.toLongOrNull() ?: return ctx.fail("launcher-launch: invalid timeoutMs '$it'")
             } ?: LaunchRegistry.DEFAULT_TIMEOUT_MS
+            val focusExisting = args["focusExisting"]?.let {
+                it.toBooleanStrictOrNull() ?: return ctx.fail("launcher-launch: invalid boolean for focusExisting '$it'")
+            } ?: false
             val store = InstallationStore(ctx.appContext)
             val inst = store.load(id) ?: return ctx.fail("launcher-launch: no installation '$id'")
             val method = InstallationMethod.forKey(ctx.appContext, inst.method)
@@ -66,6 +70,12 @@ internal object LauncherActions {
             val entry = LauncherEntry.find(ctx.appContext, inst, entryId)
                 ?: return ctx.fail("launcher-launch: no entry '$entryId'")
             if (entry.terminal) return ctx.fail("launcher-launch: '$entryId' is a terminal entry")
+            if (focusExisting && Settings.switchToRunningApps) {
+                EntryLauncher.focusOpenWindow(ctx.appContext, id, entryId)?.let {
+                    ctx.out("focused $it")
+                    return 0
+                }
+            }
             val launch = EntryLauncher.launchGui(
                 ctx.appContext,
                 id,

@@ -1,5 +1,6 @@
 package me.phie.tawc.launcher
 
+import me.phie.tawc.compositor.OpenWindow
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Rule
@@ -80,5 +81,26 @@ class EntryLauncherTest {
         assertEquals("cpu", EntryLauncher.graphicsFor(e)?.key)
         assertNull(EntryLauncher.pointerEmulationFor(e))
         assertNull(EntryLauncher.graphicsFor(e.copy(graphics = null)))
+    }
+
+    @Test
+    fun windowsForEntryKeepsFocusOrderAndInstall() {
+        fun win(host: String, desktopId: String) = OpenWindow(
+            activityId = host, title = "", appId = "", desktopId = desktopId, desktopName = "",
+            iconPath = "", focused = false, fullscreen = false, lastFocusedAtMillis = 0L,
+        )
+        val windows = listOf(
+            win("launch-other", "firefox"),
+            win("a-2", "firefox"),
+            win("a-3", "gimp"),
+            win("a-4", ""),
+            win("launch-mine", "firefox"),
+        )
+        val installs = mapOf("launch-other" to "arch", "launch-mine" to "debian")
+        assertEquals(
+            listOf("a-2", "launch-mine"),
+            EntryLauncher.windowsForEntry(windows, "debian", "firefox") { installs[it] },
+        )
+        assertEquals(emptyList<String>(), EntryLauncher.windowsForEntry(windows, "debian", "") { null })
     }
 }

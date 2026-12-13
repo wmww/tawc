@@ -54,7 +54,9 @@ the spawn carries on unprotected (the next acquire retries).
 When the last hold releases, the service runs `ProcessScanner.scan`
 off-thread; if guests remain it stays up as "N background processes" and
 re-scans every 15 s until none do (Exit triggers an immediate re-scan
-once its kill pass is done). Only this tail state polls.
+once its kill pass is done). Only this tail state polls. The session
+bus is not counted; it is stopped when nothing else is left
+([rootfs-sessions.md](rootfs-sessions.md) "Session bus").
 
 **Notification.** Channel `tawc_session` (the old `tawc_compositor`
 channel is deleted), low importance, ongoing. Title "TAWC running", text

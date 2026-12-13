@@ -77,6 +77,7 @@
 #define NETLINK_KOBJECT_UEVENT_PROTO 15
 #define SOL_SOCKET_LEVEL 1
 #define SO_PEERCRED_OPT 17
+#define SCM_CREDENTIALS_TYPE 2
 #define SOCK_TYPE_MASK  0xf
 #define SOCK_DGRAM_TYPE 2
 #define SOCK_RAW_TYPE   3
@@ -687,10 +688,74 @@ struct tawc_msghdr {
 	uint32_t _pad2;
 };
 
+/* struct cmsghdr on both 64-bit ABIs: size_t len, int level, int type.
+ * Data starts at CMSG_ALIGN(16) = 16. */
+struct tawc_cmsghdr {
+	uint64_t len;
+	int32_t  level;
+	int32_t  type;
+};
+_Static_assert(sizeof(struct tawc_cmsghdr) == 16, "cmsghdr ABI");
+
+/* Largest control buffer scanned for SCM_CREDENTIALS: the creds plus an
+ * SCM_RIGHTS of up to 20 fds. Larger buffers forward untouched. */
+#define CRED_CONTROL_MAX 128
+
+/* SCM_CREDENTIALS carries the sender's claimed uid/gid, which the kernel
+ * only accepts when they are its real ids (or with CAP_SETUID). A guest
+ * fills them from getuid()/getgid(), i.e. virtual root, so the send
+ * fails with EPERM: GDBus's credential byte broke every GLib D-Bus
+ * client (Firefox remoting). Rewrite them to the real ids in a copy of
+ * the control buffer; the pid is already real. Returns 1 and fills `buf`
+ * when the guest's control data must be replaced by it. A receiver's
+ * SCM_CREDENTIALS then shows the real uid; that side is not rewritten
+ * (see handle_getsockopt). */
+static int fix_scm_credentials(const struct tawc_msghdr *mh,
+			       unsigned char buf[CRED_CONTROL_MAX])
+{
+	uint64_t n = mh->msg_controllen;
+	if (!mh->msg_control || n > CRED_CONTROL_MAX ||
+	    n < sizeof(struct tawc_cmsghdr) + 12)
+		return 0;
+	/* A fault here is left for the kernel to report. */
+	if (tawc_copy_from_guest(buf, n,
+				 (const void *)(uintptr_t)mh->msg_control) != 0)
+		return 0;
+	/* Real ids, fetched on the first SCM_CREDENTIALS only: SCM_RIGHTS
+	 * (every Wayland fd pass) lands here too. */
+	uint32_t ids[2] = { 0, 0 };
+	int have_ids = 0;
+	int changed = 0;
+	uint64_t off = 0;
+	while (off + sizeof(struct tawc_cmsghdr) <= n) {
+		struct tawc_cmsghdr h;
+		memcpy(&h, buf + off, sizeof h);
+		if (h.len < sizeof h || h.len > n - off) break;
+		if (h.level == SOL_SOCKET_LEVEL &&
+		    h.type == SCM_CREDENTIALS_TYPE &&
+		    h.len >= sizeof h + 12) {
+			if (!have_ids) {
+				ids[0] = (uint32_t)tawc_getuid();
+				ids[1] = (uint32_t)tawc_getgid();
+				have_ids = 1;
+			}
+			/* struct ucred: pid, uid, gid. */
+			unsigned char *ug = buf + off + sizeof h + 4;
+			if (memcmp(ug, ids, sizeof ids) != 0) {
+				memcpy(ug, ids, sizeof ids);
+				changed = 1;
+			}
+		}
+		off += (h.len + 7) & ~(uint64_t)7;
+	}
+	return changed;
+}
+
 /* sendmsg(fd, msghdr*, flags): the destination sockaddr lives in
  * msg_name. Copy the msghdr, translate msg_name into a stack-local
- * sockaddr, repoint, and re-issue. Same connectionless-client failure
- * mode as sendto. */
+ * sockaddr and fix SCM_CREDENTIALS into a stack-local control buffer,
+ * repoint, and re-issue. Same connectionless-client failure mode as
+ * sendto. */
 static long sendmsg_native(const tawcroot_syscall_args *args)
 {
 	const void *gmsg = (const void *)(uintptr_t)args->b;
@@ -701,25 +766,30 @@ static long sendmsg_native(const tawcroot_syscall_args *args)
 	struct tawc_msghdr mh;
 	long e = tawc_copy_from_guest(&mh, sizeof mh, gmsg);
 	if (e < 0) return TAWC_EFAULT;
-	if (mh.msg_name == 0 || mh.msg_namelen == 0) {
-		return TAWC_RAW(TAWC_SYS_sendmsg, args->a, args->b, args->c,
-				0, 0, 0);
-	}
+	_Alignas(8) unsigned char control[CRED_CONTROL_MAX];
+	int creds = fix_scm_credentials(&mh, control);
 	struct tawc_sockaddr_un un_out;
 	long new_addrlen;
-	int close_fd;
-	long t = translate_unix_sockaddr(
-		(const void *)(uintptr_t)mh.msg_name, (long)(int)mh.msg_namelen,
-		&un_out, &new_addrlen, 0, 0, &close_fd);
-	if (t < 0) return t;
-	if (t == 0) {
+	int close_fd = -1;
+	long t = 0;
+	if (mh.msg_name != 0 && mh.msg_namelen != 0) {
+		t = translate_unix_sockaddr(
+			(const void *)(uintptr_t)mh.msg_name,
+			(long)(int)mh.msg_namelen,
+			&un_out, &new_addrlen, 0, 0, &close_fd);
+		if (t < 0) return t;
+	}
+	if (t == 0 && !creds) {
 		return TAWC_RAW(TAWC_SYS_sendmsg, args->a, args->b, args->c,
 				0, 0, 0);
 	}
-	/* Repoint a COPY of the msghdr at our translated sockaddr; the
-	 * guest's msghdr stays untouched. */
-	mh.msg_name = (uint64_t)(uintptr_t)&un_out;
-	mh.msg_namelen = (uint32_t)new_addrlen;
+	/* Repoint a COPY of the msghdr; the guest's msghdr stays
+	 * untouched. */
+	if (t == 1) {
+		mh.msg_name = (uint64_t)(uintptr_t)&un_out;
+		mh.msg_namelen = (uint32_t)new_addrlen;
+	}
+	if (creds) mh.msg_control = (uint64_t)(uintptr_t)control;
 	long rv = TAWC_RAW(TAWC_SYS_sendmsg, args->a, (long)&mh, args->c,
 			   0, 0, 0);
 	if (close_fd >= 0) tawc_close(close_fd);
@@ -743,7 +813,10 @@ static int sendmsg_handoff(const tawcroot_syscall_args *args, ucontext_t *uc,
 	struct {
 		struct tawc_msghdr mh;
 		struct tawc_sockaddr_un un;
+		_Alignas(8) unsigned char control[CRED_CONTROL_MAX];
 	} *sc = h.scratch;
+	_Static_assert(sizeof *sc <= TAWCROOT_HANDOFF_SCRATCH_MAX,
+		       "sendmsg scratch fits the slot");
 	long t = 0, new_len = 0;
 	int close_fd = -1;
 	if (args->b && mh.msg_name && mh.msg_namelen)
@@ -758,11 +831,16 @@ static int sendmsg_handoff(const tawcroot_syscall_args *args, ucontext_t *uc,
 		*rv = t;
 		return 1;
 	}
+	int creds = args->b && fix_scm_credentials(&mh, sc->control);
 	size_t len = 0;
-	if (t == 1) {
+	if (t == 1 || creds) {
 		sc->mh = mh;
-		sc->mh.msg_name = (uint64_t)(uintptr_t)&sc->un;
-		sc->mh.msg_namelen = (uint32_t)new_len;
+		if (t == 1) {
+			sc->mh.msg_name = (uint64_t)(uintptr_t)&sc->un;
+			sc->mh.msg_namelen = (uint32_t)new_len;
+		}
+		if (creds)
+			sc->mh.msg_control = (uint64_t)(uintptr_t)sc->control;
 		a[1] = (long)(uintptr_t)&sc->mh;
 		len = sizeof *sc;
 	}
@@ -925,10 +1003,12 @@ _Static_assert(sizeof(struct tawc_ucred) == 12, "ucred ABI is 3 words");
  * unreachable from here) — same bounded stance as the rest of the
  * identity model.
  *
- * SCM_CREDENTIALS ancillary data is NOT given the same treatment: that
- * would mean trapping recvmsg, which the header comment above rules out
- * (hottest receive syscall; every Wayland/X11/dbus message). No known
- * workload authenticates that way; revisit if one does.
+ * Received SCM_CREDENTIALS ancillary data is NOT given the same
+ * treatment: that would mean trapping recvmsg, which the header comment
+ * above rules out (hottest receive syscall; every Wayland/X11/dbus
+ * message). No known workload authenticates that way; revisit if one
+ * does. Sent SCM_CREDENTIALS are fixed up (fix_scm_credentials): the
+ * kernel refuses a virtual-root claim with EPERM.
  *
  * Everything that isn't SO_PEERCRED forwards verbatim. The rewrite path
  * mirrors getname_with_reverse: issue the syscall into a local buffer,

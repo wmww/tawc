@@ -12,8 +12,10 @@ import me.phie.tawc.GraphicsBackend
 import me.phie.tawc.MainActivity
 import me.phie.tawc.PointerEmulation
 import me.phie.tawc.R
+import me.phie.tawc.Settings
 import me.phie.tawc.compositor.CompositorActivity
 import me.phie.tawc.compositor.NativeBridge
+import me.phie.tawc.compositor.OpenWindow
 import me.phie.tawc.install.Installation
 import me.phie.tawc.install.InstallationMethod
 import me.phie.tawc.install.InstallationStore
@@ -68,8 +70,12 @@ object EntryLauncher {
      */
     private val LAUNCH_SCOPE = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    /** Fire-and-forget launch of [entry] in [inst]'s rootfs. */
-    fun launch(appContext: Context, inst: Installation, entry: LauncherEntry) {
+    /**
+     * Fire-and-forget launch of [entry] in [inst]'s rootfs. A GUI entry
+     * with a window open brings that window forward instead, as a desktop
+     * dock does, unless [newWindow] or [Settings.switchToRunningApps] is off.
+     */
+    fun launch(appContext: Context, inst: Installation, entry: LauncherEntry, newWindow: Boolean = false) {
         val method = InstallationMethod.forKey(appContext, inst.method)
         if (method == null) {
             // E.g. a proot install opened by a release build (which
@@ -100,6 +106,7 @@ object EntryLauncher {
             }
             Log.w(TAG, "terminal entry ${entry.id}: native terminal is tawcroot-only, running headless")
         }
+        if (!newWindow && Settings.switchToRunningApps && focusOpenWindow(appContext, inst.id, entry.id) != null) return
         launchGui(
             appContext,
             inst.id,
@@ -110,6 +117,35 @@ object EntryLauncher {
             pointerEmulation = pointerEmulationFor(entry),
         )
     }
+
+    /**
+     * Bring the most recently focused window of [desktopId] in
+     * [installId] to the front; returns its host, or null when there is
+     * none to bring (no window, or its task is gone). Any thread.
+     */
+    fun focusOpenWindow(appContext: Context, installId: String, desktopId: String): String? =
+        openWindowsFor(installId, desktopId).firstOrNull { NativeBridge.moveTaskToFront(appContext, it) }
+
+    /** Hosts with a window of [desktopId] in [installId], most recently
+     *  focused first. */
+    fun openWindowsFor(installId: String, desktopId: String): List<String> =
+        windowsForEntry(NativeBridge.openWindows(), installId, desktopId) { LaunchRegistry.get(it)?.installId }
+
+    /**
+     * Hosts in [windows] (most recently focused first) whose window the
+     * compositor matched to [desktopId]. A window's install is only known
+     * on a launch host ([installOf]); one from another install is skipped,
+     * an unknown one is kept.
+     */
+    internal fun windowsForEntry(
+        windows: List<OpenWindow>,
+        installId: String,
+        desktopId: String,
+        installOf: (String) -> String?,
+    ): List<String> = windows
+        .filter { it.desktopId.isNotEmpty() && it.desktopId == desktopId }
+        .filter { installOf(it.activityId).let { owner -> owner == null || owner == installId } }
+        .map { it.activityId }
 
     /**
      * Relaunch a failed [launch]'s entry from its splash, first storing
@@ -128,7 +164,7 @@ object EntryLauncher {
                 }
                 val entry = LauncherEntry.find(appContext, inst, launch.desktopId)
                     ?: return@runCatching appContext.getString(R.string.shortcut_entry_gone)
-                withContext(Dispatchers.Main) { EntryLauncher.launch(appContext, inst, entry) }
+                withContext(Dispatchers.Main) { EntryLauncher.launch(appContext, inst, entry, newWindow = true) }
                 null
             }.getOrElse { it.message ?: it.javaClass.simpleName }
             if (error != null) {

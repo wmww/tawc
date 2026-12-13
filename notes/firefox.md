@@ -20,6 +20,10 @@ fixed by the in-handler `/dev/shm` memfd emulation in `tawcroot/src/shm.c`.
 scripts/rootfs-run.sh 'firefox --no-remote'
 ```
 
+A second launch hands off to the running instance over the app-owned
+D-Bus session bus ([rootfs-sessions.md](rootfs-sessions.md) "Session bus");
+`--no-remote` skips that.
+
 No autoconfig prefs and no Firefox-specific env vars. `GDK_GL=gles:always` is
 set on every spawn by the in-rootfs `env -i` wrapper (see
 `RootfsEnv.kt` and "Why GDK_GL=gles:always" below). Wayland backend

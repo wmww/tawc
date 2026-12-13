@@ -259,6 +259,37 @@ fn test_activation_token_handoff() {
     let _ = running.stop();
 }
 
+/// A tap on an entry with a window open brings that window's task back to
+/// the front instead of launching again (the tap path, `focusExisting`).
+#[test]
+fn test_tap_focuses_open_window() {
+    let mut fx = Fixture::new();
+    fx.plant("tawc-focus-wl", &format!("TAWC_DEBUG_APP_ID=tawc-focus-wl exec {WAYLAND_APP} render-pattern"));
+    let launch = fx.launch("tawc-focus-wl", None);
+    wait_launch_state(&launch, "shown", SHOWN_TIMEOUT);
+    assert_window_on_launch_host(&launch);
+
+    let home = adb::shell(&format!("am start -n {}", tawc_integration::main_activity())).expect("start home");
+    assert!(home.status.success(), "am start home failed");
+    let deadline = Instant::now() + helpers::TIMEOUT;
+    while adb::focused_activity_id().is_ok_and(|id| id == launch) {
+        assert!(Instant::now() < deadline, "home never came to the front");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    let tap = adb::launcher_tap("tawc-focus-wl").expect("launcher tap");
+    if tap.starts_with("launch-") {
+        fx.launches.borrow_mut().push(tap.clone());
+    }
+    assert_eq!(tap, format!("focused {launch}"), "tap launched again instead of focusing");
+    let deadline = Instant::now() + helpers::TIMEOUT;
+    while !adb::focused_activity_id().is_ok_and(|id| id == launch) {
+        assert!(Instant::now() < deadline, "the window's task never came back to the front");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_window_on_launch_host(&launch);
+}
+
 /// Swiping the splash away drops the reservation, so the compositor may
 /// idle-stop again; the program keeps running.
 #[test]

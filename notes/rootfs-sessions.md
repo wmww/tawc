@@ -41,6 +41,41 @@ mount / env injection / chroot logic lives in Kotlin
 `ChrootMounter.mountScript`, plus `RootfsEnv` for the in-rootfs env
 applied via `/usr/bin/env -i`).
 
+## Session bus
+
+`SessionBus` gives each rootfs one D-Bus session bus at
+`unix:path=/tmp/bus` (`$XDG_RUNTIME_DIR/bus`; `RootfsEnv` also exports
+`DBUS_SESSION_BUS_ADDRESS`). Firefox needs it: a second launch hands off
+to the running instance over D-Bus, and without a bus it reports
+"already running, but is not responding". Settings → Compatibility →
+"D-Bus session bus" (`Settings.sessionBus`, default on) gates it: off,
+`ensure` does nothing and the address isn't exported, so scripts that
+check for it start their own bus. A bus already running stays until
+`stopIfIdle`.
+
+- **Start:** `UserRootfsSession.startInside` (after taking its hold),
+  terminal spawns (on a thread, after the tab took its hold) and remote
+  access (`RemoteSession.start`, after its `Reason.Remote` hold; its
+  logins get the address too) call `ensure`. The first call in an app process spawns `dbus-daemon --nofork
+  --print-address=3` through `method.startInside` and waits up to 3 s for
+  the address line (only the address reaches the app's pipe; activated
+  services inherit /dev/null). A bus that already answers (one left by a previous
+  app process) is adopted, not replaced: `GetConnectionUnixProcessID` on
+  the bus driver names its pid. No `dbus-daemon` in the rootfs, or a bus
+  that didn't come up: skipped, retried after a minute.
+- **Identity:** the bus runs in its own session (`startInside` setsids),
+  so the bus and the services it activates are the processes in that
+  session id. The leader's start time is kept, so a later process that
+  reuses its pid is not taken for the bus.
+- **Stop:** the session service's stray watch does not count those
+  processes. Once nothing else runs, `stopIfIdle` SIGKILLs the session
+  before the service stops and deletes `/tmp/bus`. It never stops while
+  a hold exists, and every spawn takes its hold before `ensure`. Exit
+  kills it like any other guest; the next spawn starts a new one.
+- **tawcroot:** GDBus authenticates by sending `SCM_CREDENTIALS`, which
+  tawcroot rewrites from virtual root to the real ids
+  ([tawcroot/path-translation.md](tawcroot/path-translation.md)).
+
 ## Wire protocol
 
 The broker accepts a `RUNINSIDE <install-id>` header (optionally

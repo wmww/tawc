@@ -2767,7 +2767,13 @@ static void setup_wayland(struct app *app, const struct wayland_mode *mode)
                  "xdg_surface_get_toplevel returned NULL");
     xdg_toplevel_add_listener(app->toplevel, &toplevel_listener, app);
     xdg_toplevel_set_title(app->toplevel, mode->title);
-    xdg_toplevel_set_app_id(app->toplevel, mode->app_id);
+    /* Launcher tests need an app_id no other test's window has: the
+     * compositor caches app_id -> desktop entry, misses included. */
+    const char *app_id_override = getenv("TAWC_DEBUG_APP_ID");
+    xdg_toplevel_set_app_id(app->toplevel,
+                            app_id_override && *app_id_override
+                                ? app_id_override
+                                : mode->app_id);
     if (app->request_decoration) {
         app->decoration =
             zxdg_decoration_manager_v1_get_toplevel_decoration(
