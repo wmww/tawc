@@ -145,10 +145,35 @@ clients are tuned against — deliberately *not*
 physical pixels and would make scroll distance depend on the phone). Smithay
 sends `axis_value120` to `wl_pointer` v8+ clients and accumulates
 `axis_discrete` for older ones itself. No "natural scrolling" inversion is
-applied — that is the client's business. A touchpad (the `InputDevice` also
+applied to `ACTION_SCROLL` — that is the client's business (touchpad
+gestures below differ). A touchpad (the `InputDevice` also
 reports `SOURCE_TOUCHPAD`) uses `axis_source = finger` and gets an `axis_stop`
 frame after a short idle gap, which is what makes GTK's kinetic scrolling
 settle.
+
+**Touchpad gestures.** Touchpads do not send `ACTION_SCROLL` for two-finger
+scrolls. They send a fake finger dragging from the cursor:
+`ACTION_DOWN`/`MOVE`/`UP`, mouse source, `buttonState` 0. Android 14+ marks
+it `CLASSIFICATION_TWO_FINGER_SWIPE` (`PINCH`/`MULTI_FINGER_SWIPE` for the
+others); Android 12-13's pointer-gesture code only sets the hidden
+`FLAG_NO_FOCUS_CHANGE` (0x40), which its taps and tap-drags never carry.
+Without special handling the mouse path reads either as a left-button drag.
+`dispatchTouchpadGesture` sees mouse-source events before the mouse path. A
+gesture `DOWN` without a pressed button opens a stream keyed by device id
+and down time; only that stream's events are taken, and a new `DOWN` from
+the device ends it. A scroll stream sends pointer motion at the `DOWN` (the
+cursor position) to restore pointer focus, then sends the fake finger's
+negated movement through `nativeOnTouchpadScroll` as finger-source `axis`
+frames (physical px -> logical, so unlike wheel scroll it is scaled), ending
+with `axis_stop`. A button pressed mid-stream ends it and hands the rest to
+the mouse path. Pinch and 3+-finger streams are swallowed until
+`pointer_gestures` exists. The fake finger already follows Android's
+reverse-scrolling setting (`touchpad_natural_scrolling`, default on); when
+on, frames carry `axis_relative_direction = inverted`. Apps may read that
+setting from Android 15; before that TAWC assumes the default without
+asking (14 refuses the read).
+Android 10-11 have no marker, so their touchpad two-finger scroll is still
+a left-button drag.
 
 **Focus.** Pointer motion and touch share one hit test (`surface_at` in
 `event_loop.rs`), including the visible-host guard and the
@@ -161,7 +186,7 @@ Pointer motion is mapped into `pointer_frame`'s placement: the hovered window,
 pinned while smithay reports a grab; a hit on another window during a grab is
 delivered as no focus. `pointer_location` is in that window frame;
 `pointer_screen_location` is the screen position, which `query-state` reports
-as `pointer_x`/`pointer_y`. Scroll is not scaled.
+as `pointer_x`/`pointer_y`. Wheel scroll is not scaled.
 
 Keyboard focus after a window change goes to the topmost focusable window on
 the visible host (`first_toplevel_for_host`), so a dialog takes focus over its

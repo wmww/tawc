@@ -17,6 +17,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.os.IBinder
+import android.provider.Settings as AndroidSettings
 import android.util.Log
 import android.view.Display
 import android.view.InputDevice
@@ -76,11 +77,11 @@ class CompositorActivity : Activity(), SurfaceHolder.Callback {
 
     /** Ends a touchpad scroll gesture with an `axis_stop` frame. */
     private val scrollStopRunnable = Runnable {
-        NativeBridge.nativeOnPointerEvent(
-            activityId, POINTER_KIND_AXIS, 0f, 0f,
-            0, false, 0f, 0f, true, true, SystemClock.uptimeMillis(),
-        )
+        sendTouchpadScrollStop(SystemClock.uptimeMillis())
     }
+    /** The touchpad gesture stream being consumed, or null. See
+     *  [dispatchTouchpadGesture]. */
+    private var touchpadGesture: TouchpadGesture? = null
     /** Set in onCreate from intent.data (a `tawc://activity/<id>` URI). */
     private lateinit var activityId: String
     /** Set when this task was opened by a launcher tap ([launchIntent]). */
@@ -603,7 +604,7 @@ class CompositorActivity : Activity(), SurfaceHolder.Callback {
         // zwp_tablet_v2 path is out of scope. Anything else (rotary
         // encoders, gamepads) is not ours.
         if (event.isFromSource(InputDevice.SOURCE_MOUSE)) {
-            return dispatchPointerToCompositor(event)
+            return dispatchTouchpadGesture(event) || dispatchPointerToCompositor(event)
         }
         if (!event.isFromSource(InputDevice.SOURCE_TOUCHSCREEN) &&
             !event.isFromSource(InputDevice.SOURCE_STYLUS)
@@ -644,6 +645,117 @@ class CompositorActivity : Activity(), SurfaceHolder.Callback {
             }
         }
         return true
+    }
+
+    /** One touchpad gesture stream, keyed like Android keys it: device plus
+     *  down time. `x`/`y` track the fake finger. */
+    private class TouchpadGesture(
+        val deviceId: Int,
+        val downTime: Long,
+        /** False for pinch and 3+-finger swipes, which are only swallowed. */
+        val scroll: Boolean,
+        /** Android's reverse scrolling made the delta oppose the fingers. */
+        val inverted: Boolean,
+        var x: Float,
+        var y: Float,
+    )
+
+    /**
+     * Take a mouse-source event that belongs to a touchpad gesture (a fake
+     * finger dragging from the cursor), turning two-finger swipes into
+     * finger-source scroll. See notes/input.md ("Touchpad gestures").
+     */
+    private fun dispatchTouchpadGesture(event: MotionEvent): Boolean {
+        val gesture = touchpadGesture
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            val next = newTouchpadGesture(event)
+            // A device has one stream at a time, so its new DOWN means the
+            // old one is gone. Only one stream is tracked.
+            if (gesture != null && (next != null || event.deviceId == gesture.deviceId)) {
+                endTouchpadGesture(event.eventTime)
+            }
+            touchpadGesture = next ?: return false
+            // The fake finger starts at the cursor. Pointer focus may have
+            // been cleared under a still cursor (shade, task switch), so set
+            // it like the wheel path does before scrolling.
+            if (next.scroll) sendPointerMotion(event)
+            return true
+        }
+        if (gesture == null || event.deviceId != gesture.deviceId ||
+            event.downTime != gesture.downTime
+        ) {
+            return false
+        }
+        when (event.actionMasked) {
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> endTouchpadGesture(event.eventTime)
+            MotionEvent.ACTION_MOVE -> {
+                if (!gesture.scroll) return true
+                if (event.buttonState != 0) {
+                    // A click mid-gesture: the mouse path takes the rest.
+                    endTouchpadGesture(event.eventTime)
+                    return false
+                }
+                // Android 12-13 freeform gestures add fingers; only a
+                // single fake finger is a scroll.
+                if (event.pointerCount != 1) return true
+                // Content follows the fake finger, like a touch drag, so
+                // Wayland's scroll delta is its negated movement.
+                val dx = gesture.x - event.x
+                val dy = gesture.y - event.y
+                gesture.x = event.x
+                gesture.y = event.y
+                if (dx != 0f || dy != 0f) {
+                    NativeBridge.nativeOnTouchpadScroll(
+                        activityId, dx, dy, gesture.inverted, false, event.eventTime,
+                    )
+                }
+            }
+        }
+        return true
+    }
+
+    /** The gesture a mouse-source ACTION_DOWN starts, or null if it is not
+     *  one. A pressed button means a click, which stays on the mouse path. */
+    private fun newTouchpadGesture(event: MotionEvent): TouchpadGesture? {
+        val scroll = when {
+            event.buttonState != 0 -> return null
+            event.classification == MotionEvent.CLASSIFICATION_TWO_FINGER_SWIPE -> true
+            event.classification == MotionEvent.CLASSIFICATION_PINCH ||
+                event.classification == CLASSIFICATION_MULTI_FINGER_SWIPE -> false
+            // Android 12-13: unclassified, but taps never carry this flag.
+            (event.flags and FLAG_NO_FOCUS_CHANGE) != 0 &&
+                event.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER -> true
+            else -> return null
+        }
+        return TouchpadGesture(
+            event.deviceId, event.downTime, scroll,
+            scroll && touchpadNaturalScrolling(), event.x, event.y,
+        )
+    }
+
+    /** End the tracked touchpad gesture; a scroll gets its `axis_stop`. */
+    private fun endTouchpadGesture(eventTime: Long) {
+        val gesture = touchpadGesture ?: return
+        touchpadGesture = null
+        if (gesture.scroll) sendTouchpadScrollStop(eventTime)
+    }
+
+    /** Ends a finger-source scroll; GTK's kinetic scrolling settles on it. */
+    private fun sendTouchpadScrollStop(eventTime: Long) {
+        NativeBridge.nativeOnTouchpadScroll(activityId, 0f, 0f, false, true, eventTime)
+    }
+
+    /** Android's touchpad "reverse scrolling" (default on: content follows
+     *  the fingers). Apps may read it from Android 15; before that, assume
+     *  on: 14 refuses the read, and older releases' fake finger always
+     *  follows the fingers. */
+    private fun touchpadNaturalScrolling(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM) return true
+        return try {
+            AndroidSettings.System.getInt(contentResolver, "touchpad_natural_scrolling", 1) != 0
+        } catch (_: SecurityException) {
+            true
+        }
     }
 
     /** Apply a cursor the compositor derived from the client's cursor
@@ -706,7 +818,7 @@ class CompositorActivity : Activity(), SurfaceHolder.Callback {
     private fun sendPointerMotion(event: MotionEvent) {
         NativeBridge.nativeOnPointerEvent(
             activityId, POINTER_KIND_MOTION, event.x, event.y,
-            0, false, 0f, 0f, false, false, event.eventTime,
+            0, false, 0f, 0f, false, event.eventTime,
         )
     }
 
@@ -721,7 +833,7 @@ class CompositorActivity : Activity(), SurfaceHolder.Callback {
             changed = changed and bit.inv()
             NativeBridge.nativeOnPointerEvent(
                 activityId, POINTER_KIND_BUTTON, event.x, event.y,
-                bit, (mask and bit) != 0, 0f, 0f, false, false, event.eventTime,
+                bit, (mask and bit) != 0, 0f, 0f, false, event.eventTime,
             )
         }
     }
@@ -736,7 +848,7 @@ class CompositorActivity : Activity(), SurfaceHolder.Callback {
         val fromTouchpad = event.device?.supportsSource(InputDevice.SOURCE_TOUCHPAD) == true
         NativeBridge.nativeOnPointerEvent(
             activityId, POINTER_KIND_AXIS, event.x, event.y,
-            0, false, vscroll, hscroll, fromTouchpad, false, event.eventTime,
+            0, false, vscroll, hscroll, fromTouchpad, event.eventTime,
         )
         surfaceView.removeCallbacks(scrollStopRunnable)
         if (fromTouchpad) {
@@ -1042,6 +1154,10 @@ class CompositorActivity : Activity(), SurfaceHolder.Callback {
         private const val POINTER_KIND_MOTION = 0
         private const val POINTER_KIND_BUTTON = 1
         private const val POINTER_KIND_AXIS = 2
+
+        // @hide MotionEvent constants.
+        private const val CLASSIFICATION_MULTI_FINGER_SWIPE = 4
+        private const val FLAG_NO_FOCUS_CHANGE = 0x40
 
         /** The five mouse buttons the compositor maps to evdev `BTN_*`. */
         private const val MOUSE_BUTTON_MASK =

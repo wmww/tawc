@@ -215,9 +215,8 @@ object NativeBridge {
      *  `kind` is 0 = motion, 1 = button, 2 = axis. `button` is a single
      *  `MotionEvent.BUTTON_*` bit (mapped to evdev `BTN_*` natively),
      *  `vscroll`/`hscroll` are raw `AXIS_VSCROLL`/`AXIS_HSCROLL` detents
-     *  (native applies the Wayland sign and units), `fromTouchpad` picks
-     *  `wl_pointer.axis_source`, and `stop` marks the end of a touchpad
-     *  scroll gesture. */
+     *  (native applies the Wayland sign and units), and `fromTouchpad` picks
+     *  `wl_pointer.axis_source`. */
     external fun nativeOnPointerEvent(
         activityId: String,
         kind: Int,
@@ -228,6 +227,17 @@ object NativeBridge {
         vscroll: Float,
         hscroll: Float,
         fromTouchpad: Boolean,
+        eventTime: Long,
+    )
+
+    /** One finger-source scroll frame from a touchpad: `dx`/`dy` in
+     *  physical pixels, Wayland sign, or with `stop` the scroll's end.
+     *  `inverted`: Android's reverse scrolling made it oppose the fingers. */
+    external fun nativeOnTouchpadScroll(
+        activityId: String,
+        dx: Float,
+        dy: Float,
+        inverted: Boolean,
         stop: Boolean,
         eventTime: Long,
     )
