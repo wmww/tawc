@@ -26,6 +26,8 @@ object Settings {
     private const val KEY_OUTPUT_REFRESH_MHZ = "output_refresh_mhz"
     private const val KEY_TERMINAL_SCALE = "terminal_scale"
     private const val KEY_XWAYLAND = "xwayland"
+    private const val KEY_SESSION_BUS = "session_bus"
+    private const val KEY_SWITCH_TO_RUNNING_APPS = "switch_to_running_apps"
     private const val KEY_POINTER_EMULATION = "pointer_emulation"
     private const val KEY_OPEN_DISTRO = "open_distro"
     private const val KEY_REMOTE_RELAY = "remote_relay"
@@ -59,6 +61,8 @@ object Settings {
         var outputRefreshMhz: Int
         var terminalScale: Float
         var xwayland: Boolean
+        var sessionBus: Boolean
+        var switchToRunningApps: Boolean
         var pointerEmulation: PointerEmulation
         var openDistroId: String?
         var remoteRelay: String
@@ -106,6 +110,18 @@ object Settings {
             get() = prefs.getBoolean(KEY_XWAYLAND, true)
             set(value) {
                 prefs.edit { putBoolean(KEY_XWAYLAND, value) }
+            }
+
+        override var sessionBus: Boolean
+            get() = prefs.getBoolean(KEY_SESSION_BUS, true)
+            set(value) {
+                prefs.edit { putBoolean(KEY_SESSION_BUS, value) }
+            }
+
+        override var switchToRunningApps: Boolean
+            get() = prefs.getBoolean(KEY_SWITCH_TO_RUNNING_APPS, true)
+            set(value) {
+                prefs.edit { putBoolean(KEY_SWITCH_TO_RUNNING_APPS, value) }
             }
 
         override var pointerEmulation: PointerEmulation
@@ -173,6 +189,8 @@ object Settings {
         @Volatile override var terminalScale: Float = DEFAULT_TERMINAL_SCALE
             set(value) { field = snapTerminalScale(value) }
         @Volatile override var xwayland: Boolean = true
+        @Volatile override var sessionBus: Boolean = true
+        @Volatile override var switchToRunningApps: Boolean = true
         @Volatile override var pointerEmulation: PointerEmulation = PointerEmulation.DEFAULT
         @Volatile override var openDistroId: String? = null
         @Volatile override var remoteRelay: String = DEFAULT_REMOTE_RELAY
@@ -253,6 +271,23 @@ object Settings {
     var xwayland: Boolean
         get() = requireStore().xwayland
         set(value) { requireStore().xwayland = value }
+
+    /**
+     * Start the app-owned D-Bus session bus for user spawns
+     * ([me.phie.tawc.install.SessionBus]) and export its address. Read
+     * on the next spawn; a running bus stays until the session goes idle.
+     */
+    var sessionBus: Boolean
+        get() = requireStore().sessionBus
+        set(value) { requireStore().sessionBus = value }
+
+    /**
+     * A launcher tap on an app with a window open brings that window to
+     * the front instead of launching again (notes/launcher.md "Running apps").
+     */
+    var switchToRunningApps: Boolean
+        get() = requireStore().switchToRunningApps
+        set(value) { requireStore().switchToRunningApps = value }
 
     /** What touch does to `wl_pointer` (notes/input.md "Pointer emulation"). */
     var pointerEmulation: PointerEmulation

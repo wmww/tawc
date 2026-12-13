@@ -2,6 +2,7 @@ package me.phie.tawc.launcher
 
 import me.phie.tawc.GraphicsBackend
 import me.phie.tawc.PointerEmulation
+import me.phie.tawc.Settings
 import me.phie.tawc.compositor.NativeBridge
 import me.phie.tawc.dev.ActionContext
 import me.phie.tawc.dev.ActionRegistry
@@ -25,7 +26,7 @@ import org.json.JSONObject
  * | `delete-shortcut` | `installId`, `entryId` | remove a shortcut |
  * | `launcher-icons` | `installId` | print the icon picker's name list (`[{name, user}]`) |
  * | `launcher-resolve-icon` | `installId`, `value` | print the PNG path an `Icon=` value resolves to (empty line if none) |
- * | `launcher-launch` | `installId`, `entryId`, optional `timeoutMs`, optional `focusExisting` ∈ true|false | launch a GUI entry (splash + reserved host); print the launch id. With `focusExisting=true`, first do what a tap does: bring an open window of the entry forward instead and print `focused <host>` |
+ * | `launcher-launch` | `installId`, `entryId`, optional `timeoutMs`, optional `focusExisting` ∈ true|false | launch a GUI entry (splash + reserved host); print the launch id. With `focusExisting=true`, first do what a tap does (with `Settings.switchToRunningApps` on): bring an open window of the entry forward instead and print `focused <host>` |
  * | `launch-state` | `launchId` | print `{state, code, message, taskId, log}` for a launch; `state` is `released` once its splash closed |
  *
  * `launcher-list` mirrors what [me.phie.tawc.launcher.AppsPane] renders: hidden
@@ -61,7 +62,7 @@ internal object LauncherActions {
             val focusExisting = args["focusExisting"]?.let {
                 it.toBooleanStrictOrNull() ?: return ctx.fail("launcher-launch: invalid boolean for focusExisting '$it'")
             } ?: false
-            if (focusExisting) {
+            if (focusExisting && Settings.switchToRunningApps) {
                 EntryLauncher.focusOpenWindow(ctx.appContext, id, entryId)?.let {
                     ctx.out("focused $it")
                     return 0

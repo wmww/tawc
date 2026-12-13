@@ -12,6 +12,7 @@ import me.phie.tawc.GraphicsBackend
 import me.phie.tawc.MainActivity
 import me.phie.tawc.PointerEmulation
 import me.phie.tawc.R
+import me.phie.tawc.Settings
 import me.phie.tawc.compositor.CompositorActivity
 import me.phie.tawc.compositor.NativeBridge
 import me.phie.tawc.compositor.OpenWindow
@@ -72,7 +73,7 @@ object EntryLauncher {
     /**
      * Fire-and-forget launch of [entry] in [inst]'s rootfs. A GUI entry
      * with a window open brings that window forward instead, as a desktop
-     * dock does, unless [newWindow].
+     * dock does, unless [newWindow] or [Settings.switchToRunningApps] is off.
      */
     fun launch(appContext: Context, inst: Installation, entry: LauncherEntry, newWindow: Boolean = false) {
         val method = InstallationMethod.forKey(appContext, inst.method)
@@ -105,7 +106,7 @@ object EntryLauncher {
             }
             Log.w(TAG, "terminal entry ${entry.id}: native terminal is tawcroot-only, running headless")
         }
-        if (!newWindow && focusOpenWindow(appContext, inst.id, entry.id) != null) return
+        if (!newWindow && Settings.switchToRunningApps && focusOpenWindow(appContext, inst.id, entry.id) != null) return
         launchGui(
             appContext,
             inst.id,

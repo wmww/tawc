@@ -3,6 +3,8 @@ package me.phie.tawc
 import android.content.Intent
 import android.graphics.Typeface
 import android.os.Bundle
+import android.text.SpannableStringBuilder
+import android.text.style.RelativeSizeSpan
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.widget.CheckBox
@@ -12,6 +14,7 @@ import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.text.inSpans
 import me.phie.tawc.compositor.NativeBridge
 import me.phie.tawc.install.AllFilesAccess
 import me.phie.tawc.install.Installation
@@ -85,6 +88,17 @@ class SettingsActivity : AppCompatActivity() {
         )
         column.addView(
             buildSectionCard(getString(R.string.settings_compatibility), buildCompatibilitySettings()),
+            verticalLp(MATCH_PARENT, WRAP_CONTENT, bottomMargin = pad),
+        )
+        column.addView(
+            buildSectionCard(
+                getString(R.string.settings_launcher),
+                buildToggle(
+                    R.string.settings_switch_to_running_apps,
+                    R.string.settings_switch_to_running_apps_detail,
+                    Settings.switchToRunningApps,
+                ) { Settings.switchToRunningApps = it },
+            ),
             verticalLp(MATCH_PARENT, WRAP_CONTENT, bottomMargin = pad),
         )
         column.addView(
@@ -217,6 +231,27 @@ class SettingsActivity : AppCompatActivity() {
         return LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             addView(buildXwaylandCheckbox(), LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            addView(
+                buildToggle(R.string.settings_session_bus, R.string.settings_session_bus_detail, Settings.sessionBus) {
+                    Settings.sessionBus = it
+                },
+                LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT),
+            )
+        }
+    }
+
+    /** A checkbox labelled with [name] over a smaller one-line [detail]. */
+    private fun buildToggle(name: Int, detail: Int, checked: Boolean, onChange: (Boolean) -> Unit): CheckBox {
+        val cardPad = (12 * resources.displayMetrics.density).toInt()
+        return CheckBox(this).apply {
+            text = SpannableStringBuilder()
+                .append(getString(name))
+                .append('\n')
+                .inSpans(RelativeSizeSpan(0.85f)) { append(getString(detail)) }
+            textSize = 15f
+            isChecked = checked
+            setPadding(0, cardPad / 2, 0, cardPad / 2)
+            setOnCheckedChangeListener { _, value -> onChange(value) }
         }
     }
 

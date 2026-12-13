@@ -79,8 +79,9 @@ internal object RootfsEnv {
         put("XDG_RUNTIME_DIR", "/tmp")
         // Where SessionBus listens. GDBus and libdbus find
         // $XDG_RUNTIME_DIR/bus alone; scripts that test this variable
-        // before running dbus-launch don't.
-        put("DBUS_SESSION_BUS_ADDRESS", SessionBus.ADDRESS)
+        // before running dbus-launch don't; with the bus off they
+        // start their own.
+        if (Settings.sessionBus) put("DBUS_SESSION_BUS_ADDRESS", SessionBus.ADDRESS)
         when (backend) {
             GraphicsBackend.LIBHYBRIS -> {
                 // libhybris is laid down by [TawcInstaller] /

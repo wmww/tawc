@@ -207,9 +207,10 @@ task with one host. No Qt app was checked: the emulator rootfs has no
 Qt libraries (qv4l2 landed in the log view with the loader error). Not
 done: a "Stop app" button on the timeout screen (killing the session).
 
-**Running apps.** A tap (or pinned shortcut) on a GUI entry that already
-has a window brings that window's task to the front instead of
-launching, as a desktop dock does: `EntryLauncher.focusOpenWindow` picks
+**Running apps.** With Settings → Launcher → "Switch to running apps"
+on (`Settings.switchToRunningApps`, default on), a tap (or pinned
+shortcut) on a GUI entry that already has a window brings that window's
+task to the front instead of launching, as a desktop dock does: `EntryLauncher.focusOpenWindow` picks
 the most recently focused window whose compositor-resolved `desktopId`
 (the task-icon match of its app_id / WM_CLASS) is the entry's id, and
 `NativeBridge.moveTaskToFront` raises its task. A window whose task is

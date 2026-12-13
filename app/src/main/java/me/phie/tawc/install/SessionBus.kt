@@ -3,6 +3,7 @@ package me.phie.tawc.install
 import android.system.Os
 import android.system.OsConstants
 import android.util.Log
+import me.phie.tawc.Settings
 import me.phie.tawc.session.SessionHolds
 import java.io.File
 import java.util.concurrent.CountDownLatch
@@ -54,10 +55,12 @@ internal object SessionBus {
     /**
      * Make sure [rootfs] has a bus. Blocks until it listens (at most
      * [READY_TIMEOUT_MS]) when it has to start one; call off the main
-     * thread. Never throws: a guest without a bus still runs.
+     * thread. Never throws: a guest without a bus still runs. No-op
+     * with [Settings.sessionBus] off.
      */
     @Synchronized
     fun ensure(method: InstallationMethod, rootfs: String) {
+        if (!Settings.sessionBus) return
         val bus = buses[rootfs]
         if (bus != null) {
             if (bus.proc.isAlive) return

@@ -55,6 +55,11 @@
     <string name="settings_compatibility">Compatibility</string>
     <string name="settings_tint_buffers_by_type">Tint buffers based on type</string>
     <string name="settings_xwayland">Xwayland</string>
+    <string name="settings_session_bus">D-Bus session bus</string>
+    <string name="settings_session_bus_detail">For apps that need one, e.g. Firefox reusing its open window</string>
+    <string name="settings_launcher">Launcher</string>
+    <string name="settings_switch_to_running_apps">Switch to running apps</string>
+    <string name="settings_switch_to_running_apps_detail">Tapping an open app shows its window; long-press for a new one</string>
     <string name="settings_pointer_emulation">Pointer emulation</string>
     <string name="pointer_emulation_none">None</string>
     <string name="pointer_emulation_none_detail">Apps see touch (makes GTK3 unhappy)</string>

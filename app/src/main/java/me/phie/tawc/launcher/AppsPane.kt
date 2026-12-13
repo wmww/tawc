@@ -33,6 +33,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import me.phie.tawc.R
+import me.phie.tawc.Settings
 import me.phie.tawc.install.Installation
 import me.phie.tawc.install.InstallationStore
 import me.phie.tawc.ui.plainIconButton
@@ -326,7 +327,10 @@ internal class AppsPane(
             // A tap brings an open window forward; this starts another.
             EntryAction(activity.getString(R.string.launcher_action_new_window)) {
                 launchEntry(entry, newWindow = true)
-            }.takeIf { builtin == null && EntryLauncher.openWindowsFor(installation.id, entry.id).isNotEmpty() },
+            }.takeIf {
+                builtin == null && Settings.switchToRunningApps &&
+                    EntryLauncher.openWindowsFor(installation.id, entry.id).isNotEmpty()
+            },
             if (hidden) {
                 EntryAction(activity.getString(R.string.launcher_action_unhide)) { setEntryHidden(entry, false) }
             } else {

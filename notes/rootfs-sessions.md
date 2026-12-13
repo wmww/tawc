@@ -47,7 +47,11 @@ applied via `/usr/bin/env -i`).
 `unix:path=/tmp/bus` (`$XDG_RUNTIME_DIR/bus`; `RootfsEnv` also exports
 `DBUS_SESSION_BUS_ADDRESS`). Firefox needs it: a second launch hands off
 to the running instance over D-Bus, and without a bus it reports
-"already running, but is not responding".
+"already running, but is not responding". Settings → Compatibility →
+"D-Bus session bus" (`Settings.sessionBus`, default on) gates it: off,
+`ensure` does nothing and the address isn't exported, so scripts that
+check for it start their own bus. A bus already running stays until
+`stopIfIdle`.
 
 - **Start:** `UserRootfsSession.startInside` (after taking its hold) and
   terminal spawns (on a thread) call `ensure`. The first call in an app
