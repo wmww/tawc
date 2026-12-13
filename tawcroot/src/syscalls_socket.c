@@ -721,7 +721,10 @@ static int fix_scm_credentials(const struct tawc_msghdr *mh,
 	if (tawc_copy_from_guest(buf, n,
 				 (const void *)(uintptr_t)mh->msg_control) != 0)
 		return 0;
-	uint32_t ids[2] = { (uint32_t)tawc_getuid(), (uint32_t)tawc_getgid() };
+	/* Real ids, fetched on the first SCM_CREDENTIALS only: SCM_RIGHTS
+	 * (every Wayland fd pass) lands here too. */
+	uint32_t ids[2] = { 0, 0 };
+	int have_ids = 0;
 	int changed = 0;
 	uint64_t off = 0;
 	while (off + sizeof(struct tawc_cmsghdr) <= n) {
@@ -731,6 +734,11 @@ static int fix_scm_credentials(const struct tawc_msghdr *mh,
 		if (h.level == SOL_SOCKET_LEVEL &&
 		    h.type == SCM_CREDENTIALS_TYPE &&
 		    h.len >= sizeof h + 12) {
+			if (!have_ids) {
+				ids[0] = (uint32_t)tawc_getuid();
+				ids[1] = (uint32_t)tawc_getgid();
+				have_ids = 1;
+			}
 			/* struct ucred: pid, uid, gid. */
 			unsigned char *ug = buf + off + sizeof h + 4;
 			if (memcmp(ug, ids, sizeof ids) != 0) {

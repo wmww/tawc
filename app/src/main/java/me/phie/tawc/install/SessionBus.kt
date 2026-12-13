@@ -1,5 +1,6 @@
 package me.phie.tawc.install
 
+import android.os.SystemClock
 import android.system.Os
 import android.system.OsConstants
 import android.util.Log
@@ -44,19 +45,22 @@ internal object SessionBus {
     }
 
     private val buses = HashMap<String, Bus>()
-    /** rootfs -> when it last had no dbus-daemon. */
+    /** rootfs -> when (elapsedRealtime) its bus last could not start. */
     private val unavailable = HashMap<String, Long>()
 
     /**
      * Prints `none` without dbus-daemon, `running <pid>` if a bus (say
      * from a previous app process) already answers (no pid if it won't
      * say), else its pid then, once listening, the address. dbus-daemon
-     * replaces a stale socket file.
+     * replaces a stale socket file. Only the address reaches our pipe:
+     * activated services inherit /dev/null, so they never depend on this
+     * app process reading it (an adopted bus has no reader).
      */
     private val SCRIPT = """
         command -v dbus-daemon >/dev/null 2>&1 || { echo none; exit 0; }
         if command -v dbus-send >/dev/null 2>&1; then
-            set -- --bus=$ADDRESS --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus
+            set -- --bus=$ADDRESS --reply-timeout=1000 --print-reply \
+                --dest=org.freedesktop.DBus /org/freedesktop/DBus
             if reply=$(dbus-send "$@" org.freedesktop.DBus.GetConnectionUnixProcessID \
                     string:org.freedesktop.DBus 2>/dev/null) ||
                 dbus-send "$@" org.freedesktop.DBus.Peer.Ping >/dev/null 2>&1; then
@@ -65,7 +69,7 @@ internal object SessionBus {
         fi
         echo $$
         exec dbus-daemon --session --address=$ADDRESS --nofork --nopidfile \
-            --print-address=1 2>/dev/null </dev/null
+            --print-address=3 3>&1 >/dev/null 2>/dev/null </dev/null
     """.trimIndent()
 
     /**
@@ -83,7 +87,7 @@ internal object SessionBus {
             buses.remove(rootfs)
         }
         val since = unavailable[rootfs]
-        if (since != null && System.currentTimeMillis() - since < UNAVAILABLE_RETRY_MS) return
+        if (since != null && SystemClock.elapsedRealtime() - since < UNAVAILABLE_RETRY_MS) return
         unavailable.remove(rootfs)
         try {
             start(method, rootfs)
@@ -104,8 +108,7 @@ internal object SessionBus {
         thread(isDaemon = true) { runCatching { proc.errorStream.copyTo(NullSink) } }
         val st = Startup()
         // Own thread so the timeout holds even if the guest prints
-        // nothing. It keeps draining afterwards: activated services
-        // inherit the bus's stdout.
+        // nothing.
         thread(name = "tawc-session-bus", isDaemon = true) {
             try {
                 proc.inputStream.bufferedReader().forEachLine { raw ->
@@ -143,15 +146,19 @@ internal object SessionBus {
                 return
             }
         }
+        // Failures back off like a missing dbus-daemon, so a bus that
+        // can't start doesn't stall every spawn for READY_TIMEOUT_MS.
         when (result) {
-            "none" -> unavailable[rootfs] = System.currentTimeMillis()
+            "none" -> unavailable[rootfs] = SystemClock.elapsedRealtime()
             null -> {
                 Log.w(TAG, "session bus: did not come up")
                 proc.destroy()
+                unavailable[rootfs] = SystemClock.elapsedRealtime()
             }
             "ready" -> {
-                Log.w(TAG, "session bus: not in its own session")
+                Log.w(TAG, "session bus: can't track its session")
                 proc.destroy()
+                unavailable[rootfs] = SystemClock.elapsedRealtime()
             }
         }
     }

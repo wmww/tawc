@@ -57,11 +57,12 @@ check for it start their own bus. A bus already running stays until
   terminal spawns (on a thread, after the tab took its hold) and remote
   access (`RemoteSession.start`, after its `Reason.Remote` hold; its
   logins get the address too) call `ensure`. The first call in an app process spawns `dbus-daemon --nofork
-  --print-address` through `method.startInside` and waits up to 3 s for
-  the address line. A bus that already answers (one left by a previous
+  --print-address=3` through `method.startInside` and waits up to 3 s for
+  the address line (only the address reaches the app's pipe; activated
+  services inherit /dev/null). A bus that already answers (one left by a previous
   app process) is adopted, not replaced: `GetConnectionUnixProcessID` on
-  the bus driver names its pid. No `dbus-daemon` in the rootfs: skipped,
-  rechecked after a minute.
+  the bus driver names its pid. No `dbus-daemon` in the rootfs, or a bus
+  that didn't come up: skipped, retried after a minute.
 - **Identity:** the bus runs in its own session (`startInside` setsids),
   so the bus and the services it activates are the processes in that
   session id. The leader's start time is kept, so a later process that
