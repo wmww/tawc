@@ -12,7 +12,9 @@ use std::time::Duration;
 use log::{error, info, warn};
 use smithay::reexports::wayland_server::Resource;
 
-use smithay::backend::input::{Axis, AxisSource, ButtonState, KeyState, TouchSlot};
+use smithay::backend::input::{
+    Axis, AxisRelativeDirection, AxisSource, ButtonState, KeyState, TouchSlot,
+};
 use smithay::desktop::{PopupManager, Window, WindowSurfaceType};
 use smithay::desktop::PopupUngrabStrategy;
 use smithay::input::keyboard::{FilterResult, Keycode};
@@ -840,7 +842,9 @@ pub fn run(
             PointerEvent::Button { code, pressed, time, .. } => {
                 pointer_button(data, &activity_id, code, pressed, time);
             }
-            PointerEvent::Axis { dx, dy, v120_x, v120_y, source, stop, time, .. } => {
+            PointerEvent::Axis {
+                dx, dy, v120_x, v120_y, source, physical, inverted, stop, time, ..
+            } => {
                 let mut frame = AxisFrame::new(time).source(match source {
                     PointerAxisSource::Wheel => AxisSource::Wheel,
                     PointerAxisSource::Finger => AxisSource::Finger,
@@ -850,6 +854,17 @@ pub fn run(
                     // scrolling never settles.
                     frame = frame.stop(Axis::Horizontal).stop(Axis::Vertical);
                 } else {
+                    let (dx, dy) = if physical {
+                        (scale.logical_coord(dx), scale.logical_coord(dy))
+                    } else {
+                        (dx, dy)
+                    };
+                    if inverted {
+                        // wl_pointer v9 axis_relative_direction: natural scrolling.
+                        frame = frame
+                            .relative_direction(Axis::Horizontal, AxisRelativeDirection::Inverted)
+                            .relative_direction(Axis::Vertical, AxisRelativeDirection::Inverted);
+                    }
                     if dx != 0.0 {
                         frame = frame.value(Axis::Horizontal, dx);
                     }

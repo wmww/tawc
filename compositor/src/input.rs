@@ -1,9 +1,9 @@
 //! Touch and pointer input delivery from Android to Wayland clients.
 //!
 //! Android events arrive on the JNI thread via nativeOnTouchEvent /
-//! nativeOnPointerEvent. They're sent through calloop channels to the
-//! compositor thread, which delivers them as wl_touch / wl_pointer events
-//! via Smithay's TouchHandle / PointerHandle.
+//! nativeOnPointerEvent / nativeOnTouchpadScroll. They're sent through
+//! calloop channels to the compositor thread, which delivers them as
+//! wl_touch / wl_pointer events via Smithay's TouchHandle / PointerHandle.
 //!
 //! Touchscreen and stylus go to touch; mouse-source events go to pointer.
 //! The split happens in `CompositorActivity` — see notes/input.md.
@@ -71,11 +71,15 @@ pub enum PointerEvent {
     Motion { x: f32, y: f32, time: u32, activity_id: ActivityId },
     Button { code: u32, pressed: bool, time: u32, activity_id: ActivityId },
     Axis {
+        /// Logical pixels, or physical (a touchpad gesture) when `physical`.
         dx: f64,
         dy: f64,
         v120_x: i32,
         v120_y: i32,
         source: PointerAxisSource,
+        physical: bool,
+        /// Android's reverse scrolling made the values oppose the fingers.
+        inverted: bool,
         stop: bool,
         time: u32,
         activity_id: ActivityId,

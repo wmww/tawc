@@ -647,7 +647,6 @@ pub extern "system" fn Java_me_phie_tawc_compositor_NativeBridge_nativeOnPointer
     vscroll: f32,
     hscroll: f32,
     from_touchpad: bool,
-    stop: bool,
     event_time: i64,
 ) {
     const KIND_MOTION: i32 = 0;
@@ -702,7 +701,9 @@ pub extern "system" fn Java_me_phie_tawc_compositor_NativeBridge_nativeOnPointer
                 } else {
                     input::PointerAxisSource::Wheel
                 },
-                stop,
+                physical: false,
+                inverted: false,
+                stop: false,
                 time,
                 activity_id,
             }
@@ -710,6 +711,34 @@ pub extern "system" fn Java_me_phie_tawc_compositor_NativeBridge_nativeOnPointer
         _ => return,
     };
     input::send_pointer_event(event);
+}
+
+/// A touchpad scroll frame from `CompositorActivity`: `dx`/`dy` in physical
+/// pixels, Wayland sign, already following Android's reverse scrolling
+/// (`inverted`); or with `stop` the end of the scroll.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_me_phie_tawc_compositor_NativeBridge_nativeOnTouchpadScroll(
+    mut env: JNIEnv,
+    _class: JClass,
+    activity_id: JString,
+    dx: f32,
+    dy: f32,
+    inverted: bool,
+    stop: bool,
+    event_time: i64,
+) {
+    input::send_pointer_event(input::PointerEvent::Axis {
+        dx: dx as f64,
+        dy: dy as f64,
+        v120_x: 0,
+        v120_y: 0,
+        source: input::PointerAxisSource::Finger,
+        physical: true,
+        inverted,
+        stop,
+        time: event_time as u32,
+        activity_id: jstring_to_id(&mut env, activity_id),
+    });
 }
 
 /// Android told us whether any mouse-class `InputDevice` is attached. Drives
