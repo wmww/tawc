@@ -323,6 +323,10 @@ internal class AppsPane(
         val hidden = entry.hidden
         val builtin = entry.builtin
         return listOfNotNull(
+            // A tap brings an open window forward; this starts another.
+            EntryAction(activity.getString(R.string.launcher_action_new_window)) {
+                launchEntry(entry, newWindow = true)
+            }.takeIf { builtin == null && EntryLauncher.openWindowsFor(installation.id, entry.id).isNotEmpty() },
             if (hidden) {
                 EntryAction(activity.getString(R.string.launcher_action_unhide)) { setEntryHidden(entry, false) }
             } else {
@@ -487,7 +491,7 @@ internal class AppsPane(
      * the app's window (or the terminal) comes forward, and this pane
      * is what the user returns to.
      */
-    private fun launchEntry(entry: LauncherEntry) {
+    private fun launchEntry(entry: LauncherEntry, newWindow: Boolean = false) {
         val now = SystemClock.uptimeMillis()
         if (now - lastLaunchMs < LAUNCH_DEBOUNCE_MS) return
         lastLaunchMs = now
@@ -495,7 +499,7 @@ internal class AppsPane(
         if (entry.builtin == LauncherEntry.Builtin.ADD_ENTRY) {
             openEditor(null)
         } else {
-            EntryLauncher.launch(activity.applicationContext, installation, entry)
+            EntryLauncher.launch(activity.applicationContext, installation, entry, newWindow)
         }
     }
 

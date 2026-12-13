@@ -1071,6 +1071,16 @@ pub fn launcher_launch(entry_id: &str, timeout_ms: Option<u64>) -> io::Result<St
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
+/// A launcher tap on `entry_id` (`launcher-launch focusExisting=true`):
+/// `focused <host>` when an open window was brought forward, else the
+/// new launch id.
+pub fn launcher_tap(entry_id: &str) -> io::Result<String> {
+    let id = crate::install_id();
+    let args = [("installId", id.as_str()), ("entryId", entry_id), ("focusExisting", "true")];
+    let output = broker_action("launcher-launch", &args)?;
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
 /// `{state, code, message, taskId, log}` JSON for a launch (`launch-state`).
 pub fn launch_state(launch_id: &str) -> io::Result<String> {
     let output = broker_action("launch-state", &[("launchId", launch_id)])?;

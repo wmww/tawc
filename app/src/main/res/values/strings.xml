@@ -162,6 +162,7 @@
     <string name="launcher_action_hide">Hide</string>
     <string name="launcher_action_unhide">Unhide</string>
     <string name="launcher_action_edit">Edit</string>
+    <string name="launcher_action_new_window">New window</string>
     <string name="launcher_action_add_home">Add to home screen</string>
     <string name="shortcut_pin_unsupported">This launcher does not support pinned shortcuts.</string>
     <string name="shortcut_pin_updated">Updated the existing home-screen shortcut.</string>

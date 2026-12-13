@@ -25,7 +25,7 @@ import org.json.JSONObject
  * | `delete-shortcut` | `installId`, `entryId` | remove a shortcut |
  * | `launcher-icons` | `installId` | print the icon picker's name list (`[{name, user}]`) |
  * | `launcher-resolve-icon` | `installId`, `value` | print the PNG path an `Icon=` value resolves to (empty line if none) |
- * | `launcher-launch` | `installId`, `entryId`, optional `timeoutMs` | launch a GUI entry like a tap (splash + reserved host); print the launch id |
+ * | `launcher-launch` | `installId`, `entryId`, optional `timeoutMs`, optional `focusExisting` ∈ true|false | launch a GUI entry (splash + reserved host); print the launch id. With `focusExisting=true`, first do what a tap does: bring an open window of the entry forward instead and print `focused <host>` |
  * | `launch-state` | `launchId` | print `{state, code, message, taskId, log}` for a launch; `state` is `released` once its splash closed |
  *
  * `launcher-list` mirrors what [me.phie.tawc.launcher.AppsPane] renders: hidden
@@ -58,6 +58,15 @@ internal object LauncherActions {
             val timeoutMs = args["timeoutMs"]?.let {
                 it.toLongOrNull() ?: return ctx.fail("launcher-launch: invalid timeoutMs '$it'")
             } ?: LaunchRegistry.DEFAULT_TIMEOUT_MS
+            val focusExisting = args["focusExisting"]?.let {
+                it.toBooleanStrictOrNull() ?: return ctx.fail("launcher-launch: invalid boolean for focusExisting '$it'")
+            } ?: false
+            if (focusExisting) {
+                EntryLauncher.focusOpenWindow(ctx.appContext, id, entryId)?.let {
+                    ctx.out("focused $it")
+                    return 0
+                }
+            }
             val store = InstallationStore(ctx.appContext)
             val inst = store.load(id) ?: return ctx.fail("launcher-launch: no installation '$id'")
             val method = InstallationMethod.forKey(ctx.appContext, inst.method)

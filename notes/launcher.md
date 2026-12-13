@@ -207,13 +207,29 @@ task with one host. No Qt app was checked: the emulator rootfs has no
 Qt libraries (qv4l2 landed in the log view with the loader error). Not
 done: a "Stop app" button on the timeout screen (killing the session).
 
+**Running apps.** A tap (or pinned shortcut) on a GUI entry that already
+has a window brings that window's task to the front instead of
+launching, as a desktop dock does: `EntryLauncher.focusOpenWindow` picks
+the most recently focused window whose compositor-resolved `desktopId`
+(the task-icon match of its app_id / WM_CLASS) is the entry's id, and
+`NativeBridge.moveTaskToFront` raises its task. A window whose task is
+gone, or none at all, launches as before. A window's install is only
+known on a launch host (its `Launch` record); one from another install
+is skipped, an unknown one (a program's second window) counts, so with
+the same app in two distros a tap may raise the other distro's window.
+Shortcut entries (`tawc:app:` ids) never match. The long-press menu's
+**New window** (shown while a window is open) and Relaunch always
+launch. Broker: `launcher-launch focusExisting=true` runs the tap's
+check first; `launch_splash::test_tap_focuses_open_window`.
+
 ## Hide / unhide + per-entry menu
 
 Long-press on a row opens an action-list dialog (plain
 `AlertDialog.setItems`, no Menu resources) built from a per-entry
 `List<EntryAction>` (label + enabled + handler) in
 `AppsPane.entryActionsFor` — append there to grow the menu.
-Today's items: **Hide** on visible entries, **Unhide** on hidden ones,
+Today's items: **New window** on GUI entries with a window open (see
+"Running apps" under "Launch splash"), **Hide** on visible entries, **Unhide** on hidden ones,
 **Add to home screen** (see "Home-screen shortcuts"), **Edit** on
 every scanned entry and shortcut (see "Entry editor").
 
