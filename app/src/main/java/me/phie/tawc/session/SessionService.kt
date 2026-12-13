@@ -30,6 +30,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import me.phie.tawc.MainActivity
 import me.phie.tawc.R
 import me.phie.tawc.install.InstallationStore
+import me.phie.tawc.install.SessionBus
 import me.phie.tawc.tasks.ProcessScanner
 import me.phie.tawc.terminal.TerminalSessions
 import java.util.concurrent.atomic.AtomicBoolean
@@ -146,6 +147,8 @@ class SessionService : Service() {
                 // No suspension between the check and stopSelf: starts are
                 // posted to this thread (see install), so none can land
                 // in between and be torn down unanswered.
+                // Only the session bus left: it goes with the session.
+                if (count == 0) withContext(Dispatchers.IO) { SessionBus.stopIfIdle() }
                 if (count == 0 && SessionHolds.serviceStopIfIdle(this@SessionService)) {
                     stopped = true
                     SessionWake.serviceStopped(this@SessionService)
@@ -161,8 +164,10 @@ class SessionService : Service() {
         }
     }
 
+    /** Guests other than the [SessionBus]. */
     private fun countGuests(): Int = try {
-        ProcessScanner.scan(this, InstallationStore(this).list()).processes.size
+        ProcessScanner.scan(this, InstallationStore(this).list()).processes
+            .count { !SessionBus.owns(it.pid) }
     } catch (t: Throwable) {
         Log.w(TAG, "stray scan failed", t)
         0

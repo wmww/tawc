@@ -30,10 +30,12 @@ import me.phie.tawc.GraphicsBackend
 import me.phie.tawc.Settings
 import me.phie.tawc.compositor.CompositorService
 import me.phie.tawc.install.InstallationStore
+import me.phie.tawc.install.SessionBus
 import me.phie.tawc.install.TawcrootMethod
 import java.io.File
 import java.io.IOException
 import java.lang.ref.WeakReference
+import kotlin.concurrent.thread
 
 /**
  * The home screen's terminal surface: interactive shells into one
@@ -206,6 +208,12 @@ internal class TerminalPane(
         // GUI programs typed into the shell start the compositor by
         // connecting; its sockets must be listening first.
         CompositorService.ensureActivation(activity)
+        // Off the main thread: starting the bus waits for it to listen.
+        // Nothing is typed before it is up.
+        val rootfs = store.rootfsDir(distroId).absolutePath
+        thread(name = "tawc-session-bus-ensure", isDaemon = true) {
+            SessionBus.ensure(method, rootfs)
+        }
         val exec = try {
             method.ptyShellExec(
                 store.rootfsDir(distroId).absolutePath,

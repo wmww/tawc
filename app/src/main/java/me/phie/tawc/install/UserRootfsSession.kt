@@ -11,7 +11,9 @@ import kotlin.concurrent.thread
  * Entry point for user-launched rootfs commands. Installer/package setup
  * calls [InstallationMethod.startInside] directly; this wrapper is for
  * user commands: it holds a session reason while the process lives and
- * makes sure the compositor's sockets are listening.
+ * makes sure the compositor's sockets and the [SessionBus] are
+ * listening. Blocks briefly when it starts the bus; call off the main
+ * thread.
  */
 internal object UserRootfsSession {
     fun startInside(
@@ -26,6 +28,9 @@ internal object UserRootfsSession {
         CompositorService.ensureActivation(context)
         // The hold follows the process, so no caller has to cooperate.
         val hold = SessionHolds.acquire(Reason.Command(commandLabel(command)))
+        // After the hold: SessionBus.stopIfIdle never stops a bus while
+        // something is held.
+        SessionBus.ensure(method, rootfs)
         val proc = try {
             method.startInside(rootfs, command, graphics)
         } catch (t: Throwable) {

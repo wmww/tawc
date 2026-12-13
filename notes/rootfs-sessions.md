@@ -41,6 +41,33 @@ mount / env injection / chroot logic lives in Kotlin
 `ChrootMounter.mountScript`, plus `RootfsEnv` for the in-rootfs env
 applied via `/usr/bin/env -i`).
 
+## Session bus
+
+`SessionBus` gives each rootfs one D-Bus session bus at
+`unix:path=/tmp/bus` (`$XDG_RUNTIME_DIR/bus`; `RootfsEnv` also exports
+`DBUS_SESSION_BUS_ADDRESS`). Firefox needs it: a second launch hands off
+to the running instance over D-Bus, and without a bus it reports
+"already running, but is not responding".
+
+- **Start:** `UserRootfsSession.startInside` (after taking its hold) and
+  terminal spawns (on a thread) call `ensure`. The first call in an app
+  process spawns `dbus-daemon --nofork --print-address` through
+  `method.startInside` and waits up to 3 s for the address line. A bus
+  that already answers (one left by a previous app process) is used, not
+  replaced. No `dbus-daemon` in the rootfs: skipped, rechecked after a
+  minute.
+- **Identity:** the bus runs in its own session (`startInside` setsids),
+  so the bus and the services it activates are the processes in that
+  session id.
+- **Stop:** the session service's stray watch does not count those
+  processes. Once nothing else runs, `stopIfIdle` SIGKILLs the session
+  before the service stops. It never stops while a hold exists, and
+  every spawn takes its hold before `ensure`. Exit kills it like any
+  other guest; the next spawn starts a new one.
+- **tawcroot:** GDBus authenticates by sending `SCM_CREDENTIALS`, which
+  tawcroot rewrites from virtual root to the real ids
+  ([tawcroot/path-translation.md](tawcroot/path-translation.md)).
+
 ## Wire protocol
 
 The broker accepts a `RUNINSIDE <install-id>` header (optionally

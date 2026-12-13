@@ -77,6 +77,10 @@ internal object RootfsEnv {
         // symlink needed.
         put("WAYLAND_DISPLAY", "/usr/share/tawc/wayland-0")
         put("XDG_RUNTIME_DIR", "/tmp")
+        // Where SessionBus listens. GDBus and libdbus find
+        // $XDG_RUNTIME_DIR/bus alone; scripts that test this variable
+        // before running dbus-launch don't.
+        put("DBUS_SESSION_BUS_ADDRESS", SessionBus.ADDRESS)
         when (backend) {
             GraphicsBackend.LIBHYBRIS -> {
                 // libhybris is laid down by [TawcInstaller] /

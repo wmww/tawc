@@ -228,8 +228,10 @@ virtual `euid == 0`.
   is refused (a host-`/dev` bind), plain success — except an EACCES in
   an app-owned dir, which the DAC rescue lifts.
 - `getsockopt(SO_PEERCRED)` reports uid/gid 0 for peers whose kernel
-  uid is ours (tmux, dbus peer-cred checks). `SCM_CREDENTIALS` is not
-  rewritten (that would mean trapping `recvmsg`).
+  uid is ours (tmux, dbus peer-cred checks). Received `SCM_CREDENTIALS`
+  are not rewritten (that would mean trapping `recvmsg`). Sent ones get the
+  real uid/gid, since the kernel refuses a virtual-root claim with `EPERM`
+  (GDBus sends one to authenticate).
 - Not modelled: `/proc/self/status` `Uid:`/`Gid:` (real app ids),
   setuid bits on exec, capabilities beyond the euid predicate. `chroot`
   and `mknod` are not gated on euid.
