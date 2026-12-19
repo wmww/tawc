@@ -69,6 +69,20 @@ void tawcroot_set_guest_exe_path(const char *path)
 	if (n < 0) exe[0] = 0;
 }
 
+void tawcroot_set_guest_exe(int fd, const char *path)
+{
+	struct stat st;
+	long n = -1;
+	if (TAWC_RAW(TAWC_SYS_fstat, fd, (long)&st, 0, 0, 0, 0) == 0 &&
+	    st.st_nlink > 0)
+		n = tawcroot_fd_to_guest_abs(fd, tawcroot_guest_exe_path,
+					     sizeof tawcroot_guest_exe_path);
+	if (n > 0)
+		tawcroot_guest_exe_path_len = (size_t)n;
+	else
+		tawcroot_set_guest_exe_path(path);
+}
+
 void tawcroot_init_self_host_path(void)
 {
 	long n = tawc_readlinkat(AT_FDCWD, "/proc/self/exe",
@@ -353,6 +367,37 @@ long tawcroot_view_fd_host_path(int fd, char *out, size_t out_cap)
 	do {
 		s = view_read_begin();
 		rv = view_fd_host_path_once(fd, out, out_cap);
+	} while (view_read_retry(s));
+	return rv;
+}
+
+static const char *view_below_once(int fd, const char *suffix,
+				   const char *dir)
+{
+	if (fd != tawcroot_rootfs_fd) {
+		const struct tawcroot_bind *b = 0;
+		for (size_t i = 0; i < tawcroot_n_binds && !b; i++)
+			if (tawcroot_binds[i].active &&
+			    tawcroot_binds[i].src_fd == fd)
+				b = &tawcroot_binds[i];
+		if (!b || !tawc_starts_with(dir, b->dst)) return 0;
+		dir += b->dst_len;
+		if (*dir == 0) return suffix;
+		if (*dir++ != '/') return 0;
+	}
+	if (!tawc_starts_with(suffix, dir)) return 0;
+	suffix += tawc_strlen(dir);
+	if (*suffix == 0) return suffix;
+	return *suffix == '/' ? suffix + 1 : 0;
+}
+
+const char *tawcroot_view_below(int fd, const char *suffix, const char *dir)
+{
+	const char *rv;
+	uint32_t s;
+	do {
+		s = view_read_begin();
+		rv = view_below_once(fd, suffix, dir);
 	} while (view_read_retry(s));
 	return rv;
 }
@@ -836,6 +881,17 @@ static long rewrite_bind_dotdot(int base_fd, char *suffix, long dd,
 	return n < 0 ? n : 1;
 }
 
+/* Is the last component of `path` `.` or `..`? */
+static int ends_in_dots(const char *path)
+{
+	size_t n = tawc_strlen(path);
+	while (n > 0 && path[n - 1] == '/') n--;
+	size_t dots = 0;
+	while (dots < n && path[n - 1 - dots] == '.') dots++;
+	return (dots == 1 || dots == 2) &&
+	       (dots == n || path[n - 1 - dots] == '/');
+}
+
 static tawcroot_path_result translate_once(const char *guest_path,
 					   char *out_suffix, size_t out_cap,
 					   tawcroot_path_mode mode,
@@ -845,6 +901,17 @@ static tawcroot_path_result translate_once(const char *guest_path,
 	if (tawcroot_rootfs_fd < 0) {
 		r.err = TAWC_ENOENT;
 		return r;
+	}
+
+	/* Nothing can be created, moved or removed at `.` or `..`: the
+	 * kernel refuses by the last component. Resolve the directory, then
+	 * hand it on as "<dir>/." for the same refusal. */
+	int dots = (mode == TAWCROOT_PATH_PARENT_CREATE ||
+		    mode == TAWCROOT_PATH_PARENT_REMOVE) &&
+		   ends_in_dots(guest_path);
+	if (dots) {
+		mode   = TAWCROOT_PATH_FOLLOW;
+		intent = TAWCROOT_PATH_INTENT_CREATE;
 	}
 
 	/* Each pass strips one link or one run of `..`; running out of
@@ -878,6 +945,11 @@ static tawcroot_path_result translate_once(const char *guest_path,
 	else if (r.err == 0 && ml)
 		r.err = check_magic_link(mode, intent, kind, r.base_fd,
 					 out_suffix, ml);
+	if (dots && r.err == 0) {
+		size_t n = tawc_strlen(out_suffix);
+		const char *tail = n && out_suffix[n - 1] != '/' ? "/." : ".";
+		r.err = tawc_str_append(out_suffix, out_cap, &n, tail);
+	}
 	return r;
 }
 

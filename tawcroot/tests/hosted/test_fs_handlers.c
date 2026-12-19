@@ -16,6 +16,7 @@
 #include <unistd.h>
 
 #include "hosted.h"
+#include "../integration/rootfs_helpers.h"
 
 /* No tawc_uapi.h here: it pulls kernel uapi headers that clash with
  * the glibc <fcntl.h> this hosted TU needs. _GNU_SOURCE glibc headers
@@ -1054,5 +1055,61 @@ test(hosted_utimensat_empty_path_uses_own_copy)
 	tawcroot_test_raw_hook = NULL;
 	test_true(seen_utimens_path != (long)guest_empty);
 	test_int_eq(close((int)fd), 0);
+	th_teardown(&v);
+}
+
+/* Nothing is created, moved or removed at `.` or `..`, by any spelling:
+ * dropping the dots would act on the directory itself. */
+test(hosted_dot_leaf_is_refused)
+{
+	th_view v;
+	th_setup(&v, "dotleaf");
+	char p[4300];
+	snprintf(p, sizeof p, "%s/run/d/s", v.root);
+	test_true(rh_mkdir_p(p, 0755));
+	long dfd = th_sys(TAWC_SYS_openat, AT_FDCWD, "/run/d/s",
+			  O_PATH | O_DIRECTORY, 0, 0, 0);
+	test_true(dfd >= 0);
+
+	const struct { int dirfd; const char *path; } there[] = {
+		{ AT_FDCWD, "/run/d/." }, { AT_FDCWD, "/run/d/s/.." },
+		{ AT_FDCWD, "/run/d/s/../" }, { (int)dfd, ".." },
+		{ (int)dfd, "../" }, { (int)dfd, "../../d/." },
+	};
+	for (size_t i = 0; i < sizeof there / sizeof there[0]; i++) {
+		int at = there[i].dirfd;
+		const char *d = there[i].path;
+		size_t n = strlen(d);
+		while (d[n - 1] == '/') n--;
+		int up = n >= 2 && d[n - 2] == '.';
+		test_int_eq(th_sys(TAWC_SYS_mkdirat, at, d, 0755, 0, 0, 0),
+			    TAWC_EEXIST);
+		test_int_eq(th_sys(TAWC_SYS_symlinkat, "x", at, d, 0, 0, 0),
+			    TAWC_EEXIST);
+		test_int_eq(th_sys(TAWC_SYS_unlinkat, at, d, AT_REMOVEDIR,
+				   0, 0, 0), (up ? TAWC_ENOTEMPTY : TAWC_EINVAL));
+		test_int_eq(th_sys(TAWC_SYS_unlinkat, at, d, 0, 0, 0, 0),
+			    -EISDIR);
+		test_int_eq(th_sys(TAWC_SYS_renameat2, at, d, AT_FDCWD,
+				   "/run/moved", 0, 0), -EBUSY);
+		test_int_eq(th_sys(TAWC_SYS_renameat2, AT_FDCWD, "/etc/sub",
+				   at, d, 0, 0), -EBUSY);
+	}
+	test_int_eq(access(p, F_OK), 0);
+	/* A link before the dots resolves in the view, never on the host
+	 * (which has /proc but no /run/d; the rootfs the reverse). */
+	test_int_eq(th_sys(TAWC_SYS_symlinkat, "/run/d", AT_FDCWD, "/run/in",
+			   0, 0, 0), 0);
+	test_int_eq(th_sys(TAWC_SYS_mkdirat, AT_FDCWD, "/run/in/.", 0755,
+			   0, 0, 0), TAWC_EEXIST);
+	test_int_eq(th_sys(TAWC_SYS_symlinkat, "/proc", AT_FDCWD, "/run/out",
+			   0, 0, 0), 0);
+	test_int_eq(th_sys(TAWC_SYS_mkdirat, AT_FDCWD, "/run/out/.", 0755,
+			   0, 0, 0), TAWC_ENOENT);
+	test_int_eq(th_sys(TAWC_SYS_mkdirat, AT_FDCWD, "/run/new/.", 0755,
+			   0, 0, 0), TAWC_ENOENT);
+	test_int_eq(th_sys(TAWC_SYS_mkdirat, AT_FDCWD, "/run/new/", 0755,
+			   0, 0, 0), 0);
+	test_int_eq(close((int)dfd), 0);
 	th_teardown(&v);
 }

@@ -226,10 +226,8 @@ test(prod_rootfs_execve_proc_self_exe_is_self)
 
 /* The same with and without a /proc bind (the app has one), and as
  * execveat(open("/proc/self"), "exe"): the re-exec'd image must also
- * read its own exe back as the guest binary. exec_handler's own swap
- * of the literal spellings is what makes these pass; translation
- * alone would not (issues/tawcroot-exec-via-proc-self-exe-symlink.md:
- * a symlink to /proc/self/exe still misnames the exe). */
+ * read its own exe back as the guest binary. Without a /proc bind only
+ * exec_handler's own swap of the literal spelling can do it. */
 static int run_self_exe(const char *mode, int proc_bind)
 {
 	const char *args[] = {
@@ -247,6 +245,25 @@ test(prod_rootfs_execve_proc_self_exe_spellings)
 	test_int_eq(run_self_exe("plain", 1), 42);
 	test_int_eq(run_self_exe("dirfd", 1), 42);
 	test_int_eq(run_self_exe("plain", 0), 42);
+
+	/* Through a symlink, the new image still knows its own name. */
+	test_int_eq(symlink("/proc/self/exe", FAKE_ROOTFS "/bin/selfexe"), 0);
+	const char *link[] = {
+		"-b", "/proc:proc", "-r", FAKE_ROOTFS, "--",
+		"/bin/static_execve_proc_self_exe", "link",
+		"/bin/static_execve_proc_self_exe", "/bin/selfexe", NULL
+	};
+	test_int_eq(rh_run(TAWCROOT_PROD_BIN, link), 42);
+
+	/* A script's exe is its interpreter: the fixture gets the script's
+	 * path as the expected exe, and 95 says it read another. */
+	test_true(rh_write_text(FAKE_ROOTFS "/bin/script",
+				"#!/bin/static_execve_proc_self_exe again\n"));
+	test_int_eq(chmod(FAKE_ROOTFS "/bin/script", 0755), 0);
+	const char *script[] = {
+		"-b", "/proc:proc", "-r", FAKE_ROOTFS, "--", "/bin/script", NULL
+	};
+	test_int_eq(rh_run(TAWCROOT_PROD_BIN, script), 95);
 	rh_rmrf(FAKE_ROOTFS);
 }
 

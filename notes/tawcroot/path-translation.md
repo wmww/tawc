@@ -117,7 +117,16 @@ PARENT modes keep the leaf verbatim. Normalizing erases those bytes, so
 the walk detects them on the raw string (and on a followed leaf's
 target), upgrades NOFOLLOW to FOLLOW, and re-appends one `/` so the
 kernel applies the directory rule with its own errnos. A trailing `..`
-needs no marker: it always resolves to a directory.
+needs no marker: it always resolves to a directory. In the PARENT modes
+a last `.` or `..` comes out as `<dir>/.`, so the kernel refuses to
+create, move or remove it (dropping it would act on the directory
+itself: `mkdir new/.`, `mv a/.. x`).
+
+**Emulated files are recognised after translation.** `/proc` shadows,
+the `/proc/<pid>/{exe,cwd,fd/<n>}` readlink fixups and `/dev/shm` names
+are matched on the translated route (`tawcroot_view_below`), never on
+the text the guest passed, so links (`/run/shm`), `..`, a relative path
+and a dirfd all reach them.
 
 **The root itself.** An empty suffix means `base_fd` itself (guest `/`
 or a bind dst). Handlers issue `"."` (`tawcroot_fs_arg`), so the kernel
@@ -157,15 +166,17 @@ we do the same only on the error path (`src/rescue.c`):
   other trap pays nothing.
 - **Rounds:** widen, re-run, repeat while a round widens something new
   (at most 4); each unsearchable directory on the way costs a round.
-- **What gets widened:** each route's base fd (`fchmodat(fd, ".")`; base
-  fds are O_PATH) and each prefix, only if app-owned. Directories get
-  `u+rwx`; the leaf gets `u+rw` only when it is a regular file and the
+- **What gets widened:** each route's base fd (through its
+  `/proc/self/fd` link: base fds are O_PATH, and `"."` needs the search
+  bit that may be missing) and each prefix, only if app-owned.
+  `fchdir` notes its fd as a route. Directories get `u+rwx`; the leaf
+  gets `u+rw` only when the
   syscall touches the leaf's own permissions (`rescue_needs_leaf`: open,
   truncate, access, chdir, chroot, exec, utimensat, inotify_add_watch,
   path xattrs). A rename widens its operands when they are directories:
   one that changes parents needs write on itself, for its `..`. Nothing
-  that isn't a directory or regular file is ever touched (`fchmodat` has
-  no NOFOLLOW, and emulated hardlink names are symlinks). Never `+x` on a
+  else, symlinks above all, is ever touched (`fchmodat` has no
+  NOFOLLOW, and emulated hardlink names are symlinks). Never `+x` on a
   file: root can't exec a file with no x bit either.
 - **Retry if any component was app-owned**, not only if something was
   widened (a concurrent rescuer may have widened it already). A denial
@@ -181,6 +192,12 @@ we do the same only on the error path (`src/rescue.c`):
   chmod. With no fd free, an operand isn't widened and the rest go by
   path. Other calls don't hold fds, since an `open` in the re-run must
   still return the lowest free number.
+- **The guest sees its own modes.** The stat family reports the saved
+  mode of a widened inode, and a guest chmod puts all borrowed modes
+  back before it applies, or the restore would undo it or find its way
+  down cut off (`tawcroot_rescue_guest_mode`, `tawcroot_rescue_chmod`).
+  `fchmodat` swallows an EACCES only for an inode it can look up; a
+  denied lookup goes to the rescue.
 - **Gated on virtual euid 0**, read only on the EACCES path.
 - **exec** never returns to the wrapper, so `exec_handler.c` calls
   `tawcroot_rescue_restore()` before its commit `execveat`. In the

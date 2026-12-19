@@ -593,6 +593,82 @@ dac_test(dac_rename_without_free_fds)
 	th_teardown(&v);
 }
 
+/* --- what the guest sees and changes during a rescue ------------------ */
+
+/* A directory fd itself is unsearchable: the rootfs's and a guest's. */
+dac_test(dac_unsearchable_root_and_fchdir)
+{
+	th_view v;
+	th_setup(&v, "dac-root0");
+	struct stat st;
+	test_int_eq(th_sys(TAWC_SYS_fchmodat, AT_FDCWD, "/", 0, 0, 0, 0), 0);
+	test_int_eq((long)host_mode(test_ctx, &v, "/"), 0);
+	test_int_eq(th_sys(TAWC_SYS_mkdirat, AT_FDCWD, "/d", 0, 0, 0, 0), 0);
+	test_int_eq(th_sys(TAWC_SYS_fstatat, AT_FDCWD, "/d", &st, 0, 0, 0), 0);
+	test_int_eq((long)(st.st_mode & 07777u), 0);
+	long fd = th_sys(TAWC_SYS_openat, AT_FDCWD, "/d", O_PATH, 0, 0, 0);
+	test_true(fd >= 0);
+	test_int_eq(th_sys(TAWC_SYS_fchdir, fd, 0, 0, 0, 0, 0), 0);
+	test_int_eq(close((int)fd), 0);
+	test_int_eq(chdir("/"), 0);
+	test_int_eq(th_sys(TAWC_SYS_fchmodat, AT_FDCWD, "/.", 0755, 0, 0, 0), 0);
+	test_int_eq((long)host_mode(test_ctx, &v, "/"), 0755);
+	th_teardown(&v);
+}
+
+/* stat reports the guest's mode, not the widened one, and a chmod of a
+ * widened directory is neither undone nor in the way of restoring the
+ * ones below it. */
+dac_test(dac_modes_stay_the_guests)
+{
+	th_view v;
+	th_setup(&v, "dac-guestmode");
+	make_dir(test_ctx, &v, "/run/d/e", 0);
+	make_dir(test_ctx, &v, "/run/d", 0200);
+	struct stat st;
+	test_int_eq(th_sys(TAWC_SYS_fstatat, AT_FDCWD, "/run/d/../d", &st,
+			   0, 0, 0), 0);
+	test_int_eq((long)(st.st_mode & 07777u), 0200);
+	struct statx sx;
+	test_int_eq(th_sys(TAWC_SYS_statx, AT_FDCWD, "/run/d/e/..", 0,
+			   STATX_MODE, &sx, 0), 0);
+	test_int_eq((long)(sx.stx_mode & 07777u), 0200);
+
+	test_int_eq(th_sys(TAWC_SYS_fchmodat, AT_FDCWD, "/run/d/e/..", 0100,
+			   0, 0, 0), 0);
+	test_int_eq((long)host_mode(test_ctx, &v, "/run/d"), 0100);
+	test_int_eq((long)host_mode(test_ctx, &v, "/run/d/e"), 0);
+	test_int_eq(th_sys(TAWC_SYS_fchmodat, AT_FDCWD, "/run/d/e/..", 0,
+			   0, 0, 0), 0);
+	test_int_eq((long)host_mode(test_ctx, &v, "/run/d"), 0);
+	/* The same when only the directory below was widened. */
+	test_int_eq(chmod(hp(&v, "/run/d"), 0755), 0);
+	test_int_eq(th_sys(TAWC_SYS_fchmodat, AT_FDCWD, "/run/d/e/..", 0600,
+			   0, 0, 0), 0);
+	test_int_eq((long)host_mode(test_ctx, &v, "/run/d"), 0600);
+	test_int_eq(chmod(hp(&v, "/run/d"), 0755), 0);
+	test_int_eq((long)host_mode(test_ctx, &v, "/run/d/e"), 0);
+	test_int_eq(chmod(hp(&v, "/run/d/e"), 0755), 0);
+	th_teardown(&v);
+}
+
+dac_test(dac_open_unreadable_fifo)
+{
+#if defined(__ANDROID__)
+	printf("    skipping (SELinux: no FIFOs on shell_data_file)\n");
+#else
+	th_view v;
+	th_setup(&v, "dac-fifo");
+	test_int_eq(mkfifo(hp(&v, "/run/ff"), 0200), 0);
+	long fd = th_sys(TAWC_SYS_openat, AT_FDCWD, "/run/ff",
+			 O_RDWR | O_NONBLOCK, 0, 0, 0);
+	test_true(fd >= 0);
+	test_int_eq(close((int)fd), 0);
+	test_int_eq((long)host_mode(test_ctx, &v, "/run/ff"), 0200);
+	th_teardown(&v);
+#endif
+}
+
 /* --- when the rescue must NOT fire ------------------------------------ */
 
 /* A guest that genuinely dropped privileges gets the real EACCES —
@@ -698,6 +774,9 @@ register_dynamic_tests
 	REG(dac_rename_moves_link_on_other_path);
 	REG(dac_rename_operand_swapped_mid_call);
 	REG(dac_rename_without_free_fds);
+	REG(dac_unsearchable_root_and_fchdir);
+	REG(dac_modes_stay_the_guests);
+	REG(dac_open_unreadable_fifo);
 	REG(dac_dropped_identity_gets_real_eacces);
 	REG(dac_not_owned_route_is_not_rescued);
 #undef REG

@@ -57,6 +57,15 @@ long tawcroot_rescue_open_in_view(const char *guest_path);
  * into memory the parent keeps). A no-op outside a rescue. */
 void tawcroot_rescue_restore(void);
 
+/* The re-run handler sees widened modes on the inodes the rescue
+ * touched. guest_mode gives the st_mode to report for one (`mode`
+ * unchanged for any other). chmod is fchmodat(fd, path, mode) for the
+ * guest: in a rescue it puts the borrowed modes back first, or the
+ * restore would undo it, or find the way to inodes below cut off. */
+unsigned int tawcroot_rescue_guest_mode(unsigned long dev, unsigned long ino,
+					unsigned int mode);
+long tawcroot_rescue_chmod(int fd, const char *path, unsigned int mode);
+
 /* True while the calling thread is inside a rescue re-run. */
 int tawcroot_rescue_active(void);
 

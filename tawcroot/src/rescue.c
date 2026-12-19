@@ -60,6 +60,7 @@ struct rescue_saved {
 	unsigned short prefix_len;
 	unsigned int   mode;        /* the mode bits to put back */
 	int            pin;         /* -1: by path */
+	unsigned long  dev, ino;
 };
 
 struct rescue_slot {
@@ -217,12 +218,13 @@ static enum rescue_leaf rescue_needs_leaf(long nr)
 }
 
 /* chmod the inode `pin` holds, or without one (-1) `path` relative to
- * `fd`. fchmod refuses O_PATH fds, and "." needs the directory's own
- * search bit; the /proc link needs neither. */
-static long rescue_chmod(int pin, int fd, const char *path,
+ * `fd`; a NULL path is `fd` itself. fchmod refuses O_PATH fds, and "."
+ * needs the directory's own search bit; the /proc link needs neither. */
+static long chmod_inode(int pin, int fd, const char *path,
 			 unsigned int mode)
 {
 	char link[40];
+	if (!path) pin = fd;
 	if (pin >= 0) {
 		long n = tawc_proc_fd_path(link, sizeof link, pin, NULL);
 		if (n < 0) return n;
@@ -232,33 +234,34 @@ static long rescue_chmod(int pin, int fd, const char *path,
 	return TAWC_RAW(TAWC_SYS_fchmodat, fd, (long)path, mode, 0, 0, 0);
 }
 
-/* Widen one inode reached as `path` relative to `fd`. Returns 1 when
+/* Widen one inode reached as `path` relative to `fd` (NULL: `fd`
+ * itself, which holds the inode without a pin). Returns 1 when
  * the inode is owned by the app uid (whether or not anything needed
  * widening) — that is what licenses the retry.
  *
  * Never chmods through a symlink: leaves are symlinks under the
  * NOFOLLOW ops and every emulated hardlink name is a
  * `tawcroot:link:<token>` symlink, while fchmodat has no
- * AT_SYMLINK_NOFOLLOW. We stat NOFOLLOW and touch nothing that isn't a
- * directory or a regular file. */
+ * AT_SYMLINK_NOFOLLOW. So we stat NOFOLLOW and leave symlinks alone. */
 static int widen_one(struct rescue_slot *s, int ri, size_t prefix_len,
 		     int fd, const char *path, unsigned int uid,
 		     enum rescue_leaf leaf, int is_leaf)
 {
 	int pin = -1;
-	if (leaf == RESCUE_LEAF_MOVE) {
+	if (leaf == RESCUE_LEAF_MOVE && path) {
 		long p = tawc_openat(fd, path,
 				     O_PATH | O_NOFOLLOW | O_CLOEXEC, 0);
 		/* A moved leaf can't be restored by path. The rest falls
-		 * back to it (no free fd, or an unsearchable "."). */
+		 * back to it. */
 		if (p < 0 && is_leaf) return 0;
 		if (p >= 0) pin = (int)p;
 	}
 
 	struct stat st;
 	int found = 0;
-	long sr = pin >= 0
-		? TAWC_RAW(TAWC_SYS_fstat, pin, (long)&st, 0, 0, 0, 0)
+	long sr = pin >= 0 || !path
+		? TAWC_RAW(TAWC_SYS_fstat, path ? pin : fd, (long)&st,
+			   0, 0, 0, 0)
 		: TAWC_RAW(TAWC_SYS_fstatat, fd, (long)path, (long)&st,
 			   AT_SYMLINK_NOFOLLOW, 0, 0);
 	if (sr < 0 || (unsigned int)st.st_uid != uid) goto out;
@@ -268,17 +271,19 @@ static int widen_one(struct rescue_slot *s, int ri, size_t prefix_len,
 	unsigned int want = mode;
 	if (S_ISDIR(st.st_mode))
 		want |= S_IRUSR | S_IWUSR | S_IXUSR;
-	else if (S_ISREG(st.st_mode) && is_leaf && leaf == RESCUE_LEAF_ACCESS)
+	else if (!S_ISLNK(st.st_mode) && is_leaf && leaf == RESCUE_LEAF_ACCESS)
 		want |= S_IRUSR | S_IWUSR;
 	if (want == mode) goto out;
 
 	if (s->n_saved >= RESCUE_MAX_SAVED) { s->overflow = 1; goto out; }
-	if (rescue_chmod(pin, fd, path, want) < 0) goto out;
+	if (chmod_inode(pin, fd, path, want) < 0) goto out;
 	s->saved[s->n_saved++] = (struct rescue_saved){
 		.route      = (unsigned short)ri,
 		.prefix_len = (unsigned short)prefix_len,
 		.mode       = mode,
 		.pin        = pin,
+		.dev        = (unsigned long)st.st_dev,
+		.ino        = (unsigned long)st.st_ino,
 	};
 	return 1;
 out:
@@ -292,8 +297,7 @@ static int widen_route(struct rescue_slot *s, int ri, unsigned int uid,
 		       enum rescue_leaf leaf)
 {
 	struct rescue_route *r = &s->routes[ri];
-	/* O_PATH base fds make fchmod EBADF; go through the dirfd. */
-	int found = widen_one(s, ri, 0, r->base_fd, ".", uid, leaf, 0);
+	int found = widen_one(s, ri, 0, r->base_fd, NULL, uid, leaf, 0);
 
 	size_t i = 0;
 	while (i < r->len && !s->overflow) {
@@ -323,13 +327,13 @@ static void restore_slot(struct rescue_slot *s)
 	for (int k = s->n_saved - 1; k >= 0; k--) {
 		struct rescue_saved *sv = &s->saved[k];
 		struct rescue_route *r  = &s->routes[sv->route];
-		const char *path = ".";
+		const char *path = NULL;
 		char c = r->path[sv->prefix_len];
 		if (sv->prefix_len) {
 			r->path[sv->prefix_len] = 0;
 			path = r->path;
 		}
-		(void)rescue_chmod(sv->pin, r->base_fd, path, sv->mode);
+		(void)chmod_inode(sv->pin, r->base_fd, path, sv->mode);
 		r->path[sv->prefix_len] = c;
 		if (sv->pin >= 0) tawc_close(sv->pin);
 	}
@@ -342,6 +346,37 @@ void tawcroot_rescue_restore(void)
 	if (idx < 0) return;
 	restore_slot(&g_slots[idx]);
 	slot_release(idx, current_tid());
+}
+
+static struct rescue_saved *saved_find(unsigned long dev, unsigned long ino)
+{
+	int idx = slot_find();
+	if (idx < 0) return 0;
+	for (int k = 0; k < g_slots[idx].n_saved; k++)
+		if (g_slots[idx].saved[k].dev == dev &&
+		    g_slots[idx].saved[k].ino == ino)
+			return &g_slots[idx].saved[k];
+	return 0;
+}
+
+unsigned int tawcroot_rescue_guest_mode(unsigned long dev, unsigned long ino,
+					unsigned int mode)
+{
+	const struct rescue_saved *sv = saved_find(dev, ino);
+	return sv ? (mode & ~07777u) | sv->mode : mode;
+}
+
+long tawcroot_rescue_chmod(int fd, const char *path, unsigned int mode)
+{
+	int idx = slot_find();
+	long pin = -1;
+	if (idx >= 0 && g_slots[idx].n_saved > 0) {
+		pin = tawc_openat(fd, path, O_PATH | O_CLOEXEC, 0);
+		if (pin >= 0) restore_slot(&g_slots[idx]);
+	}
+	long rv = chmod_inode(pin < 0 ? -1 : (int)pin, fd, path, mode);
+	if (pin >= 0) tawc_close((int)pin);
+	return rv;
 }
 
 /* Widen every recorded route. Returns 1 when the caller should retry.

@@ -11,10 +11,6 @@ Real gaps, not deliberate choices. The bigger ones have issue files:
   of a name, read-only opens of shared segments on Android) are listed
   in [bootstrap-and-modules.md](bootstrap-and-modules.md) §"`/dev/shm`
   emulation".
-- **cwd-relative `/proc` spellings miss the shadows.** The classifier
-  matches absolute guest paths (after a lexical fold) and dirfd-relative
-  ones it can compose, so `cd /proc; cat version` still reaches the
-  denied inode (`proc_shadow.c`, `syscalls_fs.c`).
 - **Reserved-fd table slots are finite.** The 96-entry table
   (`fdtab.h`) is shared by the rootfs, binds, link store, socket
   parents, the IPC broker connection and its wake fds. A `chroot(2)` gives its old root's

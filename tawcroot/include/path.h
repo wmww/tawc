@@ -51,6 +51,13 @@ int  tawcroot_view_rootfs_fd(void);
 int  tawcroot_host_path_under_rootfs(const char *host, size_t n);
 long tawcroot_view_fd_host_path(int fd, char *out, size_t out_cap);
 
+/* What a translated route (view base fd, suffix) names below the guest
+ * directory `dir` (no leading '/'): a pointer into `suffix`, "" for `dir`
+ * itself, NULL when it is elsewhere or `fd` is no view base. How the
+ * /proc and /dev/shm emulation recognises its paths, whatever links,
+ * `..` or relative spelling the guest used. */
+const char *tawcroot_view_below(int fd, const char *suffix, const char *dir);
+
 /* Translation result: pass base_fd as dirfd and the suffix as pathname.
  * An empty suffix means base_fd itself (the rootfs root or a bind dst;
  * use AT_EMPTY_PATH or "."). */
@@ -73,7 +80,9 @@ typedef struct {
  *                   removes the link itself).
  *
  * A trailing '/' or '/.' follows the leaf even under NOFOLLOW, like the
- * kernel, except in the PARENT modes. */
+ * kernel. In the PARENT modes a '/' leaves it alone, and a last
+ * component `.` or `..` comes out as "<dir>/.", which the kernel refuses
+ * to create, move or remove. */
 typedef enum {
 	TAWCROOT_PATH_FOLLOW         = 0,
 	TAWCROOT_PATH_NOFOLLOW       = 1,
@@ -171,7 +180,8 @@ long tawcroot_path_fold_absolute(const char *path, char *out, size_t out_cap);
 /* Append `rel` to `dir`, the absolute and canonical (symlink-free) path
  * of a directory, in place. Leading `..` in `rel` pop `dir`'s own
  * components, clamped at the root, so they work for a directory that
- * has since been deleted. -ENAMETOOLONG on overflow. */
+ * has since been deleted; a last one leaves "/.", so the result still
+ * ends in a dot component. -ENAMETOOLONG on overflow. */
 long tawcroot_path_join(char *dir, size_t cap, const char *rel);
 
 /* Kernel-canonical host path of `fd` (its /proc/self/fd link, trailing
@@ -241,6 +251,11 @@ extern size_t tawcroot_guest_exe_path_len;
 
 /* Stash `path` canonicalized through the view (NULL clears it). */
 void tawcroot_set_guest_exe_path(const char *path);
+
+/* The exe is the ELF open as `fd` (a script's interpreter, say); `path`,
+ * what the guest exec'd, stands in when that has no name in the view (a
+ * memfd, an unlinked file, an emulated hardlink). */
+void tawcroot_set_guest_exe(int fd, const char *path);
 
 /* libtawcroot's own host path, so a /proc/self/fd/<n> readlink landing
  * on it (glibc realpath("/proc/self/exe")) can be substituted too.

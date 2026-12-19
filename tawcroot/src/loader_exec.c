@@ -249,7 +249,7 @@ void tawcroot_loader_exec_child(int state_fd)
 				1);
 		/* The guest chrooted into an RO bind before this exec. */
 		tawcroot_root_ro = (int)st.root_ro;
-		tawcroot_set_guest_exe_path(st.path);
+		tawcroot_set_guest_exe(st.exec_fd, st.path);
 	}
 
 	/* After supervisor_init, whose dispatch init resets identity to

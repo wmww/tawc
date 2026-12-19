@@ -17,6 +17,7 @@
 #include "path.h"
 #include "path_scratch.h"
 #include "raw_sys.h"
+#include "rescue.h"
 #include "resume.h"
 #include "shm.h"
 #include "sysnr.h"
@@ -278,6 +279,8 @@ static long handle_fchdir(const tawcroot_syscall_args *args, ucontext_t *uc)
 	(void)uc;
 	int fd = (int)args->a;
 	if (tawcroot_fd_is_reserved(fd)) return TAWC_EBADF;
+	/* An unsearchable directory is the DAC rescue's to open. */
+	tawcroot_rescue_note(fd, "");
 	return TAWC_RAW(TAWC_SYS_fchdir, fd, 0, 0, 0, 0, 0);
 }
 

@@ -30,43 +30,6 @@
 # define O_ACCMODE 00000003
 #endif
 
-/* `/dev/shm` prefix match. POSIX shm names that glibc passes through
- * are always absolute (`shm_open` requires `name[0] == '/'`); the
- * full path is `/dev/shm/<name>`. We also reject embedded `/` — POSIX
- * shm has no subdir semantics, and emulating them adds zero value. */
-const char *tawcroot_shm_match(const char *path)
-{
-	if (!path) return 0;
-	static const char prefix[] = "/dev/shm/";
-	for (size_t i = 0; i < sizeof prefix - 1; i++) {
-		if (path[i] != prefix[i]) return 0;
-	}
-	const char *name = path + (sizeof prefix - 1);
-	if (*name == 0) return 0;
-	for (const char *p = name; *p; p++) {
-		if (*p == '/') return 0;
-	}
-	/* "." and ".." are the directory itself / its parent, not shm
-	 * names — tawcroot_shm_match must not claim them or "/dev/shm/."
-	 * ENOENTs instead of resolving to the dir. */
-	if (name[0] == '.' && name[1] == 0) return 0;
-	if (name[0] == '.' && name[1] == '.' && name[2] == 0) return 0;
-	return name;
-}
-
-int tawcroot_shm_is_dir(const char *path)
-{
-	if (!path) return 0;
-	static const char d[] = "/dev/shm";
-	size_t i;
-	for (i = 0; i < sizeof d - 1; i++) {
-		if (path[i] != d[i]) return 0;
-	}
-	if (path[i] == 0) return 1;
-	if (path[i] == '/' && path[i + 1] == 0) return 1;
-	return 0;
-}
-
 static size_t name_len(const char *name)
 {
 	size_t n = 0;

@@ -38,15 +38,6 @@
 
 #define TAWCROOT_SHM_NAME_MAX   255
 
-/* If `path` is `/dev/shm/<name>` with non-empty name, returns a
- * pointer to <name> within `path`. Returns NULL otherwise. The
- * match is anchored to a leading `/dev/shm/` (POSIX shm names are
- * absolute by convention; relative-via-cwd is not supported). */
-const char *tawcroot_shm_match(const char *path);
-
-/* True if `path` is exactly `/dev/shm` or `/dev/shm/`. */
-int tawcroot_shm_is_dir(const char *path);
-
 /* shm_open(name, flags, mode). Returns a guest-visible fd, or
  * -errno. Honors O_CREAT, O_EXCL, O_TRUNC, O_CLOEXEC. */
 long tawcroot_shm_open(const char *name, int flags, int mode);

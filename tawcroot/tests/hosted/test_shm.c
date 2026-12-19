@@ -452,3 +452,52 @@ test(hosted_shm_ro_reopen_aborts_if_written_during_copy)
 	test_int_eq(close((int)b), 0);
 	th_teardown(&v);
 }
+
+/* /dev/shm names are recognised by what a path resolves to: through a
+ * link (Debian's /run/shm), relative, or with dots. */
+test(hosted_shm_every_spelling)
+{
+	th_view v;
+	th_setup(&v, "shm-spell");
+	test_int_eq(tawcroot_path_add_bind("/dev", "/dev", 0), 0);
+	test_int_eq(th_sys(TAWC_SYS_symlinkat, "/dev/shm", AT_FDCWD,
+			   "/run/shm", 0, 0, 0), 0);
+	long a = th_sys(TAWC_SYS_openat, AT_FDCWD, "/run/shm/tw-spell",
+			O_RDWR | O_CREAT | O_EXCL, 0600, 0, 0);
+	test_true(a >= 0);
+	test_true(is_memfd((int)a));
+	test_int_eq(write((int)a, "abc", 3), 3);
+
+	test_int_eq(th_sys(TAWC_SYS_chdir, "/dev", 0, 0, 0, 0, 0), 0);
+	long dfd = th_sys(TAWC_SYS_openat, AT_FDCWD, "/dev",
+			  O_PATH | O_DIRECTORY, 0, 0, 0);
+	test_true(dfd >= 0);
+	const struct { int dirfd; const char *path; } T[] = {
+		{ AT_FDCWD, "/dev/shm/tw-spell" },
+		{ AT_FDCWD, "//dev/./shm//tw-spell" },
+		{ AT_FDCWD, "/etc/../dev/shm/tw-spell" },
+		{ AT_FDCWD, "/run/shm/tw-spell" },
+		{ AT_FDCWD, "shm/tw-spell" },
+		{ (int)dfd, "shm/tw-spell" },
+	};
+	for (size_t i = 0; i < sizeof T / sizeof T[0]; i++) {
+		struct stat st;
+		test_int_eq(th_sys(TAWC_SYS_fstatat, T[i].dirfd, T[i].path, &st,
+				   0, 0, 0), 0);
+		test_int_eq((long)st.st_size, 3);
+	}
+	struct stat st;
+	test_int_eq(th_sys(TAWC_SYS_fstatat, AT_FDCWD, "/run/shm/.", &st,
+			   0, 0, 0), 0);
+	test_int_eq((long)(st.st_mode & 07777u), 01777);
+	test_int_eq(th_sys(TAWC_SYS_renameat2, dfd, "shm/tw-spell", AT_FDCWD,
+			   "/run/shm/tw-spell2", 0, 0), 0);
+	test_int_eq(th_sys(TAWC_SYS_unlinkat, AT_FDCWD, "/dev/shm/tw-spell2", 0,
+			   0, 0, 0), 0);
+	test_int_eq(th_sys(TAWC_SYS_fstatat, AT_FDCWD, "/run/shm/tw-spell2",
+			   &st, 0, 0, 0), TAWC_ENOENT);
+	test_int_eq(close((int)a), 0);
+	test_int_eq(close((int)dfd), 0);
+	test_int_eq(chdir("/"), 0);
+	th_teardown(&v);
+}

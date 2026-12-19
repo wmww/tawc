@@ -15,6 +15,7 @@
 #include "path_scratch.h"
 #include "proc_shadow.h"
 #include "raw_sys.h"
+#include "rescue.h"
 #include "shm.h"
 #include "syscalls_fs.h"
 #include "syscalls_fs_internal.h"
@@ -234,11 +235,16 @@ static long stat_core(int dirfd, const char *gpath, int flags,
 	}
 
 	TAWCROOT_PATH_SCRATCH_AUTO(scratch);
-	long e = tawcroot_fs_fetch_path(scratch, 0, gpath);
+	int nofollow = flags & AT_SYMLINK_NOFOLLOW;
+	struct fs_path t;
+	long e = tawcroot_fs_translate_at(scratch, 0, dirfd, gpath,
+					  nofollow ? TAWCROOT_PATH_NOFOLLOW
+						   : TAWCROOT_PATH_FOLLOW,
+					  TAWCROOT_PATH_INTENT_READ, &t);
 	if (e) return e;
 
 	const char *shm_name;
-	int kind = tawcroot_fs_classify_shm(scratch->buf[0], &shm_name);
+	int kind = tawcroot_fs_classify_shm(&t, &shm_name);
 	if (kind == SHM_PEEK_DIR) {
 		tawcroot_shm_statx_dir(sx, mask);
 		return 0;
@@ -252,24 +258,18 @@ static long stat_core(int dirfd, const char *gpath, int flags,
 	}
 
 	/* Shadowed /proc files (SELinux-denied for real) must stat too:
-	 * LibreOffice only ever stats /proc/version. All are regular
-	 * files, so NOFOLLOW makes no difference. */
-	kind = tawcroot_fs_proc_shadow_classify_at(scratch, dirfd,
-						   scratch->buf[0]);
+	 * LibreOffice only ever stats /proc/version. */
+	kind = tawcroot_fs_proc_shadow(&t);
 	if (kind != TAWCROOT_PROC_SHADOW_NONE)
 		return tawcroot_proc_shadow_statx(kind, mask, sx);
 
-	int nofollow = flags & AT_SYMLINK_NOFOLLOW;
-	struct fs_path t;
-	e = tawcroot_fs_translate_local(scratch, 0, dirfd,
-					nofollow ? TAWCROOT_PATH_NOFOLLOW
-						 : TAWCROOT_PATH_FOLLOW,
-					TAWCROOT_PATH_INTENT_READ, &t);
-	if (e) return e;
 	const char *p = t.path;
 	if (t.is_root) flags |= AT_EMPTY_PATH;
 	e = stat_raw(t.fd, p, flags, mask, sx, sx_mode);
 	if (e) return e;
+	sx->stx_mode = (__u16)tawcroot_rescue_guest_mode(
+		(unsigned long)TAWC_MKDEV(sx->stx_dev_major, sx->stx_dev_minor),
+		(unsigned long)sx->stx_ino, sx->stx_mode);
 
 	char tok[TAWCROOT_LINK_TOKEN_MAX];
 	struct statx ox;

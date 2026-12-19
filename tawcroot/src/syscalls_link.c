@@ -173,20 +173,13 @@ static long linkat_empty_path(struct tawcroot_path_scratch *scratch,
 
 /* link/rename between /dev/shm names are the IPC broker's (shm.h);
  * between a name and anything else, EXDEV, as across filesystems.
- * Fetches both paths into slots 0 and 2. Returns 1 with *rv set when
- * handled. */
-static int shm_two(struct tawcroot_path_scratch *scratch, const char *oldp,
-		   const char *newp, int rename, unsigned int rflags, long *rv)
+ * Returns 1 with *rv set when handled. */
+static int shm_two(const struct fs_path *told, const struct fs_path *tnew,
+		   int rename, unsigned int rflags, long *rv)
 {
-	long e = tawcroot_fs_fetch_path(scratch, 0, oldp);
-	if (!e) e = tawcroot_fs_fetch_path(scratch, 2, newp);
-	if (e) {
-		*rv = e;
-		return 1;
-	}
 	const char *on, *nn;
-	int ok = tawcroot_fs_classify_shm(scratch->buf[0], &on);
-	int nk = tawcroot_fs_classify_shm(scratch->buf[2], &nn);
+	int ok = tawcroot_fs_classify_shm(told, &on);
+	int nk = tawcroot_fs_classify_shm(tnew, &nn);
 	if (ok == SHM_PEEK_NONE && nk == SHM_PEEK_NONE) return 0;
 	if (ok == SHM_PEEK_NAME && nk == SHM_PEEK_DIR)
 		*rv = rename ? TAWC_EISDIR : TAWC_EEXIST;
@@ -227,22 +220,21 @@ static long handle_linkat(const tawcroot_syscall_args *args, ucontext_t *uc)
 
 	if (flags & ~(0x400 /*AT_SYMLINK_FOLLOW*/ | AT_EMPTY_PATH))
 		return TAWC_EINVAL;
-	long rv;
-	if (shm_two(scratch, oldpath, (const char *)(uintptr_t)args->d, 0, 0,
-		    &rv))
-		return rv;
 	/* The source translates as a read so told.ro is learnt; refusing
 	 * it is the EXDEV below. */
 	struct fs_path told, tnew;
-	long e = tawcroot_fs_translate_local(scratch, 0, (int)args->a,
-					     follow ? TAWCROOT_PATH_FOLLOW
-						    : TAWCROOT_PATH_NOFOLLOW,
-					     TAWCROOT_PATH_INTENT_READ, &told);
-	if (!e) e = tawcroot_fs_translate_local(scratch, 2, (int)args->c,
-						TAWCROOT_PATH_PARENT_CREATE,
-						TAWCROOT_PATH_INTENT_WRITE,
-						&tnew);
+	long e = tawcroot_fs_translate_at(scratch, 0, (int)args->a, oldpath,
+					  follow ? TAWCROOT_PATH_FOLLOW
+						 : TAWCROOT_PATH_NOFOLLOW,
+					  TAWCROOT_PATH_INTENT_READ, &told);
+	if (!e) e = tawcroot_fs_translate_at(scratch, 2, (int)args->c,
+					     (const char *)(uintptr_t)args->d,
+					     TAWCROOT_PATH_PARENT_CREATE,
+					     TAWCROOT_PATH_INTENT_WRITE,
+					     &tnew);
 	if (e) return e;
+	long rv;
+	if (shm_two(&told, &tnew, 0, 0, &rv)) return rv;
 	/* Root operands go to the kernel as "." (EPERM / EEXIST). */
 	const char *opath = tawcroot_fs_arg(&told);
 	const char *npath = tawcroot_fs_arg(&tnew);
@@ -307,26 +299,35 @@ static long handle_unlinkat(const tawcroot_syscall_args *args, ucontext_t *uc)
 					(const char *)(uintptr_t)args->b);
 	if (e) return e;
 
-	const char *shm_name;
-	int kind = tawcroot_fs_classify_shm(scratch->buf[0], &shm_name);
-	if (kind == SHM_PEEK_NAME)
-		return (flag & AT_REMOVEDIR) ? TAWC_ENOTDIR
-					     : tawcroot_shm_unlink(shm_name);
-	if (kind == SHM_PEEK_DIR)
-		return (flag & AT_REMOVEDIR) ? TAWC_EBUSY : TAWC_EISDIR;
-
 	struct fs_path t;
 	e = tawcroot_fs_translate_local(scratch, 0, dirfd,
 					TAWCROOT_PATH_PARENT_REMOVE,
 					TAWCROOT_PATH_INTENT_WRITE, &t);
 	if (e) return e;
+	const char *shm_name;
+	int kind = tawcroot_fs_classify_shm(&t, &shm_name);
+	if (kind == SHM_PEEK_NAME)
+		return (flag & AT_REMOVEDIR) ? TAWC_ENOTDIR
+					     : tawcroot_shm_unlink(shm_name);
+	if (kind == SHM_PEEK_DIR)
+		return (flag & AT_REMOVEDIR) ? TAWC_EBUSY : TAWC_EISDIR;
 	/* The kernel's errnos for "/" (rmdir(".") would be EINVAL). */
 	if (t.is_root)
 		return (flag & AT_REMOVEDIR) ? TAWC_EBUSY : TAWC_EISDIR;
 	char tok[TAWCROOT_LINK_TOKEN_MAX];
 	if (!(flag & AT_REMOVEDIR) && tawcroot_fs_emulated_leaf(&t, tok))
 		return tawcroot_link_del(tok, t.fd, t.path);
-	return TAWC_RAW(TAWC_SYS_unlinkat, t.fd, (long)t.path, flag, 0, 0, 0);
+	long rv = TAWC_RAW(TAWC_SYS_unlinkat, t.fd, (long)t.path, flag,
+			   0, 0, 0);
+	/* `..` reaches the kernel as "<dir>/.", which is EINVAL here. */
+	if (rv == TAWC_EINVAL && (flag & AT_REMOVEDIR)) {
+		const char *p = scratch->buf[0];
+		size_t n = tawc_strlen(p);
+		while (n > 0 && p[n - 1] == '/') n--;
+		if (n >= 2 && p[n - 1] == '.' && p[n - 2] == '.')
+			return TAWC_ENOTEMPTY;
+	}
+	return rv;
 }
 
 /* Only the destination is a path. Forgery guard: a guest-authored
@@ -363,17 +364,17 @@ static long do_renameat(int olddirfd, const char *oldpath,
 			unsigned int rflags)
 {
 	TAWCROOT_PATH_SCRATCH_AUTO(scratch);
-	long rv;
-	if (shm_two(scratch, oldpath, newpath, 1, rflags, &rv)) return rv;
 	struct fs_path told, tnew;
-	long e = tawcroot_fs_translate_local(scratch, 0, olddirfd,
-					     TAWCROOT_PATH_PARENT_REMOVE,
-					     TAWCROOT_PATH_INTENT_WRITE, &told);
-	if (!e) e = tawcroot_fs_translate_local(scratch, 2, newdirfd,
-						TAWCROOT_PATH_PARENT_CREATE,
-						TAWCROOT_PATH_INTENT_WRITE,
-						&tnew);
+	long e = tawcroot_fs_translate_at(scratch, 0, olddirfd, oldpath,
+					  TAWCROOT_PATH_PARENT_REMOVE,
+					  TAWCROOT_PATH_INTENT_WRITE, &told);
+	if (!e) e = tawcroot_fs_translate_at(scratch, 2, newdirfd, newpath,
+					     TAWCROOT_PATH_PARENT_CREATE,
+					     TAWCROOT_PATH_INTENT_WRITE,
+					     &tnew);
 	if (e) return e;
+	long rv;
+	if (shm_two(&told, &tnew, 1, rflags, &rv)) return rv;
 	/* Root operands go to the kernel as "." (EBUSY / EEXIST). */
 	const char *opath = tawcroot_fs_arg(&told);
 	const char *npath = tawcroot_fs_arg(&tnew);

@@ -354,7 +354,7 @@ production objects are the gate.
 - **`/proc` shadows** live in `src/proc_shadow.c`: a new shadow file is
   one classifier kind, one synthesizer and one line in
   `tawcroot_proc_shadow_open`. Open, access and the stat pipeline all
-  classify through `tawcroot_fs_proc_shadow_classify_at`, and stat
+  classify through `tawcroot_fs_proc_shadow`, and stat
   answers come from the kind, never by building the content. Every kind
   that opens must also stat; `hosted_proc_shadow_open_stat_lockstep`
   enforces it.

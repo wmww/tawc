@@ -38,31 +38,23 @@
 
 /* ---- shared plumbing ------------------------------------------------ */
 
-/* Callers classify the fetched copy, so a racing guest thread can't swap
- * the path between classification and translation. */
-int tawcroot_fs_classify_shm(const char *local_path, const char **name_out)
+/* A name below a name ("x/y") is the kernel's to refuse. */
+int tawcroot_fs_classify_shm(const struct fs_path *t, const char **name_out)
 {
-	*name_out = tawcroot_shm_match(local_path);
-	if (*name_out) return SHM_PEEK_NAME;
-	if (tawcroot_shm_is_dir(local_path)) return SHM_PEEK_DIR;
-	return SHM_PEEK_NONE;
+	const char *rel = tawcroot_view_below(t->fd, t->path, "dev/shm");
+	*name_out = 0;
+	if (!rel) return SHM_PEEK_NONE;
+	if (!rel[0] || tawc_streq(rel, ".")) return SHM_PEEK_DIR;
+	for (const char *p = rel; *p; p++)
+		if (*p == '/') return SHM_PEEK_NONE;
+	*name_out = rel;
+	return SHM_PEEK_NAME;
 }
 
-/* The fd-relative retry matters: fstatat(proc_dirfd, "version") would
- * otherwise reach the denied inode. The composed form uses buf[2]. */
-int tawcroot_fs_proc_shadow_classify_at(struct tawcroot_path_scratch *scratch,
-					int dirfd, const char *path)
+int tawcroot_fs_proc_shadow(const struct fs_path *t)
 {
-	int kind = tawcroot_proc_shadow_classify(path);
-	if (kind != TAWCROOT_PROC_SHADOW_NONE) return kind;
-	if (dirfd == AT_FDCWD || path[0] == '/' ||
-	    !tawcroot_could_be_proc_relative(path))
-		return TAWCROOT_PROC_SHADOW_NONE;
-	char *composed = scratch->buf[2];
-	if (tawcroot_compose_fd_relative(dirfd, path, composed,
-					 TAWCROOT_PATH_SCRATCH_SIZE) <= 0)
-		return TAWCROOT_PROC_SHADOW_NONE;
-	return tawcroot_proc_shadow_classify(composed);
+	return tawcroot_proc_shadow_classify(
+		tawcroot_view_below(t->fd, t->path, "proc"));
 }
 
 long tawcroot_fs_fetch_path(struct tawcroot_path_scratch *scratch, int slot,
@@ -375,35 +367,9 @@ static long handle_openat(const tawcroot_syscall_args *args, ucontext_t *uc)
 	int flags = (int)args->c;
 	int mode  = (int)args->d;
 	TAWCROOT_PATH_SCRATCH_AUTO(scratch);
-	char *path = scratch->buf[0];
 	long e = tawcroot_fs_fetch_path(scratch, 0,
 					(const char *)(uintptr_t)args->b);
 	if (e) return e;
-
-	/* Shadowed /proc files (proc_shadow.h), plain read opens only: other
-	 * shapes get the kernel's ENOTDIR / O_PATH behavior. The memfds are
-	 * CLOEXEC; drop it unless asked, like a real /proc open. */
-	if ((flags & (O_ACCMODE | O_DIRECTORY | O_PATH)) == O_RDONLY) {
-		int kind = tawcroot_fs_proc_shadow_classify_at(scratch, dirfd,
-								path);
-		if (kind != TAWCROOT_PROC_SHADOW_NONE) {
-			long shadow = tawcroot_proc_shadow_open(kind);
-			if (shadow >= 0 && !(flags & O_CLOEXEC))
-				(void)tawc_fcntl((int)shadow, F_SETFD, 0);
-			return shadow;
-		}
-	}
-
-	/* /dev/shm itself falls through to the translator's ENOENT. */
-	const char *shm_name;
-	if (tawcroot_fs_classify_shm(path, &shm_name) == SHM_PEEK_NAME)
-		return tawcroot_shm_open(shm_name, flags, mode);
-
-	/* Narrower-mode reopen of our own memfd via /proc/self/fd/<n>, for
-	 * the retry below; parsed before translation reuses the scratch. */
-	int self_fd = -1;
-	if ((flags & O_ACCMODE) != O_RDWR && tawc_starts_with(path, "/proc/"))
-		self_fd = tawcroot_proc_self_fd_num(path);
 
 	struct fs_path t;
 	e = tawcroot_fs_translate_local(scratch, 0, dirfd, openat_mode(flags),
@@ -424,6 +390,24 @@ static long handle_openat(const tawcroot_syscall_args *args, ucontext_t *uc)
 		if (e == TAWC_ENOENT) return TAWC_EROFS;
 	}
 	if (e) return e;
+
+	/* Shadowed /proc files (proc_shadow.h), plain read opens only: other
+	 * shapes get the kernel's ENOTDIR / O_PATH behavior. The memfds are
+	 * CLOEXEC; drop it unless asked, like a real /proc open. */
+	if ((flags & (O_ACCMODE | O_DIRECTORY | O_PATH)) == O_RDONLY) {
+		int kind = tawcroot_fs_proc_shadow(&t);
+		if (kind != TAWCROOT_PROC_SHADOW_NONE) {
+			long shadow = tawcroot_proc_shadow_open(kind);
+			if (shadow >= 0 && !(flags & O_CLOEXEC))
+				(void)tawc_fcntl((int)shadow, F_SETFD, 0);
+			return shadow;
+		}
+	}
+	/* /dev/shm itself is left to the kernel (ENOENT on Android). */
+	const char *shm_name;
+	if (tawcroot_fs_classify_shm(&t, &shm_name) == SHM_PEEK_NAME)
+		return tawcroot_shm_open(shm_name, flags, mode);
+
 	/* "." for a root: AT_EMPTY_PATH on openat is 6.6+. */
 	const char *p = tawcroot_fs_arg(&t);
 
@@ -468,10 +452,14 @@ static long handle_openat(const tawcroot_syscall_args *args, ucontext_t *uc)
 	long fd = tawc_openat(t.fd, p, flags, mode);
 
 	/* SELinux denies opening the app's own memfds: migrate a still-
-	 * private one to a file and retry (shm.h). */
-	if (fd == TAWC_EACCES && self_fd >= 0 &&
-	    tawcroot_shm_migrate_guest_memfd(self_fd) == 0)
-		fd = tawc_openat(t.fd, p, flags, mode);
+	 * private one to a file and retry a narrower reopen via
+	 * /proc/self/fd/<n> (shm.h). */
+	if (fd == TAWC_EACCES && (flags & O_ACCMODE) != O_RDWR) {
+		int n = tawcroot_proc_self_fd_num(
+			tawcroot_view_below(t.fd, t.path, "proc"));
+		if (n >= 0 && tawcroot_shm_migrate_guest_memfd(n) == 0)
+			fd = tawc_openat(t.fd, p, flags, mode);
+	}
 
 	/* Plain O_NOFOLLOW reacts to ELOOP: an emulated name opens its
 	 * object keeping O_NOFOLLOW (a symlink object still ELOOPs). */
@@ -504,9 +492,11 @@ static long handle_readlinkat(const tawcroot_syscall_args *args,
 	if (size <= 0) return TAWC_EINVAL;
 	if (!buf) return TAWC_EFAULT;
 	TAWCROOT_PATH_SCRATCH_AUTO(scratch);
-	char *path = scratch->buf[0];
-	long e = tawcroot_fs_fetch_path(scratch, 0,
-					(const char *)(uintptr_t)args->b);
+	struct fs_path t;
+	long e = tawcroot_fs_translate_at(scratch, 0, dirfd,
+					  (const char *)(uintptr_t)args->b,
+					  TAWCROOT_PATH_NOFOLLOW,
+					  TAWCROOT_PATH_INTENT_READ, &t);
 	if (e) return e;
 
 	/* /proc magic links: exe is the guest's exec path, not
@@ -514,30 +504,19 @@ static long handle_readlinkat(const tawcroot_syscall_args *args,
 	 * view, like getcwd); root is already "/". `link_cls` also marks
 	 * another process's exe, which the equality substitution below must
 	 * leave alone. */
-	const char *cls = path;
-	char *composed = scratch->buf[1];
-	if (dirfd != AT_FDCWD && path[0] != '/' &&
-	    tawcroot_could_be_proc_relative(path) &&
-	    tawcroot_compose_fd_relative(dirfd, path, composed,
-					 TAWCROOT_PATH_SCRATCH_SIZE) > 0)
-		cls = composed;
-	int link_cls = tawcroot_proc_link_classify(cls);
+	int link_cls = tawcroot_proc_link_classify(
+		tawcroot_view_below(t.fd, t.path, "proc"));
 	if (link_cls == TAWCROOT_PROC_LINK_EXE_SELF &&
 	    tawcroot_guest_exe_path_len > 0)
 		return link_out(buf, size, tawcroot_guest_exe_path,
 				tawcroot_guest_exe_path_len);
 	if (link_cls == TAWCROOT_PROC_LINK_CWD) {
-		char *cwd = scratch->buf[1];
+		char *cwd = scratch->buf[2];
 		long cn = tawcroot_cwd_to_guest_abs(cwd,
 						    TAWCROOT_PATH_SCRATCH_SIZE);
 		return cn < 0 ? cn : link_out(buf, size, cwd, (size_t)cn);
 	}
 
-	struct fs_path t;
-	e = tawcroot_fs_translate_local(scratch, 0, dirfd,
-					TAWCROOT_PATH_NOFOLLOW,
-					TAWCROOT_PATH_INTENT_READ, &t);
-	if (e) return e;
 	/* "/" or a bind root is a directory: EINVAL, not the kernel's
 	 * ENOENT for "" (glibc realpath gives up on ENOENT). */
 	if (t.is_root) return TAWC_EINVAL;
@@ -609,15 +588,6 @@ static long handle_faccessat(const tawcroot_syscall_args *args, ucontext_t *uc)
 	if (args->nr == TAWC_SYS_faccessat2 && (int)args->d != 0)
 		return TAWC_ENOSYS;
 
-	const char *shm_name;
-	int kind = tawcroot_fs_classify_shm(scratch->buf[0], &shm_name);
-	if (kind == SHM_PEEK_NAME) return tawcroot_shm_access_name(shm_name);
-	if (kind == SHM_PEEK_DIR)  return tawcroot_shm_access_dir();
-	kind = tawcroot_fs_proc_shadow_classify_at(scratch, dirfd,
-						   scratch->buf[0]);
-	if (kind != TAWCROOT_PROC_SHADOW_NONE)
-		return tawcroot_proc_shadow_access(kind, mode);
-
 	/* W_OK declares write intent: the kernel's access(W_OK) on a
 	 * read-only fs is EROFS too. */
 	struct fs_path t;
@@ -626,6 +596,13 @@ static long handle_faccessat(const tawcroot_syscall_args *args, ucontext_t *uc)
 					? TAWCROOT_PATH_INTENT_WRITE
 					: TAWCROOT_PATH_INTENT_READ, &t);
 	if (e) return e;
+	const char *shm_name;
+	int kind = tawcroot_fs_classify_shm(&t, &shm_name);
+	if (kind == SHM_PEEK_NAME) return tawcroot_shm_access_name(shm_name);
+	if (kind == SHM_PEEK_DIR)  return tawcroot_shm_access_dir();
+	kind = tawcroot_fs_proc_shadow(&t);
+	if (kind != TAWCROOT_PROC_SHADOW_NONE)
+		return tawcroot_proc_shadow_access(kind, mode);
 	return TAWC_RAW(TAWC_SYS_faccessat, t.fd, (long)tawcroot_fs_arg(&t),
 			mode, 0, 0, 0);
 }
@@ -748,9 +725,16 @@ static long handle_fchmodat(const tawcroot_syscall_args *args, ucontext_t *uc)
 					  TAWCROOT_PATH_FOLLOW,
 					  TAWCROOT_PATH_INTENT_WRITE, &t);
 	if (e) return e;
-	return fake_root_swallow(TAWC_RAW(TAWC_SYS_fchmodat, t.fd,
-					  (long)tawcroot_fs_arg(&t), args->c,
-					  0, 0, 0));
+	const char *p = tawcroot_fs_arg(&t);
+	long rv = tawcroot_rescue_chmod(t.fd, p, (unsigned int)args->c);
+	struct stat st;
+	/* A denied lookup is the DAC rescue's; only a refusal to change a
+	 * mode we can see is swallowed. */
+	if (rv == TAWC_EACCES &&
+	    TAWC_RAW(TAWC_SYS_fstatat, t.fd, (long)p, (long)&st, 0, 0, 0) ==
+		    TAWC_EACCES)
+		return rv;
+	return fake_root_swallow(rv);
 }
 
 /* An RO-bind fd is EROFS before the swallow: root gets EROFS on a real
@@ -942,14 +926,17 @@ static long handle_statfs(const tawcroot_syscall_args *args, ucontext_t *uc)
 	void *out = (void *)(uintptr_t)args->b;
 	if (!out) return TAWC_EFAULT;
 	TAWCROOT_PATH_SCRATCH_AUTO(scratch);
-	long e = tawcroot_fs_fetch_path(scratch, 0,
-					(const char *)(uintptr_t)args->a);
+	struct fs_path t;
+	long e = tawcroot_fs_translate_at(scratch, 0, AT_FDCWD,
+					  (const char *)(uintptr_t)args->a,
+					  TAWCROOT_PATH_FOLLOW,
+					  TAWCROOT_PATH_INTENT_READ, &t);
 	if (e) return e;
 	struct tawc_statfs64 local;
 	/* /dev/shm is the memfd mount: its numbers come from a probe
 	 * memfd (Python's multiprocessing heap checks free space). */
 	const char *shm_name;
-	int kind = tawcroot_fs_classify_shm(scratch->buf[0], &shm_name);
+	int kind = tawcroot_fs_classify_shm(&t, &shm_name);
 	if (kind != SHM_PEEK_NONE) {
 		if (kind == SHM_PEEK_NAME) {
 			long a = tawcroot_shm_access_name(shm_name);
@@ -965,11 +952,7 @@ static long handle_statfs(const tawcroot_syscall_args *args, ucontext_t *uc)
 		long ce = tawc_copy_to_guest(out, &local, sizeof local);
 		return ce < 0 ? ce : 0;
 	}
-	struct fs_path t;
-	e = tawcroot_fs_translate_local(scratch, 0, AT_FDCWD,
-					TAWCROOT_PATH_FOLLOW,
-					TAWCROOT_PATH_INTENT_READ, &t);
-	if (!e) e = tawcroot_fs_proc_path(scratch, t.fd, tawcroot_fs_arg(&t));
+	e = tawcroot_fs_proc_path(scratch, t.fd, tawcroot_fs_arg(&t));
 	if (e) return e;
 	long rv = TAWC_RAW(TAWC_SYS_statfs, (long)scratch->buf[2],
 			   (long)&local, 0, 0, 0, 0);

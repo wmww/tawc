@@ -104,10 +104,12 @@ long tawcroot_path_join(char *dir, size_t cap, const char *rel)
 {
 	size_t len = tawc_strlen(dir);
 	while (len > 0 && dir[len - 1] == '/') len--;
-	for (const char *p; (p = skip_climb(rel)); rel = p)
+	int climbed = 0;
+	for (const char *p; (p = skip_climb(rel)); rel = p, climbed = 1)
 		len = parent_len(dir, len);
-	long e = 0;
-	if (len == 0 || *rel) e = tawc_str_append(dir, cap, &len, "/");
+	while (climbed && *rel == '/') rel++;
+	if (climbed && !*rel) rel = ".";
+	long e = tawc_str_append(dir, cap, &len, "/");
 	if (!e) e = tawc_str_append(dir, cap, &len, rel);
 	return e;
 }

@@ -48,7 +48,7 @@ long tawcroot_fs_proc_path(struct tawcroot_path_scratch *scratch, int fd,
 			   const char *suffix);
 
 /* Fetch the guest path once into scratch->buf[slot] for a handler that
- * classifies intercepts before translating. Returns 0 / -errno. */
+ * translates more than once or looks at the raw path. 0 / -errno. */
 long tawcroot_fs_fetch_path(struct tawcroot_path_scratch *scratch, int slot,
 			    const char *guest_path);
 
@@ -56,18 +56,16 @@ long tawcroot_fs_fetch_path(struct tawcroot_path_scratch *scratch, int slot,
  * non-empty, -EFAULT on an unreadable guest pointer. */
 long tawcroot_fs_path_is_empty(const char *gpath);
 
-/* Classify an already-fetched local path as a `/dev/shm` intercept.
- *   NONE — not shm (fall through to normal translation)
- *   NAME — `/dev/shm/<name>` (*name_out points into `local_path`)
- *   DIR  — `/dev/shm` directory itself */
+/* Does a translated path name something the /dev/shm emulation (shm.h)
+ * answers?
+ *   NONE — no
+ *   NAME — `/dev/shm/<name>` (*name_out points into `t->path`)
+ *   DIR  — `/dev/shm` itself */
 enum { SHM_PEEK_NONE = 0, SHM_PEEK_NAME = 1, SHM_PEEK_DIR = 2 };
-int tawcroot_fs_classify_shm(const char *local_path, const char **name_out);
+int tawcroot_fs_classify_shm(const struct fs_path *t, const char **name_out);
 
-/* /proc shadow classification of a fetched path, retrying through
- * fd-relative composition (uses scratch->buf[2]). Returns a
- * TAWCROOT_PROC_SHADOW_* kind. */
-int tawcroot_fs_proc_shadow_classify_at(struct tawcroot_path_scratch *scratch,
-					int dirfd, const char *path);
+/* The TAWCROOT_PROC_SHADOW_* kind a translated path names. */
+int tawcroot_fs_proc_shadow(const struct fs_path *t);
 
 /* 1 iff `fd`'s kernel-side path lies in an RO part of the view (the
  * fd metadata-write check). */
