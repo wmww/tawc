@@ -506,10 +506,11 @@ static long handle_readlinkat(const tawcroot_syscall_args *args,
 	 * leave alone. */
 	int link_cls = tawcroot_proc_link_classify(
 		tawcroot_view_below(t.fd, t.path, "proc"));
+	char *exe = scratch->buf[3];
+	size_t exe_len;
 	if (link_cls == TAWCROOT_PROC_LINK_EXE_SELF &&
-	    tawcroot_guest_exe_path_len > 0)
-		return link_out(buf, size, tawcroot_guest_exe_path,
-				tawcroot_guest_exe_path_len);
+	    (exe_len = tawcroot_view_guest_exe(exe, TAWCROOT_PATH_SCRATCH_SIZE)))
+		return link_out(buf, size, exe, exe_len);
 	if (link_cls == TAWCROOT_PROC_LINK_CWD) {
 		char *cwd = scratch->buf[2];
 		long cn = tawcroot_cwd_to_guest_abs(cwd,
@@ -551,13 +552,12 @@ static long handle_readlinkat(const tawcroot_syscall_args *args,
 	/* Anything resolving to libtawcroot.so itself (readlinkat(O_PATH
 	 * fd of /proc/self/exe, ""), /proc/self/fd/<n>) is our exe. */
 	if (link_cls != TAWCROOT_PROC_LINK_EXE_OTHER &&
-	    tawcroot_guest_exe_path_len > 0 &&
 	    tawcroot_self_host_path_len > 0 &&
 	    (size_t)n == tawcroot_self_host_path_len &&
 	    memcmp(lnk, tawcroot_self_host_path,
-		   tawcroot_self_host_path_len) == 0)
-		return link_out(buf, size, tawcroot_guest_exe_path,
-				tawcroot_guest_exe_path_len);
+		   tawcroot_self_host_path_len) == 0 &&
+	    (exe_len = tawcroot_view_guest_exe(exe, TAWCROOT_PATH_SCRATCH_SIZE)))
+		return link_out(buf, size, exe, exe_len);
 	/* /proc/<pid>/fd/<n> of an in-view fd names a host path:
 	 * reverse-translate (Bun's realpath). Sockets, pipes and memfds
 	 * pass verbatim. */

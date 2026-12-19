@@ -173,6 +173,10 @@ one.
   3–5 of the 128 slots while acquiring more, and acquire spins on
   exhaustion. Theoretical at realistic thread counts; build with
   `-DTAWCROOT_SCRATCH_DEBUG_SPIN_TRAP=<n>` to trap the spin.
+- **After a chroot that leaves the program outside the new root**,
+  `/proc/self/exe` still reads as its old path (like the kernel's), but
+  opening or exec'ing the link looks that path up in the new root, where
+  the kernel would reach the old file.
 - **`..` after a link that leaves the view is `-ENOENT`.** Links inside
   a bind name host paths; when one leads outside the view, its parent
   has no guest name (path-translation.md §"The walk").

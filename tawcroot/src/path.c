@@ -162,6 +162,8 @@ static struct {
 	char        host[sizeof tawcroot_rootfs_host_path];
 	struct tawcroot_bind binds[TAWCROOT_MAX_BINDS];
 	const void *memo;
+	size_t      exe_len;
+	char        exe[sizeof tawcroot_guest_exe_path];
 } g_view_bak;
 
 static void view_repair(void)
@@ -183,6 +185,9 @@ static void view_repair(void)
 			memcpy(tawcroot_binds, g_view_bak.binds,
 			       sizeof g_view_bak.binds);
 			tawcroot_path_memo_restore(g_view_bak.memo);
+			tawcroot_guest_exe_path_len = g_view_bak.exe_len;
+			memcpy(tawcroot_guest_exe_path, g_view_bak.exe,
+			       sizeof g_view_bak.exe);
 		}
 		__atomic_store_n(&g_view_seq, s + 3, __ATOMIC_SEQ_CST);
 	}
@@ -232,6 +237,8 @@ void tawcroot_view_write_begin(void)
 	g_view_bak.n_binds = tawcroot_n_binds;
 	memcpy(g_view_bak.binds, tawcroot_binds, sizeof g_view_bak.binds);
 	g_view_bak.memo = tawcroot_path_memo_current();
+	g_view_bak.exe_len = tawcroot_guest_exe_path_len;
+	memcpy(g_view_bak.exe, tawcroot_guest_exe_path, sizeof g_view_bak.exe);
 	__atomic_store_n(&g_view_backed, g_view_write_s + 1, __ATOMIC_RELEASE);
 }
 
@@ -369,6 +376,29 @@ long tawcroot_view_fd_host_path(int fd, char *out, size_t out_cap)
 		rv = view_fd_host_path_once(fd, out, out_cap);
 	} while (view_read_retry(s));
 	return rv;
+}
+
+size_t tawcroot_view_guest_exe(char *out, size_t cap)
+{
+	size_t n;
+	uint32_t s;
+	do {
+		s = view_read_begin();
+		n = tawcroot_guest_exe_path_len;
+		if (n >= cap) n = 0;
+		memcpy(out, tawcroot_guest_exe_path, n);
+	} while (view_read_retry(s));
+	out[n] = 0;
+	return n;
+}
+
+void tawcroot_guest_exe_reanchor(const char *new_root)
+{
+	char  *exe = tawcroot_guest_exe_path;
+	size_t n = new_root ? tawc_strlen(new_root) : 0;
+	if (n <= 1 || !tawc_starts_with(exe, new_root) || exe[n] != '/') return;
+	tawcroot_guest_exe_path_len -= n;
+	memmove(exe, exe + n, tawcroot_guest_exe_path_len + 1);
 }
 
 static const char *view_below_once(int fd, const char *suffix,

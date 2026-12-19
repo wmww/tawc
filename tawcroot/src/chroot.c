@@ -120,6 +120,7 @@ static long handle_chroot(const tawcroot_syscall_args *args, ucontext_t *uc)
 	int old_root = tawcroot_rootfs_fd;
 	tawcroot_path_binds_reanchor(tawcroot_binds, tawcroot_n_binds,
 				     gn < 0 ? NULL : guest);
+	tawcroot_guest_exe_reanchor(gn < 0 ? NULL : guest);
 	for (size_t i = 0; i < (size_t)hn; i++)
 		tawcroot_rootfs_host_path[i] = host[i];
 	tawcroot_rootfs_host_path[hn] = 0;

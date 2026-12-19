@@ -120,8 +120,7 @@ the existing single-download/verify/extract pipeline unchanged.
 - **cdimage.ubuntu.com is a single origin** and can be slow. Fine for the
   trust story (the signature makes the mirror untrusted anyway); if speed
   hurts, any ubuntu-base mirror can serve the tarball later without
-  touching verification — same reasoning as
-  `issues/void-bootstrap-uses-slow-repo-default-mirror.md`.
+  touching verification, as Void's does (`VoidSha256Resolver`).
 - **Suites/components param change touches Debian's config path.** Keep the
   Debian-emitted `tawc.sources` byte-identical before/after the refactor
   (assert in a unit test or by manual diff) so this plan can't regress the

@@ -1497,6 +1497,32 @@ test(hosted_chroot_rebuilds_memo_for_new_root)
 	th_teardown(&v);
 }
 
+/* The exe is named in the new root, or keeps its name outside it. */
+test(hosted_chroot_reanchors_exe_path)
+{
+	static const struct { const char *exe, *root, *want; } T[] = {
+		{ "/usr/lib/probe.so", "/usr",     "/lib/probe.so" },
+		{ "/usr/lib/probe.so", "/lib",     "/probe.so" },
+		{ "/usr/lib/probe.so", "/",        "/usr/lib/probe.so" },
+		{ "/etc/probe",        "/usr",     "/etc/probe" },
+		{ "/etc/probe",        "/etc/sub", "/etc/probe" },
+	};
+	for (size_t i = 0; i < sizeof T / sizeof T[0]; i++) {
+		th_view v;
+		th_setup(&v, "chroot-exe");
+		tawcroot_set_guest_exe_path(T[i].exe);
+		test_int_eq(th_sys(TAWC_SYS_chroot, T[i].root, 0, 0, 0, 0, 0),
+			    0);
+		char buf[64] = {0};
+		test_int_eq(th_sys(TAWC_SYS_readlinkat, AT_FDCWD,
+				   "/proc/self/exe", buf, sizeof buf - 1, 0, 0),
+			    (long)strlen(T[i].want));
+		test_str_eq(buf, T[i].want);
+		tawcroot_set_guest_exe_path(NULL);
+		th_teardown(&v);
+	}
+}
+
 test(hosted_chroot_reanchors_binds)
 {
 	th_view v;
@@ -1833,6 +1859,9 @@ static void *racing_forker(void *arg)
 					    .b = (long)"/etc/probe",
 					    .c = O_RDONLY };
 		long fd = tawcroot_dispatch_get(TAWC_SYS_openat)(&a, NULL);
+		/* With the exe named as before it. */
+		if (strcmp(tawcroot_guest_exe_path, "/usr/lib/probe.so"))
+			_exit(2);
 		/* And the child can chroot afterwards. */
 		long cr = sys_chroot("/usr");
 		_exit(fd >= 0 && cr == 0 ? 0 : 1);
@@ -1847,6 +1876,7 @@ test(hosted_chroot_fork_mid_swap_child_rolls_back)
 {
 	th_view v;
 	th_setup(&v, "chroot-fork");
+	tawcroot_set_guest_exe_path("/usr/lib/probe.so");
 	g_reader_go = 0;
 	g_paused = 0;
 	pthread_t t;
@@ -1858,6 +1888,8 @@ test(hosted_chroot_fork_mid_swap_child_rolls_back)
 	test_int_eq(pthread_join(t, NULL), 0);
 	test_true(WIFEXITED(g_fork_status));
 	test_int_eq(WEXITSTATUS(g_fork_status), 0);
+	test_str_eq(tawcroot_guest_exe_path, "/lib/probe.so");
+	tawcroot_set_guest_exe_path(NULL);
 	th_teardown(&v);
 }
 

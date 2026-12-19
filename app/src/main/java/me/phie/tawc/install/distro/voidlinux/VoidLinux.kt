@@ -14,7 +14,7 @@ import me.phie.tawc.install.distro.TarballBootstrap
  * Void Linux (glibc) — one base class, two singleton flavours
  * ([VoidLinuxX86_64], [VoidLinuxAarch64]). Bootstrap is the dated
  * `void-<arch>-ROOTFS-YYYYMMDD.tar.xz` published under
- * `repo-default.voidlinux.org/live/current/`. There's no stable "latest"
+ * `repo-fastly.voidlinux.org/live/current/`. There's no stable "latest"
  * symlink, so [resolveBootstrap] looks up the current entry from
  * `sha256sum.txt` at install time, after verifying that manifest's
  * minisign signature against a GitHub-published release key — see
@@ -33,7 +33,7 @@ internal sealed class VoidLinux(
     final override val defaultLabel: String = "Void"
 
     final override val bootstrap: TarballBootstrap = TarballBootstrap(
-        url = "https://repo-default.voidlinux.org/live/current/",
+        url = "https://repo-fastly.voidlinux.org/live/current/",
         format = BootstrapFormat.XZ,
         stripPrefix = null,
         verification = BootstrapVerification.ResolvedAtInstallTime,

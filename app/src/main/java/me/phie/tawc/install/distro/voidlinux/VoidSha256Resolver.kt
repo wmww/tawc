@@ -8,7 +8,7 @@ import java.net.URL
 
 /**
  * Resolve the latest Void Linux ROOTFS tarball for a given arch by
- * fetching `sha256sum.txt` from `repo-default.voidlinux.org/live/current/`,
+ * fetching `sha256sum.txt` from `repo-fastly.voidlinux.org/live/current/`,
  * **verifying its minisign signature**, and parsing out the matching line.
  *
  * Void publishes dated rootfs tarballs (`void-x86_64-ROOTFS-20250202.tar.xz`)
@@ -30,7 +30,7 @@ import java.net.URL
  */
 internal object VoidSha256Resolver {
 
-    private const val MIRROR = "https://repo-default.voidlinux.org/live/current"
+    private const val MIRROR = "https://repo-fastly.voidlinux.org/live/current"
 
     data class Resolved(val downloadUrl: String, val filename: String, val sha256Hex: String)
 

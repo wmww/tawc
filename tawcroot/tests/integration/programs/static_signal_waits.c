@@ -442,12 +442,17 @@ static int exec_fifo(void)
 /* ---- blocking connect ---- */
 
 /* A listener with backlog 0, its queue filled with nonblocking
- * connects (left open), at "sock" in the rootfs or an abstract name. */
+ * connects (left open), at "sock" in the rootfs or an abstract name.
+ * Those are shared machine-wide, so it carries our pid. */
 static long full_listener(struct sun_ *addr, long *alen, int abstract)
 {
 	long l = sys(__NR_socket, 1, 1, 0);
 	if (l < 0) return l;
-	const char *p = abstract ? "tawcroot-signal-waits" : rpath(1, "sock");
+	char name[] = "tawcroot-signal-waits-0000000000";
+	long pid = sys(__NR_getpid);
+	for (char *q = name + sizeof name - 2; pid; pid /= 10)
+		*q-- = (char)('0' + pid % 10);
+	const char *p = abstract ? name : rpath(1, "sock");
 	if (!abstract) unlink_path(p);
 	*alen = set_addr(addr, p, abstract);
 	long rv = sys(__NR_bind, l, addr, *alen);

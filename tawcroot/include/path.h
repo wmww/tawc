@@ -244,8 +244,8 @@ long tawcroot_open_in_view(const char *guest_path);
 /* /proc/self/exe synthesis. After our manual load the kernel's exe link
  * names libtawcroot, so the readlink handlers substitute the guest's
  * exe: $ORIGIN lookups, argv[0] checks and prefix discovery (Firefox,
- * glibc) need it. Set before the filter / loader jump; read-only from
- * the SIGSYS handler afterwards. */
+ * glibc) need it. Set before the filter / loader jump; afterwards part
+ * of the root view, which chroot re-anchors. */
 extern char   tawcroot_guest_exe_path[4096];
 extern size_t tawcroot_guest_exe_path_len;
 
@@ -256,6 +256,14 @@ void tawcroot_set_guest_exe_path(const char *path);
  * what the guest exec'd, stands in when that has no name in the view (a
  * memfd, an unlinked file, an emulated hardlink). */
 void tawcroot_set_guest_exe(int fd, const char *path);
+
+/* Copy it out in one consistent read; its length, 0 when there is none. */
+size_t tawcroot_view_guest_exe(char *out, size_t cap);
+
+/* For chroot's write section: name the exe in the new root (a guest path
+ * in the old view). One outside it keeps its old name, as the kernel
+ * reports it. */
+void tawcroot_guest_exe_reanchor(const char *new_root);
 
 /* libtawcroot's own host path, so a /proc/self/fd/<n> readlink landing
  * on it (glibc realpath("/proc/self/exe")) can be substituted too.

@@ -9,7 +9,7 @@ package me.phie.tawc.install.distro.voidlinux
  * source at
  * `srcpkgs/void-release-keys/files/void-release-<date>.pub` in
  * void-linux/void-packages on GitHub — a different origin from the
- * `repo-default.voidlinux.org` host that serves the manifest and the
+ * `repo-fastly.voidlinux.org` host that serves the manifest and the
  * tarball, which is exactly what makes verifying the signature worth
  * anything. See notes/installation.md "Bootstrap integrity".
  *

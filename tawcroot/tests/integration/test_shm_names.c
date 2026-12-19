@@ -5,7 +5,9 @@
 
 #include <cleat/test.h>
 
+#include <fcntl.h>
 #include <stdio.h>
+#include <sys/file.h>
 #include <unistd.h>
 
 #include "rootfs_helpers.h"
@@ -29,10 +31,27 @@ static bool build_rootfs(void)
 	return g_built;
 }
 
+/* The fixture's names are fixed and the host's /dev/shm is shared, so
+ * suites of other checkouts take turns, and whoever holds the lock may
+ * clear what a killed run left. */
 static int run_native(const char *c)
 {
+	static const char *const names[] = {
+		"tw-cross", "tw-l1", "tw-l2", "tw-l3", "sem.tw-tmp",
+		"sem.tw-final", "tw-ro", "tw-sh", "tw-st",
+	};
+	char p[64];
+	snprintf(p, sizeof p, "/tmp/tawcroot-native-shm-%d.lock", (int)getuid());
+	int lock = open(p, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+	if (lock < 0 || flock(lock, LOCK_EX) != 0) return -1;
+	for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
+		snprintf(p, sizeof p, "/dev/shm/%s", names[i]);
+		unlink(p);
+	}
 	const char *args[] = { c, TAWCROOT_STATIC_SHM_NAMES_BIN, NULL };
-	return rh_run(TAWCROOT_STATIC_SHM_NAMES_BIN, args);
+	int rv = rh_run(TAWCROOT_STATIC_SHM_NAMES_BIN, args);
+	close(lock);
+	return rv;
 }
 
 static int run_tawcroot(const char *c)

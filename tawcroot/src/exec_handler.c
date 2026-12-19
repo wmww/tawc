@@ -435,9 +435,10 @@ static long prepare(struct exec_scratch *s, const char *path,
 	 * busybox's standalone shell runs most applets this way.
 	 * Translation does it for other spellings; this one must work in a
 	 * view without /proc too. */
-	if (tawcroot_guest_exe_path_len > 0 && tawc_starts_with(path, "/proc/") &&
-	    tawcroot_proc_link_classify(path + 6) == TAWCROOT_PROC_LINK_EXE_SELF)
-		path = tawcroot_guest_exe_path;
+	if (tawc_starts_with(path, "/proc/") &&
+	    tawcroot_proc_link_classify(path + 6) == TAWCROOT_PROC_LINK_EXE_SELF &&
+	    tawcroot_view_guest_exe(s->path, sizeof s->path))
+		path = s->path;
 
 	/* (1) Like the kernel, lookup and permission errors win over
 	 * E2BIG. */

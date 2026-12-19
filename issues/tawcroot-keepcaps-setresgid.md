@@ -11,3 +11,12 @@ second (CAP_SETGID kept), tawcroot returns EPERM:
 (host and emulator, also on main). Modelling KEEPCAPS (keep the fake
 root's capability set across the uid change until it is dropped or an
 exec clears it) would fix it.
+
+Not a small fix: after the uid change the kernel keeps only the
+*permitted* set, and `setpriv` raises the effective one again with
+`capset` (strace, util-linux 2.42.4) before `setresgid`. `capget` and
+`capset` aren't modelled: they show the app's real, empty sets. Just
+honouring `setresgid` after KEEPCAPS isn't safe either: a daemon that
+keeps one capability and then checks that it can't get root back would
+find it can. It takes virtual permitted/effective sets in `identity.c`,
+ferried across exec, and a decision on what fake root's `capget` reports.

@@ -127,7 +127,7 @@ internal object VoidCommon {
     // alternative `repo-default.voidlinux.org` is a fixed CNAME chain
     // to a single Helsinki box (no geo-routing despite the name) and
     // gives ~163 KB/s outside Europe vs ~3 MB/s on Fastly. The bootstrap
-    // tarball mirror lives separately at `live/current/` (see
+    // tarball comes from the same host's `live/current/` (see
     // VoidSha256Resolver). The aarch64 binpkg tree is namespaced under
     // `current/aarch64/`; x86_64 sits at `current/` directly.
     private const val MIRROR_BASE = "https://repo-fastly.voidlinux.org/current"
