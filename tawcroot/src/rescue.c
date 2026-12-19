@@ -9,7 +9,8 @@
  * never fails that way, and exec releases first
  * (tawcroot_rescue_restore). A fork from a multi-threaded guest can
  * still copy a sibling's in-flight slot into the child; bounded, and
- * reclaimed on tid reuse.
+ * reclaimed on tid reuse. A rename's pins are copied with it and stay
+ * open in the child until it execs.
  */
 
 #include <stddef.h>
@@ -20,6 +21,7 @@
 #include "dispatch.h"
 #include "errno_neg.h"
 #include "identity.h"
+#include "io.h"
 #include "path.h"
 #include "raw_sys.h"
 #include "rescue.h"
@@ -50,11 +52,14 @@ struct rescue_route {
 };
 
 /* One widened inode, addressed the way we found it: a prefix of a
- * recorded route. `prefix_len` 0 means the route's base fd itself. */
+ * recorded route. `prefix_len` 0 means the route's base fd itself.
+ * A rename can move the inode, or a link its path runs through, so
+ * there an O_PATH fd (`pin`) holds it instead. */
 struct rescue_saved {
 	unsigned short route;
 	unsigned short prefix_len;
 	unsigned int   mode;        /* the mode bits to put back */
+	int            pin;         /* -1: by path */
 };
 
 struct rescue_slot {
@@ -152,18 +157,25 @@ void tawcroot_rescue_note(int base_fd, const char *path)
 	r->base_fd  = base_fd;
 }
 
-/* Syscalls whose kernel implementation touches the LEAF's own
- * permissions, as opposed to only needing search/write on its parent.
- * Everything else (unlink, mkdir, mknod, symlink, link, rename, the
- * stat family) gets parent widening only: widening their leaf is
- * wasted work, and for rename it would leak the wide mode to the
- * destination name, where the by-path restore no longer finds it.
- *
- * Never a reason to add x: CAP_DAC_OVERRIDE does not grant exec on a
- * file with no execute bit either, and faccessat(X_OK) must stay
- * honest. We only ever add u+rw to a regular leaf (directories get
- * u+rwx wherever they appear — a directory's x IS its search bit). */
-static int rescue_needs_leaf(long nr)
+/* What a syscall needs of the LEAF's own permissions. */
+enum rescue_leaf {
+	/* Nothing, only search/write on its parent (unlink, mkdir,
+	 * mknod, symlink, link, the stat family): widening it is wasted
+	 * work. */
+	RESCUE_LEAF_NONE,
+	/* Access to the inode itself. Never a reason to add x:
+	 * CAP_DAC_OVERRIDE does not grant exec on a file with no execute
+	 * bit either, and faccessat(X_OK) must stay honest. We only ever
+	 * add u+rw to a regular leaf (directories get u+rwx wherever they
+	 * appear — a directory's x IS its search bit). */
+	RESCUE_LEAF_ACCESS,
+	/* rename: a directory changing parents needs write on itself,
+	 * for its `..`; other leaves need nothing. Both operands move
+	 * under RENAME_EXCHANGE. Widened inodes are pinned. */
+	RESCUE_LEAF_MOVE,
+};
+
+static enum rescue_leaf rescue_needs_leaf(long nr)
 {
 	switch (nr) {
 	case TAWC_SYS_openat:
@@ -192,10 +204,32 @@ static int rescue_needs_leaf(long nr)
 	case TAWC_SYS_utimes:
 	case TAWC_SYS_futimesat:
 #endif
-		return 1;
+		return RESCUE_LEAF_ACCESS;
+	case TAWC_SYS_renameat:
+	case TAWC_SYS_renameat2:
+#if defined(__x86_64__)
+	case TAWC_SYS_rename:
+#endif
+		return RESCUE_LEAF_MOVE;
 	default:
-		return 0;
+		return RESCUE_LEAF_NONE;
 	}
+}
+
+/* chmod the inode `pin` holds, or without one (-1) `path` relative to
+ * `fd`. fchmod refuses O_PATH fds, and "." needs the directory's own
+ * search bit; the /proc link needs neither. */
+static long rescue_chmod(int pin, int fd, const char *path,
+			 unsigned int mode)
+{
+	char link[40];
+	if (pin >= 0) {
+		long n = tawc_proc_fd_path(link, sizeof link, pin, NULL);
+		if (n < 0) return n;
+		fd   = AT_FDCWD;
+		path = link;
+	}
+	return TAWC_RAW(TAWC_SYS_fchmodat, fd, (long)path, mode, 0, 0, 0);
 }
 
 /* Widen one inode reached as `path` relative to `fd`. Returns 1 when
@@ -208,42 +242,58 @@ static int rescue_needs_leaf(long nr)
  * AT_SYMLINK_NOFOLLOW. We stat NOFOLLOW and touch nothing that isn't a
  * directory or a regular file. */
 static int widen_one(struct rescue_slot *s, int ri, size_t prefix_len,
-		     int fd, const char *path, unsigned int uid, int is_leaf)
+		     int fd, const char *path, unsigned int uid,
+		     enum rescue_leaf leaf, int is_leaf)
 {
+	int pin = -1;
+	if (leaf == RESCUE_LEAF_MOVE) {
+		long p = tawc_openat(fd, path,
+				     O_PATH | O_NOFOLLOW | O_CLOEXEC, 0);
+		/* A moved leaf can't be restored by path. The rest falls
+		 * back to it (no free fd, or an unsearchable "."). */
+		if (p < 0 && is_leaf) return 0;
+		if (p >= 0) pin = (int)p;
+	}
+
 	struct stat st;
-	long sr = TAWC_RAW(TAWC_SYS_fstatat, fd, (long)path, (long)&st,
+	int found = 0;
+	long sr = pin >= 0
+		? TAWC_RAW(TAWC_SYS_fstat, pin, (long)&st, 0, 0, 0, 0)
+		: TAWC_RAW(TAWC_SYS_fstatat, fd, (long)path, (long)&st,
 			   AT_SYMLINK_NOFOLLOW, 0, 0);
-	if (sr < 0) return 0;
-	if ((unsigned int)st.st_uid != uid) return 0;
+	if (sr < 0 || (unsigned int)st.st_uid != uid) goto out;
+	found = 1;
 
 	unsigned int mode = st.st_mode & 07777u;
-	unsigned int want;
+	unsigned int want = mode;
 	if (S_ISDIR(st.st_mode))
-		want = mode | S_IRUSR | S_IWUSR | S_IXUSR;
-	else if (S_ISREG(st.st_mode) && is_leaf)
-		want = mode | S_IRUSR | S_IWUSR;
-	else
-		return 1;
-	if (want == mode) return 1;
+		want |= S_IRUSR | S_IWUSR | S_IXUSR;
+	else if (S_ISREG(st.st_mode) && is_leaf && leaf == RESCUE_LEAF_ACCESS)
+		want |= S_IRUSR | S_IWUSR;
+	if (want == mode) goto out;
 
-	if (s->n_saved >= RESCUE_MAX_SAVED) { s->overflow = 1; return 1; }
-	if (TAWC_RAW(TAWC_SYS_fchmodat, fd, (long)path, want, 0, 0, 0) < 0)
-		return 1;
-	s->saved[s->n_saved].route      = (unsigned short)ri;
-	s->saved[s->n_saved].prefix_len = (unsigned short)prefix_len;
-	s->saved[s->n_saved].mode       = mode;
-	s->n_saved++;
+	if (s->n_saved >= RESCUE_MAX_SAVED) { s->overflow = 1; goto out; }
+	if (rescue_chmod(pin, fd, path, want) < 0) goto out;
+	s->saved[s->n_saved++] = (struct rescue_saved){
+		.route      = (unsigned short)ri,
+		.prefix_len = (unsigned short)prefix_len,
+		.mode       = mode,
+		.pin        = pin,
+	};
 	return 1;
+out:
+	if (pin >= 0) tawc_close(pin);
+	return found;
 }
 
 /* Walk a recorded route: the base fd, then each path prefix. Returns 1
  * when any component is app-owned. */
 static int widen_route(struct rescue_slot *s, int ri, unsigned int uid,
-		       int want_leaf)
+		       enum rescue_leaf leaf)
 {
 	struct rescue_route *r = &s->routes[ri];
 	/* O_PATH base fds make fchmod EBADF; go through the dirfd. */
-	int found = widen_one(s, ri, 0, r->base_fd, ".", uid, 0);
+	int found = widen_one(s, ri, 0, r->base_fd, ".", uid, leaf, 0);
 
 	size_t i = 0;
 	while (i < r->len && !s->overflow) {
@@ -255,12 +305,12 @@ static int widen_route(struct rescue_slot *s, int ri, unsigned int uid,
 		size_t j = end;
 		while (j < r->len && r->path[j] == '/') j++;
 		int is_leaf = (j >= r->len);
-		if (is_leaf && !want_leaf) break;
+		if (is_leaf && leaf == RESCUE_LEAF_NONE) break;
 
 		char c = r->path[end];
 		r->path[end] = 0;
 		found |= widen_one(s, ri, end, r->base_fd, r->path, uid,
-				   is_leaf);
+				   leaf, is_leaf);
 		r->path[end] = c;
 	}
 	return found;
@@ -273,16 +323,15 @@ static void restore_slot(struct rescue_slot *s)
 	for (int k = s->n_saved - 1; k >= 0; k--) {
 		struct rescue_saved *sv = &s->saved[k];
 		struct rescue_route *r  = &s->routes[sv->route];
-		if (sv->prefix_len == 0) {
-			(void)TAWC_RAW(TAWC_SYS_fchmodat, r->base_fd,
-				       (long)".", sv->mode, 0, 0, 0);
-			continue;
-		}
+		const char *path = ".";
 		char c = r->path[sv->prefix_len];
-		r->path[sv->prefix_len] = 0;
-		(void)TAWC_RAW(TAWC_SYS_fchmodat, r->base_fd, (long)r->path,
-			       sv->mode, 0, 0, 0);
+		if (sv->prefix_len) {
+			r->path[sv->prefix_len] = 0;
+			path = r->path;
+		}
+		(void)rescue_chmod(sv->pin, r->base_fd, path, sv->mode);
 		r->path[sv->prefix_len] = c;
+		if (sv->pin >= 0) tawc_close(sv->pin);
 	}
 	s->n_saved = 0;
 }
@@ -305,7 +354,7 @@ void tawcroot_rescue_restore(void)
  * second attempt. `overflow` means a route didn't fit, or the widening
  * ran out of save slots partway — the route isn't fully open, so a
  * retry would be noise. The caller restores either way. */
-static int rescue_widen(struct rescue_slot *s, int want_leaf)
+static int rescue_widen(struct rescue_slot *s, enum rescue_leaf leaf)
 {
 	if (s->overflow || s->n_routes == 0) return 0;
 	long uid = tawc_getuid();
@@ -313,7 +362,7 @@ static int rescue_widen(struct rescue_slot *s, int want_leaf)
 
 	int found = 0;
 	for (int i = 0; i < s->n_routes; i++)
-		found |= widen_route(s, i, (unsigned int)uid, want_leaf);
+		found |= widen_route(s, i, (unsigned int)uid, leaf);
 	return found && !s->overflow;
 }
 
@@ -321,7 +370,7 @@ static int rescue_widen(struct rescue_slot *s, int want_leaf)
  * then widen and re-run while that makes progress. */
 static long rescue_run(tawcroot_handler_fn fn,
 		       const tawcroot_syscall_args *args, ucontext_t *uc,
-		       int want_leaf, long rv)
+		       enum rescue_leaf leaf, long rv)
 {
 	long tid = current_tid();
 	int idx = slot_claim(tid);
@@ -333,7 +382,7 @@ static long rescue_run(tawcroot_handler_fn fn,
 		/* An exec handler gives the slot up before it commits. */
 		if (!slot_owned(idx, tid)) return rv;
 		int before = s->n_saved;
-		if (!rescue_widen(s, want_leaf)) break;
+		if (!rescue_widen(s, leaf)) break;
 		/* Past the first round, only new widening is worth a run;
 		 * the first retries anyway (see rescue_widen). */
 		if (pass > 0 && s->n_saved == before) break;
@@ -363,7 +412,7 @@ long tawcroot_rescue_open_in_view(const char *guest_path)
 	/* Inside a rescue run already: that one drives the retries. */
 	if (!rescue_wanted(rv) || slot_find() >= 0) return rv;
 	tawcroot_syscall_args args = { .a = (long)(uintptr_t)guest_path };
-	return rescue_run(open_in_view_fn, &args, NULL, 1, rv);
+	return rescue_run(open_in_view_fn, &args, NULL, RESCUE_LEAF_ACCESS, rv);
 }
 
 /* The virtual euid is read only on the EACCES path: a guest that

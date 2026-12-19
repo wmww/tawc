@@ -303,6 +303,296 @@ dac_test(dac_unlink_emulated_hardlink_in_unwritable_dir)
 	th_teardown(&v);
 }
 
+/* --- rename ----------------------------------------------------------- */
+
+/* A directory moving to a new parent needs write on itself, for its
+ * `..`. rename(2)-shaped call through `nr`. */
+#define dac_rename(nr, o, n) dac_rename_impl(test_ctx, (nr), (o), (n))
+static long dac_rename_impl(TestCtx *test_ctx, long nr, const char *o,
+			    const char *n)
+{
+#if defined(__x86_64__)
+	if (nr == TAWC_SYS_rename) return th_sys(nr, o, n, 0, 0, 0, 0);
+#endif
+	return th_sys(nr, AT_FDCWD, o, AT_FDCWD, n, 0, 0);
+}
+
+static void make_dir(TestCtx *test_ctx, th_view *v, const char *guest,
+		     mode_t mode)
+{
+	test_true(rh_mkdir_p(hp(v, guest), 0755));
+	test_int_eq(chmod(hp(v, guest), mode), 0);
+}
+
+static void test_gone(TestCtx *test_ctx, th_view *v, const char *guest)
+{
+	struct stat st;
+	test_int_eq(lstat(hp(v, guest), &st), -1);
+	test_int_eq(errno, ENOENT);
+}
+
+dac_test(dac_rename_unwritable_dir)
+{
+	static const long nrs[] = {
+		TAWC_SYS_renameat, TAWC_SYS_renameat2,
+#if defined(__x86_64__)
+		TAWC_SYS_rename,
+#endif
+	};
+	static const mode_t modes[] = { 0555, 0500, 0 };
+	th_view v;
+	th_setup(&v, "dac-mv");
+	make_dir(test_ctx, &v, "/run/a", 0755);
+	make_dir(test_ctx, &v, "/run/b", 0755);
+
+	for (size_t i = 0; i < sizeof nrs / sizeof nrs[0]; i++)
+		for (size_t j = 0; j < sizeof modes / sizeof modes[0]; j++) {
+			make_dir(test_ctx, &v, "/run/a/out", modes[j]);
+			/* Same parent, then a new one. */
+			test_int_eq(dac_rename(nrs[i], "/run/a/out",
+					       "/run/a/o2"), 0);
+			test_int_eq((long)host_mode(test_ctx, &v, "/run/a/o2"),
+				    modes[j]);
+			test_int_eq(dac_rename(nrs[i], "/run/a/o2",
+					       "/run/b/out"), 0);
+			test_gone(test_ctx, &v, "/run/a/o2");
+			test_int_eq((long)host_mode(test_ctx, &v, "/run/b/out"),
+				    modes[j]);
+			test_int_eq(rmdir(hp(&v, "/run/b/out")), 0);
+		}
+	th_teardown(&v);
+}
+
+/* The parents are widened along with the moved directory. */
+dac_test(dac_rename_unwritable_dir_and_parents)
+{
+	th_view v;
+	th_setup(&v, "dac-mv-parents");
+	make_dir(test_ctx, &v, "/run/a/out", 0555);
+	make_dir(test_ctx, &v, "/run/a", 0555);
+	make_dir(test_ctx, &v, "/run/b", 0500);
+
+	test_int_eq(dac_rename(TAWC_SYS_renameat2, "/run/a/out",
+			       "/run/b/out"), 0);
+	test_gone(test_ctx, &v, "/run/a/out");
+	test_int_eq((long)host_mode(test_ctx, &v, "/run/b/out"), 0555);
+	test_int_eq((long)host_mode(test_ctx, &v, "/run/a"), 0555);
+	test_int_eq((long)host_mode(test_ctx, &v, "/run/b"), 0500);
+
+	test_int_eq(chmod(hp(&v, "/run/a"), 0755), 0);
+	test_int_eq(chmod(hp(&v, "/run/b"), 0755), 0);
+	th_teardown(&v);
+}
+
+/* Each mode goes where its directory went. */
+dac_test(dac_rename_exchange_unwritable_dirs)
+{
+	static const struct { mode_t o, n; } cases[] = {
+		{ 0755, 0555 }, { 0555, 0755 }, { 0555, 0500 },
+	};
+	th_view v;
+	th_setup(&v, "dac-mv-xchg");
+	for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+		make_dir(test_ctx, &v, "/run/a/x", cases[i].o);
+		make_dir(test_ctx, &v, "/run/b/x", cases[i].n);
+		test_int_eq(th_sys(TAWC_SYS_renameat2, AT_FDCWD, "/run/a/x",
+				   AT_FDCWD, "/run/b/x", RENAME_EXCHANGE, 0),
+			    0);
+		test_int_eq((long)host_mode(test_ctx, &v, "/run/a/x"),
+			    cases[i].n);
+		test_int_eq((long)host_mode(test_ctx, &v, "/run/b/x"),
+			    cases[i].o);
+	}
+	th_teardown(&v);
+}
+
+dac_test(dac_rename_replaces_empty_unwritable_dir)
+{
+	th_view v;
+	th_setup(&v, "dac-mv-replace");
+	make_dir(test_ctx, &v, "/run/a/out", 0755);
+	make_dir(test_ctx, &v, "/run/b/out", 0555);
+	test_int_eq(dac_rename(TAWC_SYS_renameat2, "/run/a/out",
+			       "/run/b/out"), 0);
+	test_int_eq((long)host_mode(test_ctx, &v, "/run/b/out"), 0755);
+
+	/* Both unwritable: the mode is the moved directory's. */
+	make_dir(test_ctx, &v, "/run/a/out", 0500);
+	test_int_eq(chmod(hp(&v, "/run/b/out"), 0555), 0);
+	test_int_eq(dac_rename(TAWC_SYS_renameat2, "/run/a/out",
+			       "/run/b/out"), 0);
+	test_int_eq((long)host_mode(test_ctx, &v, "/run/b/out"), 0500);
+	th_teardown(&v);
+}
+
+/* Widening gets the call past EACCES, to the kernel's real answer. */
+dac_test(dac_rename_failure_restores_both_dirs)
+{
+	th_view v;
+	th_setup(&v, "dac-mv-fail");
+	make_dir(test_ctx, &v, "/run/a/out", 0555);
+	make_dir(test_ctx, &v, "/run/b/out/full", 0755);
+	make_dir(test_ctx, &v, "/run/b/out", 0500);
+	test_int_eq(dac_rename(TAWC_SYS_renameat2, "/run/a/out",
+			       "/run/b/out"), -ENOTEMPTY);
+	test_int_eq((long)host_mode(test_ctx, &v, "/run/a/out"), 0555);
+	test_int_eq((long)host_mode(test_ctx, &v, "/run/b/out"), 0500);
+	test_int_eq(chmod(hp(&v, "/run/b/out"), 0755), 0);
+	th_teardown(&v);
+}
+
+dac_test(dac_rename_dropped_identity_gets_real_eacces)
+{
+	th_view v;
+	th_setup(&v, "dac-mv-dropped");
+	make_dir(test_ctx, &v, "/run/a/out", 0555);
+	make_dir(test_ctx, &v, "/run/b", 0755);
+
+	test_int_eq(th_sys(TAWC_SYS_setresuid, 994, 994, 994, 0, 0, 0), 0);
+	g_chmods = 0;
+	tawcroot_test_raw_hook = count_chmod_hook;
+	test_int_eq(dac_rename(TAWC_SYS_renameat2, "/run/a/out",
+			       "/run/b/out"), TAWC_EACCES);
+	tawcroot_test_raw_hook = NULL;
+	test_int_eq(g_chmods, 0);
+	tawcroot_identity_reset();
+	test_int_eq((long)host_mode(test_ctx, &v, "/run/a/out"), 0555);
+	th_teardown(&v);
+}
+
+/* Only directories have a `..`: a symlink's target and a file keep
+ * their modes throughout, so the parent's two chmods are the only
+ * ones. */
+dac_test(dac_rename_touches_no_other_leaf)
+{
+	th_view v;
+	th_setup(&v, "dac-mv-leaf");
+	make_dir(test_ctx, &v, "/run/target", 0555);
+	make_dir(test_ctx, &v, "/run/a", 0755);
+	make_dir(test_ctx, &v, "/run/b", 0755);
+	test_int_eq(symlink("../target", hp(&v, "/run/a/lnk")), 0);
+	test_true(rh_write_text(hp(&v, "/run/a/file"), "x\n"));
+	test_int_eq(chmod(hp(&v, "/run/a/file"), 0400), 0);
+	test_int_eq(chmod(hp(&v, "/run/a"), 0555), 0);
+
+	static const char *const ops[][2] = {
+		{ "/run/a/lnk", "/run/b/lnk" },
+		{ "/run/a/file", "/run/b/file" },
+	};
+	for (size_t i = 0; i < 2; i++) {
+		g_chmods = 0;
+		tawcroot_test_raw_hook = count_chmod_hook;
+		test_int_eq(dac_rename(TAWC_SYS_renameat2, ops[i][0],
+				       ops[i][1]), 0);
+		tawcroot_test_raw_hook = NULL;
+		test_int_eq(g_chmods, 2);
+	}
+	test_int_eq((long)host_mode(test_ctx, &v, "/run/target"), 0555);
+	test_int_eq((long)host_mode(test_ctx, &v, "/run/b/file"), 0400);
+	test_int_eq((long)host_mode(test_ctx, &v, "/run/a"), 0555);
+	test_int_eq(chmod(hp(&v, "/run/a"), 0755), 0);
+	th_teardown(&v);
+}
+
+/* Inside a bind the kernel follows links, so NEW's path can run through
+ * the very link being moved. Its parent still gets its mode back. */
+dac_test(dac_rename_moves_link_on_other_path)
+{
+	th_view v;
+	th_setup(&v, "dac-mv-link");
+	const char *src = th_add_bind(&v, "/mnt");
+	char d[4300], sub[4300], lnk[4300];
+	snprintf(d, sizeof d, "%s/d", src);
+	snprintf(sub, sizeof sub, "%s/d/sub", src);
+	snprintf(lnk, sizeof lnk, "%s/lnk", src);
+	test_int_eq(mkdir(d, 0755), 0);
+	test_int_eq(mkdir(sub, 0555), 0);
+	test_int_eq(symlink("d", lnk), 0);
+
+	test_int_eq(dac_rename(TAWC_SYS_renameat2, "/mnt/lnk",
+			       "/mnt/lnk/sub/moved"), 0);
+	struct stat st;
+	test_int_eq(lstat(lnk, &st), -1);
+	test_int_eq(stat(sub, &st), 0);
+	test_int_eq((long)(st.st_mode & 07777u), 0555);
+	test_int_eq(chmod(sub, 0755), 0);
+	th_teardown(&v);
+}
+
+/* Another thread swaps the operand for a symlink right before the
+ * widening chmod. */
+static char g_swap_name[4400], g_swap_aside[4400];
+static bool swap_on_chmod_hook(long nr, const long args[6], long *ret)
+{
+	(void)args;
+	(void)ret;
+	if (nr == TAWC_SYS_fchmodat && g_swap_name[0]) {
+		if (rename(g_swap_name, g_swap_aside) == 0)
+			(void)!symlink("../victim", g_swap_name);
+		g_swap_name[0] = 0;
+	}
+	return false;
+}
+
+dac_test(dac_rename_operand_swapped_mid_call)
+{
+	th_view v;
+	th_setup(&v, "dac-mv-swap");
+	make_dir(test_ctx, &v, "/run/a/out", 0555);
+	make_dir(test_ctx, &v, "/run/b", 0755);
+	make_dir(test_ctx, &v, "/run/victim", 0500);
+	snprintf(g_swap_name, sizeof g_swap_name, "%s", hp(&v, "/run/a/out"));
+	snprintf(g_swap_aside, sizeof g_swap_aside, "%s",
+		 hp(&v, "/run/a/aside"));
+
+	/* The rename moves the link now at the name; the victim is
+	 * untouched and the directory has its mode, wherever it is. */
+	tawcroot_test_raw_hook = swap_on_chmod_hook;
+	test_int_eq(dac_rename(TAWC_SYS_renameat2, "/run/a/out",
+			       "/run/b/out"), 0);
+	tawcroot_test_raw_hook = NULL;
+	test_int_eq(g_swap_name[0], 0);
+	struct stat st;
+	test_int_eq(lstat(hp(&v, "/run/b/out"), &st), 0);
+	test_true(S_ISLNK(st.st_mode));
+	test_int_eq((long)host_mode(test_ctx, &v, "/run/victim"), 0500);
+	test_int_eq((long)host_mode(test_ctx, &v, "/run/a/aside"), 0555);
+	th_teardown(&v);
+}
+
+/* No fd to hold a directory with: it isn't widened, since its mode
+ * could not follow it. Parents fall back to restore by path. */
+static bool no_pin_hook(long nr, const long args[6], long *ret)
+{
+	if (nr != TAWC_SYS_openat ||
+	    args[2] != (O_PATH | O_NOFOLLOW | O_CLOEXEC))
+		return false;
+	*ret = -EMFILE;
+	return true;
+}
+
+dac_test(dac_rename_without_free_fds)
+{
+	th_view v;
+	th_setup(&v, "dac-mv-emfile");
+	make_dir(test_ctx, &v, "/run/a/out", 0555);
+	make_dir(test_ctx, &v, "/run/a/plain", 0755);
+	make_dir(test_ctx, &v, "/run/a", 0555);
+	make_dir(test_ctx, &v, "/run/b", 0755);
+
+	tawcroot_test_raw_hook = no_pin_hook;
+	test_int_eq(dac_rename(TAWC_SYS_renameat2, "/run/a/out",
+			       "/run/b/out"), TAWC_EACCES);
+	test_int_eq(dac_rename(TAWC_SYS_renameat2, "/run/a/plain",
+			       "/run/b/plain"), 0);
+	tawcroot_test_raw_hook = NULL;
+	test_int_eq((long)host_mode(test_ctx, &v, "/run/a/out"), 0555);
+	test_int_eq((long)host_mode(test_ctx, &v, "/run/b/plain"), 0755);
+	test_int_eq((long)host_mode(test_ctx, &v, "/run/a"), 0555);
+	test_int_eq(chmod(hp(&v, "/run/a"), 0755), 0);
+	th_teardown(&v);
+}
+
 /* --- when the rescue must NOT fire ------------------------------------ */
 
 /* A guest that genuinely dropped privileges gets the real EACCES —
@@ -398,6 +688,16 @@ register_dynamic_tests
 	REG(dac_paths_through_unsearchable_dir);
 	REG(dac_unlinkat_symlink_leaves_target_mode);
 	REG(dac_unlink_emulated_hardlink_in_unwritable_dir);
+	REG(dac_rename_unwritable_dir);
+	REG(dac_rename_unwritable_dir_and_parents);
+	REG(dac_rename_exchange_unwritable_dirs);
+	REG(dac_rename_replaces_empty_unwritable_dir);
+	REG(dac_rename_failure_restores_both_dirs);
+	REG(dac_rename_dropped_identity_gets_real_eacces);
+	REG(dac_rename_touches_no_other_leaf);
+	REG(dac_rename_moves_link_on_other_path);
+	REG(dac_rename_operand_swapped_mid_call);
+	REG(dac_rename_without_free_fds);
 	REG(dac_dropped_identity_gets_real_eacces);
 	REG(dac_not_owned_route_is_not_rescued);
 #undef REG

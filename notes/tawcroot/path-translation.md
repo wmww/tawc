@@ -162,17 +162,25 @@ we do the same only on the error path (`src/rescue.c`):
   `u+rwx`; the leaf gets `u+rw` only when it is a regular file and the
   syscall touches the leaf's own permissions (`rescue_needs_leaf`: open,
   truncate, access, chdir, chroot, exec, utimensat, inotify_add_watch,
-  path xattrs). Nothing that isn't a directory or regular file is ever
-  touched (`fchmodat` has no NOFOLLOW, and emulated hardlink names are
-  symlinks). Never `+x` on a file: root can't exec a file with no x bit
-  either.
+  path xattrs). A rename widens its operands when they are directories:
+  one that changes parents needs write on itself, for its `..`. Nothing
+  that isn't a directory or regular file is ever touched (`fchmodat` has
+  no NOFOLLOW, and emulated hardlink names are symlinks). Never `+x` on a
+  file: root can't exec a file with no x bit either.
 - **Retry if any component was app-owned**, not only if something was
   widened (a concurrent rescuer may have widened it already). A denial
   we can't own (SELinux, a bind into `/dev` or `/sdcard`) keeps the
   original EACCES with no re-run.
 - **Restore** deepest first, whatever the result, so the guest keeps
   seeing the mode it set (`pacman -Qkk`, sudoers 0440, ssh StrictModes).
-  A crash in between leaves the wider mode; harmless.
+  A crash in between leaves the wider mode; harmless. Restore goes by
+  path, except in a rename, which can move a widened directory or (in a
+  bind) a link another's path runs through: there each inode is opened
+  `O_PATH|O_NOFOLLOW` first, and checked, widened and restored through
+  `/proc/self/fd/<n>`, so a name swapped mid-call can't redirect the
+  chmod. With no fd free, an operand isn't widened and the rest go by
+  path. Other calls don't hold fds, since an `open` in the re-run must
+  still return the lowest free number.
 - **Gated on virtual euid 0**, read only on the EACCES path.
 - **exec** never returns to the wrapper, so `exec_handler.c` calls
   `tawcroot_rescue_restore()` before its commit `execveat`. In the
@@ -189,15 +197,16 @@ Caps, all degrading to "no rescue" rather than a wrong answer: 16
 threads rescuing at once, two routes per run, 1024 bytes per route, 40
 widened inodes per call.
 
-Known limits: renaming a `u-w` directory across parents still fails
-(rename doesn't widen leaves); two processes rescuing the same
-directory can race into a spurious EACCES, and a restore can clobber a
-concurrent guest chmod of that inode (proot has the same races); root's
-exec of a file whose only x bits are group/other stays EACCES; a fork
-from a multi-threaded guest mid-rescue copies the sibling's claimed slot
-(bounded, reclaimed on tid reuse). Rejected alternative: clamping modes
-at chmod/mkdir time — it changes what the guest sees and doesn't fix
-modes already on disk.
+Known limits: two processes rescuing the same directory can race into a
+spurious EACCES, and a restore can clobber a concurrent guest chmod of
+that inode (proot has the same races); root's exec of a file whose only
+x bits are group/other stays EACCES; a fork from a multi-threaded guest
+mid-rescue copies the sibling's claimed slot (bounded, reclaimed on tid
+reuse) and a rename's fds (until exec); a guest thread closing fd
+numbers it doesn't own mid-rename can misdirect the restore. Rejected
+alternative: clamping
+modes at chmod/mkdir time — it changes what the guest sees and doesn't
+fix modes already on disk.
 
 ### Which syscalls need trapping
 
