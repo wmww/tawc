@@ -1,12 +1,14 @@
-/* tawcroot_path_translate against a real tmpdir rootfs: fold, bind
+/* tawcroot_path_translate against a real tmpdir rootfs: `..`, bind
  * routing, the well-known-symlink memo, the symlink resolver, trailing
  * slashes and the central RO check, as tables of
  * (path, mode, intent) → (err, base, suffix, ro). */
 
 #include <cleat/test.h>
 
+#include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "hosted.h"
@@ -116,7 +118,7 @@ test(translate_table)
 	static const struct row T[] = {
 		{ "/etc/probe",             F, R, 0, -1, "etc/probe", 0 },
 		{ "",                       F, R, TAWC_ENOENT, 0, 0, 0 },
-		{ "/foo/../../../etc/probe", F, R, 0, -1, "etc/probe", 0 },
+		{ "/usr/../../../etc/probe", F, R, 0, -1, "etc/probe", 0 },
 		/* Binds: exact, prefix, component boundary, longest. */
 		{ "/sys0",                  F, R, 0, 0, "", 0 },
 		{ "/sys0/lib/foo",          F, R, 0, 0, "lib/foo", 0 },
@@ -197,6 +199,166 @@ test(translate_table)
 	};
 	CHECK(OUT);
 
+	th_teardown(&v);
+}
+
+/* `..` pops what the path before it resolves to, not a name: gcc finds
+ * libstdc++ through lib/gcc/<t>/<v>/../../../../include, lib being a
+ * link to usr/lib. Final suffixes never hold a `..`. */
+test(translate_dotdot)
+{
+	th_view v;
+	th_setup(&v, "xlate-dotdot");      /* has lib -> usr/lib */
+	const char *src = th_add_bind(&v, "/b/mnt");   /* 0 */
+	char p[4300];
+	snprintf(p, sizeof p, "%s/d/sub", src);
+	test_true(rh_mkdir_p(p, 0755));
+	snprintf(p, sizeof p, "%s/deep", src);
+	test_int_eq(symlink("d/sub", p), 0);
+	snprintf(p, sizeof p, "%s/out", src);
+	test_int_eq(symlink("/usr", p), 0);
+	snprintf(p, sizeof p, "%s/abs", src);
+	char in[4300];
+	snprintf(in, sizeof in, "%s/d/sub", src);
+	test_int_eq(symlink(in, p), 0);
+	src = th_add_bind_ro(&v, "/b/mnt/d/ro"); /* 1 */
+	snprintf(p, sizeof p, "%s/in", src);
+	test_int_eq(mkdir(p, 0755), 0);
+	th_add_bind(&v, "/lib/under");     /* 2: dst below a link */
+
+	mkdirs(test_ctx, &v, "b/mnt");
+	mkdirs(test_ctx, &v, "x/y/z");
+	mkdirs(test_ctx, &v, "usr/lib/gcc/t/v");
+	mklink(test_ctx, &v, "y/z", "x/rel");
+	mklink(test_ctx, &v, "/x/y/z", "abs");
+	mklink(test_ctx, &v, "abs/../../rel/..", "viadots");
+	mklink(test_ctx, &v, "missing", "dangling");
+	mklink(test_ctx, &v, "etc/probe/.", "asdir");
+	mklink(test_ctx, &v, "../x/loop/..", "x/loop");
+	mklink(test_ctx, &v, "b/mnt/../../selfish", "selfish");
+
+	static const struct row T[] = {
+		{ "/lib/gcc/t/v/../../../../include", F, R, 0, -1, "usr/include", 0 },
+		{ "/lib/..",            F, R, 0, -1, "usr", 0 },
+		{ "/lib/..",            N, R, 0, -1, "usr", 0 },
+		{ "/lib/../",           N, R, 0, -1, "usr/", 0 },
+		{ "/x/rel/../f",        F, R, 0, -1, "x/y/f", 0 },
+		{ "/x/rel/../../f",     C, R, 0, -1, "x/f", 0 },
+		{ "/abs/../f",          D, R, 0, -1, "x/y/f", 0 },
+		/* `..` in a target resolves the same way. */
+		{ "/viadots/f",         F, R, 0, -1, "x/y/f", 0 },
+		/* So does the directory rule of a leaf target's "/.". */
+		{ "/asdir",             F, R, 0, -1, "etc/probe/", 0 },
+		{ "/asdir",             N, R, 0, -1, "asdir", 0 },
+		{ "/asdir/f",           F, R, TAWC_ENOTDIR, 0, 0, 0 },
+		/* Clamped at the root, however it is reached. */
+		{ "/abs/../../../../../etc/probe", F, R, 0, -1, "etc/probe", 0 },
+		{ "/..//.././x/./y/..", F, R, 0, -1, "x", 0 },
+		/* Only a directory has a `..`. */
+		{ "/missing/../x",      F, R, TAWC_ENOENT, 0, 0, 0 },
+		{ "/missing/..",        C, R, TAWC_ENOENT, 0, 0, 0 },
+		{ "/dangling/../x",     F, R, TAWC_ENOENT, 0, 0, 0 },
+		{ "/etc/probe/../probe", F, R, TAWC_ENOTDIR, 0, 0, 0 },
+		{ "/x/loop/../y",       F, R, TAWC_ELOOP, 0, 0, 0 },
+		{ "/selfish",           F, R, TAWC_ELOOP, 0, 0, 0 },
+		/* Binds: in, out of and back into them. */
+		{ "/x/../b/mnt/f",      F, R, 0, 0, "f", 0 },
+		{ "/b/mnt/..",          F, R, 0, -1, "b", 0 },
+		{ "/b/mnt/../../etc/probe", F, R, 0, -1, "etc/probe", 0 },
+		{ "/b/mnt/d/../f",      F, R, 0, 0, "f", 0 },
+		{ "/b/mnt/d/../f/",     N, R, 0, 0, "f/", 0 },
+		{ "/b/mnt/deep/../f",   F, R, 0, 0, "d/f", 0 },
+		{ "/b/mnt/abs/../f",    F, R, 0, 0, "d/f", 0 },
+		{ "/b/mnt/deep/../../../f", F, R, 0, -1, "b/f", 0 },
+		{ "/b/mnt/deep/../../../mnt/d/sub/../f", F, R, 0, 0, "d/f", 0 },
+		{ "/b/mnt/nope/../f",   F, R, TAWC_ENOENT, 0, 0, 0 },
+		{ "/b/mnt/probe.txt/../f", F, R, TAWC_ENOTDIR, 0, 0, 0 },
+		/* A bind's link out of the view: no guest name to climb to. */
+		{ "/b/mnt/out/../f",    F, R, TAWC_ENOENT, 0, 0, 0 },
+		/* The final route decides RO, not the one before `..`. */
+		{ "/b/mnt/deep/../ro/f", C, R, TAWC_EROFS, 0, 0, 0 },
+		{ "/b/mnt/d/ro/../f",   C, R, 0, 0, "d/f", 0 },
+		{ "/b/mnt/d/ro/../../../../etc/f", C, R, 0, -1, "etc/f", 0 },
+		{ "/b/mnt/d/ro/in/../../f", C, R, 0, 0, "d/f", 0 },
+		{ "/b/mnt/d/ro/in/../f", C, R, TAWC_EROFS, 0, 0, 0 },
+		{ "/lib/under/f",       F, R, 0, 2, "f", 0 },
+		{ "/x/../lib/under/f",  F, R, 0, 2, "f", 0 },
+		{ "/lib/under/../../f", F, R, 0, -1, "usr/f", 0 },
+	};
+	CHECK(T);
+
+	/* `..` still climbs out of a dirfd whose directory is gone. */
+	mkdirs(test_ctx, &v, "x/gone");
+	snprintf(p, sizeof p, "%s/x/gone", v.root);
+	int gone = open(p, O_PATH | O_DIRECTORY | O_CLOEXEC);
+	test_true(gone >= 0);
+	test_int_eq(rmdir(p), 0);
+	struct stat st, want;
+	test_int_eq(th_sys(TAWC_SYS_fstatat, gone, ".././/../etc/probe", &st,
+			   0, 0, 0), 0);
+	snprintf(p, sizeof p, "%s/etc/probe", v.root);
+	test_int_eq(stat(p, &want), 0);
+	test_true(st.st_ino == want.st_ino && st.st_dev == want.st_dev);
+	test_int_eq(close(gone), 0);
+
+	/* ... and of a deleted cwd, where nothing else resolves. */
+	mkdirs(test_ctx, &v, "x/gone");
+	snprintf(p, sizeof p, "%s/x/gone", v.root);
+	test_int_eq(chdir(p), 0);
+	test_int_eq(rmdir(p), 0);
+	static const struct row GONE[] = {
+		{ "..",         F, R, 0, -1, "x", 0 },
+		{ ".././/../etc/probe", F, R, 0, -1, "etc/probe", 0 },
+		{ "../rel/../f", F, R, 0, -1, "x/y/f", 0 },
+		{ "f",          F, R, TAWC_ENOENT, 0, 0, 0 },
+	};
+	CHECK(GONE);
+	test_int_eq(chdir("/"), 0);
+
+	th_teardown(&v);
+}
+
+/* No limit on depth below PATH_MAX, with and without `..`. */
+test(translate_deep_path)
+{
+	enum { DEPTH = 700 };
+	th_view v;
+	th_setup(&v, "xlate-deep");
+	char path[4096] = "", up[4096];
+	size_t n = 0;
+	for (int i = 0; i < DEPTH; i++) n += (size_t)sprintf(path + n, "/d");
+	mkdirs(test_ctx, &v, path + 1);
+	struct row T[] = {
+		{ path, F, R, 0, -1, path + 1, 0 },
+		{ up,   F, R, 0, -1, "etc/probe", 0 },
+	};
+	n = (size_t)sprintf(up, "%s", path);
+	for (int i = 0; i < DEPTH; i++) n += (size_t)sprintf(up + n, "/..");
+	sprintf(up + n, "/etc/probe");
+	CHECK(T);
+	th_teardown(&v);
+}
+
+/* A path too long once a /proc link is spliced in is an error, not the
+ * link's target without the rest. */
+test(translate_magic_link_overlong_join)
+{
+	th_view v;
+	th_setup(&v, "xlate-overlong");
+	test_int_eq(tawcroot_path_add_bind("/proc", "/proc", 0), 0);
+	test_int_eq(chdir(v.root), 0);
+	char path[4096] = "/proc/self/cwd/";
+	size_t n = strlen(path);
+	while (n < sizeof path - 1) {
+		path[n] = n % 200 ? 'x' : '/';
+		n++;
+	}
+	path[n] = 0;
+	const struct row T[] = {
+		{ path, F, R, TAWC_ENAMETOOLONG, 0, 0, 0 },
+	};
+	CHECK(T);
+	test_int_eq(chdir("/"), 0);
 	th_teardown(&v);
 }
 
@@ -292,6 +454,9 @@ test(translate_readlink_counts)
 		{ "/usr/lib/libfoo.so",    F, 5 },
 		/* "../d" keeps "a/" walked. */
 		{ "/a/b/c/leaf",           F, 5 },
+		/* One directory check per run of `..`, plus the names. */
+		{ "/a/b/../../etc/probe",  F, 5 },
+		{ "/lib/../lib/probe.so",  F, 5 },
 	};
 	tawcroot_test_raw_hook = count_readlink_hook;
 	for (size_t i = 0; i < sizeof T / sizeof T[0]; i++) {

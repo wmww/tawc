@@ -1284,6 +1284,74 @@ test(hosted_proc_magic_link_traversal_stays_in_view)
 	th_teardown(&v);
 }
 
+/* `..` right after a magic link climbs from what it names in the view;
+ * after anything without a guest name it fails, never reaching the
+ * host's parent. */
+test(hosted_proc_magic_link_dotdot)
+{
+	th_view v;
+	th_setup(&v, "proc-mldd");
+	test_int_eq(tawcroot_path_add_bind("/proc", "/proc", 0), 0);
+	test_int_eq(tawcroot_path_add_bind("/dev", "/dev", 0), 0);
+	test_int_eq(th_sys(TAWC_SYS_chdir, "/etc", 0, 0, 0, 0, 0), 0);
+	long gfd = th_sys(TAWC_SYS_openat, AT_FDCWD, "/etc/sub",
+			  O_RDONLY | O_DIRECTORY, 0, 0, 0);
+	test_true(gfd >= 0);
+	int hfd = open("/usr", O_PATH | O_DIRECTORY | O_CLOEXEC);
+	test_true(hfd >= 0);
+	int pp[2];
+	test_int_eq(pipe(pp), 0);
+
+	expect_root_dir(test_ctx, &v, "/proc/self/root/..");
+	expect_root_dir(test_ctx, &v, "/proc/self/root/../../.");
+	expect_root_dir(test_ctx, &v, "/proc/self/cwd/..");
+	expect_root_dir(test_ctx, &v, "/proc/self/cwd/sub/../../../");
+	expect_root_dir(test_ctx, &v, "/proc/self/fd/../../..");
+	expect_root_dir(test_ctx, &v, "/proc/self/../../proc/..");
+	expect_root_dir(test_ctx, &v, "/dev/..");
+	char p[128];
+	static const char *const up2[] = {
+		"/proc/self/fd/%ld/../..", "/proc/thread-self/fd/%ld/../..",
+		"/dev/fd/%ld/../..", "/proc/self/fd/../fd/%ld/../..",
+	};
+	for (size_t i = 0; i < sizeof up2 / sizeof up2[0]; i++) {
+		snprintf(p, sizeof p, up2[i], gfd);
+		expect_root_dir(test_ctx, &v, p);
+	}
+
+	struct stat st, proc;
+	test_int_eq(stat("/proc", &proc), 0);
+	test_int_eq(th_sys(TAWC_SYS_fstatat, AT_FDCWD, "/proc/self/..", &st,
+			   0, 0, 0), 0);
+	test_true(st.st_ino == proc.st_ino && st.st_dev == proc.st_dev);
+
+	const struct { const char *fmt; long fd, err; } T[] = {
+		{ "/proc/self/fd/%ld/..",     tawcroot_rootfs_fd, TAWC_ENOENT },
+		{ "/dev/fd/%ld/../x",         tawcroot_rootfs_fd, TAWC_ENOENT },
+		{ "/proc/self/fd/%ld/..",     hfd,                TAWC_ENOENT },
+		{ "/proc/self/fd/%ld/../etc", hfd,                TAWC_ENOENT },
+		{ "/proc/self/fd/%ld/..",     pp[0],              TAWC_ENOTDIR },
+		{ "/proc/self/fd/%ld/..",     99999,              TAWC_ENOENT },
+	};
+	for (size_t i = 0; i < sizeof T / sizeof T[0]; i++) {
+		snprintf(p, sizeof p, T[i].fmt, T[i].fd);
+		long rv = th_sys(TAWC_SYS_fstatat, AT_FDCWD, p, &st, 0, 0, 0);
+		if (rv != T[i].err) printf("    row %zu: %s\n", i, p);
+		test_int_eq(rv, T[i].err);
+	}
+	tawcroot_set_guest_exe_path("/etc/probe");
+	test_int_eq(th_sys(TAWC_SYS_fstatat, AT_FDCWD, "/proc/self/exe/..",
+			   &st, 0, 0, 0), TAWC_ENOTDIR);
+	tawcroot_set_guest_exe_path(NULL);
+
+	test_int_eq(close(pp[0]), 0);
+	test_int_eq(close(pp[1]), 0);
+	test_int_eq(close(hfd), 0);
+	test_int_eq(close((int)gfd), 0);
+	test_int_eq(chdir("/"), 0);
+	th_teardown(&v);
+}
+
 /* The per-thread fd dir lists the same table as /proc/self/fd and must
  * hide tawcroot's reserved fds the same way. */
 test(hosted_getdents64_hides_reserved_fds_in_task_fd_dir)

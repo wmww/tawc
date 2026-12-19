@@ -558,6 +558,17 @@ long tawcroot_open_in_view(const char *guest_path)
 	return tawc_openat(base, p, O_RDONLY | O_CLOEXEC, 0);
 }
 
+long tawcroot_deleted_cwd_to_guest_abs(char *out, size_t out_cap)
+{
+	TAWCROOT_PATH_SCRATCH_AUTO(scratch);
+	char *host = scratch->buf[0];
+	long n = tawc_readlinkat(AT_FDCWD, "/proc/self/cwd", host,
+				 TAWCROOT_PATH_SCRATCH_SIZE);
+	if (n < 0) return n;
+	if (n >= TAWCROOT_PATH_SCRATCH_SIZE) return TAWC_ENAMETOOLONG;
+	return tawcroot_host_path_to_guest_abs(host, (size_t)n, out, out_cap);
+}
+
 long tawcroot_cwd_to_guest_abs(char *out, size_t out_cap)
 {
 	if (tawcroot_rootfs_host_path_len == 0) return TAWC_ENOENT;
@@ -615,9 +626,9 @@ static int fd_is_proc_bind(int fd)
 }
 
 /* Kernel-side host target of the magic link suffix[0..ml) plus the
- * resolve-through remainder, into `tgt`. Returns its length, or 0 when
- * the link is unreadable. An overlong join judges the link alone. */
-static size_t magic_link_target(int base_fd, char *suffix, size_t ml,
+ * resolve-through remainder, into `tgt`. Returns its length, 0 when the
+ * link is unreadable, -ENAMETOOLONG. */
+static long magic_link_target(int base_fd, char *suffix, size_t ml,
 				char *tgt)
 {
 	char saved = suffix[ml];
@@ -629,14 +640,12 @@ static size_t magic_link_target(int base_fd, char *suffix, size_t ml,
 	size_t pos = (size_t)ln;
 	tgt[pos] = 0;
 	if (saved) {
-		size_t joined = tgt[pos - 1] == '/' ? pos - 1 : pos; /* root "/" */
-		if (tawc_str_append(tgt, TAWCROOT_PATH_SCRATCH_SIZE, &joined,
-				    suffix + ml) == 0)
-			pos = joined;
-		else
-			tgt[pos] = 0;
+		if (tgt[pos - 1] == '/') pos--;      /* root "/" */
+		long e = tawc_str_append(tgt, TAWCROOT_PATH_SCRATCH_SIZE, &pos,
+					 suffix + ml);
+		if (e) return e;
 	}
-	return pos;
+	return (long)pos;
 }
 
 /* A bind's links into /proc: host /dev's fd and std{in,out,err} are
@@ -703,13 +712,14 @@ static long check_magic_link(tawcroot_path_mode mode,
 
 	TAWCROOT_PATH_SCRATCH_AUTO(scratch);
 	char *tgt = scratch->buf[0];
-	size_t n = magic_link_target(base_fd, suffix, ml, tgt);
-	if (n == 0) return 0;
+	long n = magic_link_target(base_fd, suffix, ml, tgt);
+	if (n <= 0) return n;
 	if (contain && tgt[0] == '/' &&
-	    tawcroot_host_path_to_guest_abs(tgt, n, scratch->buf[1],
+	    tawcroot_host_path_to_guest_abs(tgt, (size_t)n, scratch->buf[1],
 					    TAWCROOT_PATH_SCRATCH_SIZE) < 0)
 		return TAWC_ENOENT;
-	if (ro && tawcroot_host_path_in_ro_bind(tgt, n)) return TAWC_EROFS;
+	if (ro && tawcroot_host_path_in_ro_bind(tgt, (size_t)n))
+		return TAWC_EROFS;
 	return 0;
 }
 
@@ -734,6 +744,98 @@ static long ro_refusal_errno(int base_fd, const char *suffix,
 	return TAWC_EROFS;
 }
 
+/* Links the kernel would resolve with no knowledge of the view are
+ * rewritten to guest paths and re-translated, so `..` and symlinks past
+ * them clamp at the view root:
+ *  - own root: /proc/self/root/X is /X to a chroot'd process;
+ *  - own exe: the guest binary, not libtawcroot.so;
+ *  - through any other /proc link (fd/<n>/x, cwd/x): its target plus
+ *    remainder, reverse-translated (out of view: CONTAIN is -ENOENT, an
+ *    own fd stays the kernel's);
+ *  - a bind's link into /proc (/dev/fd/<n>/x): its target.
+ * 1: the new guest path is in `rw`->buf[0]; 0: nothing to rewrite;
+ * -errno. A bare leaf /proc link is left to check_magic_link, with its
+ * length and kind in *ml and *kind. */
+static long rewrite_link(int base_fd, char *suffix, tawcroot_path_mode mode,
+			 struct tawcroot_path_scratch *rw, size_t *ml, int *kind)
+{
+	char *next = rw->buf[0];
+	char *tgt  = rw->buf[1];
+	size_t cut, hl;
+
+	if (!fd_is_proc_bind(base_fd)) {
+		cut = bind_proc_link_name(base_fd, suffix, mode);
+		if (cut == 0) return 0;
+		hl = bind_proc_link_target(base_fd, suffix, cut, tgt);
+		if (hl == 0) return 0;
+	} else {
+		*ml = tawcroot_proc_magic_link_classify(
+			suffix, mode == TAWCROOT_PATH_FOLLOW, kind);
+		cut = *ml;
+		switch (*kind) {
+		case TAWCROOT_PROC_MAGIC_NONE:
+			return 0;
+		case TAWCROOT_PROC_MAGIC_HIDDEN:
+			return TAWC_ENOENT;
+		case TAWCROOT_PROC_MAGIC_ROOT_OWN:
+			hl = 1;
+			tgt[0] = '/';
+			break;
+		case TAWCROOT_PROC_MAGIC_EXE_OWN:
+			hl = tawcroot_guest_exe_path_len;
+			if (hl == 0) return 0;
+			memcpy(tgt, tawcroot_guest_exe_path, hl);
+			break;
+		default:
+			if (!suffix[cut]) return 0;
+			long tn = magic_link_target(base_fd, suffix, cut, tgt);
+			if (tn < 0) return tn;
+			if (tn == 0 || tgt[0] != '/') return 0; /* the kernel's */
+			long gn = tawcroot_host_path_to_guest_abs(
+				tgt, (size_t)tn, next, TAWCROOT_PATH_SCRATCH_SIZE);
+			if (gn >= 0) return 1;
+			return gn == TAWC_ENOENT &&
+			       *kind != TAWCROOT_PROC_MAGIC_CONTAIN ? 0 : gn;
+		}
+	}
+	size_t pos = 0;
+	tgt[hl] = 0;
+	if (tawc_str_append(next, TAWCROOT_PATH_SCRATCH_SIZE, &pos, tgt) ||
+	    tawc_str_append(next, TAWCROOT_PATH_SCRATCH_SIZE, &pos, suffix + cut))
+		return TAWC_ENAMETOOLONG;
+	return 1;
+}
+
+/* `..` at suffix[dd] inside a bind. What precedes it may run through
+ * links only the kernel can resolve there (bind links name host paths),
+ * so let it: open that directory, name it in the view and climb from
+ * there. 1: the new guest path is in `rw`->buf[0]; -errno. A directory
+ * outside the view has no parent the guest can name: -ENOENT. */
+static long rewrite_bind_dotdot(int base_fd, char *suffix, long dd,
+				struct tawcroot_path_scratch *rw)
+{
+	char *next = rw->buf[0];
+	char *host = rw->buf[1];
+	/* "<dir>/.": the kernel's `..` needs `dir` searchable. */
+	suffix[dd + 1] = 0;
+	long fd = tawc_openat(base_fd, suffix,
+			      O_PATH | O_DIRECTORY | O_CLOEXEC, 0);
+	if (fd == TAWC_EACCES) tawcroot_rescue_note(base_fd, suffix);
+	suffix[dd + 1] = '.';
+	if (fd < 0) return fd;
+	long n = tawcroot_proc_fd_to_host_path((int)fd, host,
+					       TAWCROOT_PATH_SCRATCH_SIZE);
+	tawc_close((int)fd);
+	if (n >= 0)
+		n = tawcroot_host_path_to_guest_abs_via(
+			base_fd, host, (size_t)n, next,
+			TAWCROOT_PATH_SCRATCH_SIZE);
+	if (n >= 0)
+		n = tawcroot_path_join(next, TAWCROOT_PATH_SCRATCH_SIZE,
+				       suffix + dd);
+	return n < 0 ? n : 1;
+}
+
 static tawcroot_path_result translate_once(const char *guest_path,
 					   char *out_suffix, size_t out_cap,
 					   tawcroot_path_mode mode,
@@ -745,18 +847,9 @@ static tawcroot_path_result translate_once(const char *guest_path,
 		return r;
 	}
 
-	/* Links the kernel would resolve with no knowledge of the view are
-	 * rewritten to guest paths and re-translated, so `..` and symlinks
-	 * past them clamp at the view root:
-	 *  - own root: /proc/self/root/X is /X to a chroot'd process;
-	 *  - own exe: the guest binary, not libtawcroot.so;
-	 *  - through any other /proc link (fd/<n>/x, cwd/x): its target
-	 *    plus remainder, reverse-translated (out of view: CONTAIN is
-	 *    -ENOENT, an own fd stays the kernel's);
-	 *  - a bind's link into /proc (/dev/fd/<n>/x): its target.
-	 * Each pass strips one link; running out of hops must fail, never
-	 * fall through to the kernel. A bare leaf link is left to
-	 * check_magic_link. */
+	/* Each pass strips one link or one run of `..`; running out of
+	 * hops must fail, never fall through to the kernel. A final suffix
+	 * holds no `..`. */
 	struct tawcroot_path_scratch *rw = 0;
 	const char *path = guest_path;
 	size_t ml = 0;
@@ -765,69 +858,17 @@ static tawcroot_path_result translate_once(const char *guest_path,
 		r = tawcroot_path_walk(path, out_suffix, out_cap, mode, intent);
 		ml = 0;
 		kind = TAWCROOT_PROC_MAGIC_NONE;
-		if (r.err) break;
-		int proc = fd_is_proc_bind(r.base_fd);
-		if (proc) {
-			ml = tawcroot_proc_magic_link_classify(
-				out_suffix, mode == TAWCROOT_PATH_FOLLOW, &kind);
-			if (kind == TAWCROOT_PROC_MAGIC_HIDDEN) {
-				r.err = TAWC_ENOENT;
-				break;
-			}
-			if (kind == TAWCROOT_PROC_MAGIC_EXE_OWN &&
-			    tawcroot_guest_exe_path_len == 0)
-				break;
-			if (kind == TAWCROOT_PROC_MAGIC_NONE ||
-			    (!out_suffix[ml] &&
-			     kind != TAWCROOT_PROC_MAGIC_ROOT_OWN &&
-			     kind != TAWCROOT_PROC_MAGIC_EXE_OWN))
-				break;
-		}
-		size_t cut = ml;
-		if (!proc) {
-			cut = bind_proc_link_name(r.base_fd, out_suffix, mode);
-			if (cut == 0) break;
-		}
+		if (r.err || r.base_fd == tawcroot_rootfs_fd) break;
 		if (!rw) rw = tawcroot_path_scratch_acquire();
-		char *next = rw->buf[0];
-		char *tgt  = rw->buf[1];
-		if (proc && kind != TAWCROOT_PROC_MAGIC_ROOT_OWN &&
-		    kind != TAWCROOT_PROC_MAGIC_EXE_OWN) {
-			size_t n = magic_link_target(r.base_fd, out_suffix, ml,
-						     tgt);
-			if (n == 0 || tgt[0] != '/') break; /* the kernel's */
-			long gn = tawcroot_host_path_to_guest_abs(
-				tgt, n, next, TAWCROOT_PATH_SCRATCH_SIZE);
-			if (gn < 0) {
-				if (gn != TAWC_ENOENT ||
-				    kind == TAWCROOT_PROC_MAGIC_CONTAIN)
-					r.err = gn;
-				break;
-			}
-		} else {
-			size_t hl = 1;
-			if (kind == TAWCROOT_PROC_MAGIC_EXE_OWN) {
-				hl = tawcroot_guest_exe_path_len;
-				memcpy(tgt, tawcroot_guest_exe_path, hl);
-			} else if (proc) {
-				tgt[0] = '/';
-			} else {
-				hl = bind_proc_link_target(r.base_fd, out_suffix,
-							   cut, tgt);
-				if (hl == 0) break;
-			}
-			size_t pos = 0;
-			tgt[hl] = 0;
-			if (tawc_str_append(next, TAWCROOT_PATH_SCRATCH_SIZE, &pos,
-					    tgt) ||
-			    tawc_str_append(next, TAWCROOT_PATH_SCRATCH_SIZE, &pos,
-					    out_suffix + cut)) {
-				r.err = TAWC_ENAMETOOLONG;
-				break;
-			}
-		}
-		if (hop >= 8) { r.err = TAWC_ELOOP; break; }
-		path = next;
+		long dd = tawcroot_path_find_dotdot(out_suffix);
+		long n = rewrite_link(r.base_fd, out_suffix, mode, rw, &ml,
+				      &kind);
+		if (n == 0 && dd >= 0)
+			n = rewrite_bind_dotdot(r.base_fd, out_suffix, dd, rw);
+		if (n < 0) r.err = n;
+		if (n <= 0) break;
+		if (hop >= TAWC_SYMLOOP_MAX) { r.err = TAWC_ELOOP; break; }
+		path = rw->buf[0];
 	}
 	tawcroot_path_scratch_release(rw);
 

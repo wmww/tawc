@@ -94,7 +94,8 @@ typedef enum {
 } tawcroot_path_intent;
 
 /* Translate a guest path into `out_suffix[out_cap]` (NUL-terminated on
- * success). Absolute paths fold `.`/`..` clamped at the root; relative
+ * success) that holds no `..`: each one pops the directory the path
+ * before it resolves to, as in the kernel, clamped at the root. Relative
  * paths resolve through the kernel cwd (-ENOENT when it is out of
  * view). Rootfs symlinks are resolved in-view, binds route their
  * subtrees, /proc magic links are contained, and a write route into a
@@ -167,6 +168,12 @@ void tawcroot_path_memo_restore(const void *memo);
  * relative input, -ENAMETOOLONG on overflow. */
 long tawcroot_path_fold_absolute(const char *path, char *out, size_t out_cap);
 
+/* Append `rel` to `dir`, the absolute and canonical (symlink-free) path
+ * of a directory, in place. Leading `..` in `rel` pop `dir`'s own
+ * components, clamped at the root, so they work for a directory that
+ * has since been deleted. -ENAMETOOLONG on overflow. */
+long tawcroot_path_join(char *dir, size_t cap, const char *rel);
+
 /* Kernel-canonical host path of `fd` (its /proc/self/fd link, trailing
  * slashes stripped). Returns the length, -EINVAL when /proc gives no
  * absolute path, -ENAMETOOLONG. */
@@ -193,6 +200,10 @@ long tawcroot_host_path_to_guest_abs_via(int route_fd, const char *host,
 /* The same for an fd, and for the kernel cwd. */
 long tawcroot_fd_to_guest_abs(int fd, char *out, size_t out_cap);
 long tawcroot_cwd_to_guest_abs(char *out, size_t out_cap);
+
+/* Where the cwd was before it was deleted (its name carries /proc's
+ * " (deleted)" tag): only good for climbing out with `..`. */
+long tawcroot_deleted_cwd_to_guest_abs(char *out, size_t out_cap);
 
 /* Where `fd` lies when its host path is too long for /proc (the
  * ENAMETOOLONG of tawcroot_fd_to_guest_abs): the owner of its nearest

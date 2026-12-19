@@ -46,6 +46,30 @@ test(fold_table)
 						sizeof small), TAWC_ENAMETOOLONG);
 }
 
+/* Only leading `..` pop the (canonical) directory. */
+test(join_table)
+{
+	static const struct { const char *dir, *rel, *out; } T[] = {
+		{ "/a/b",  "c",            "/a/b/c" },
+		{ "/a/b",  "..",           "/a" },
+		{ "/a/b",  "../",          "/a//" },
+		{ "/a/b",  ".//.././../c", "//c" },
+		{ "/a/b",  "../../../..",  "/" },
+		{ "/a/b",  "c/../d",       "/a/b/c/../d" },
+		{ "/a/b",  "..c",          "/a/b/..c" },
+		{ "/",     "c",            "/c" },
+	};
+	for (size_t i = 0; i < sizeof T / sizeof T[0]; i++) {
+		char buf[64];
+		strcpy(buf, T[i].dir);
+		test_int_eq(tawcroot_path_join(buf, sizeof buf, T[i].rel), 0);
+		test_str_eq(buf, T[i].out);
+	}
+	char small[8] = "/aaaa";
+	test_int_eq(tawcroot_path_join(small, sizeof small, "bbbb"),
+		    TAWC_ENAMETOOLONG);
+}
+
 /* ----- chroot bind re-anchoring (tawcroot_path_binds_reanchor) ----- */
 
 test(reanchor_table)

@@ -1,4 +1,4 @@
-/* One translation pass (path_walk.c) and its symlink walk.
+/* One translation pass (path_walk.c) and its path helpers.
  *
  * tawcroot never chroots, so the kernel would resolve an in-rootfs
  * symlink's absolute target (`/etc/x -> /etc/passwd`) against the HOST
@@ -15,28 +15,19 @@
 
 #include "path.h"
 
-/* Resolve symlinks in `suf` (rootfs-relative, no leading '/') in place,
- * readlinking against `root_fd`. Parents are always followed; the leaf
- * only in FOLLOW mode.
- *
- * Reaching an active bind dst stops the walk with success: the caller
- * routes the rest into the bind, and the rootfs's shadowed entries
- * under the mount point play no part. A missing component also stops
- * the walk with success (the syscall reports the kernel's own error).
- * Any other readlink error is returned; on -EACCES `suf` is cut to the
- * prefix whose lookup was denied. -ELOOP past SYMLOOP_MAX (40) links,
- * -ENAMETOOLONG when a splice overflows `cap`.
- *
- * Hardlink emulation (linkstore.h): a `tawcroot:link:<token>` target
- * that is not a symlink object stops the walk with `suf` rewritten to
- * `<token><remainder>` and *token_hit set; the caller rebases it on the
- * store's link/ dirfd. */
-long tawcroot_path_resolve_symlinks(int root_fd, char *suf, size_t cap,
-				    tawcroot_path_mode mode, int *token_hit);
+#define TAWC_SYMLOOP_MAX 40   /* the kernel's MAXSYMLINKS */
+
+/* Offset of the first `..` component of `path`, or -1. */
+long tawcroot_path_find_dotdot(const char *path);
 
 /* Translate against the current view globals, without the /proc
  * magic-link policy, containment and rescue recording that
- * tawcroot_path_translate adds. `guest_path` must be non-NULL. */
+ * tawcroot_path_translate adds. `guest_path` must be non-NULL.
+ *
+ * A result routed into a bind may still hold `..` (never first): what
+ * precedes it may be a link only the kernel can resolve there. That
+ * route is not final, and skipped the RO check; the caller resolves the
+ * `..` and walks again. */
 tawcroot_path_result tawcroot_path_walk(const char *guest_path,
 				       char *out_suffix, size_t out_cap,
 				       tawcroot_path_mode mode,

@@ -842,7 +842,7 @@ static void case_proc(void)
  * binds, rebuild memos. */
 static void case_chroot(void)
 {
-	expect("chroot(/foo/../..) -> 0 (identity)", G(TAWC_SYS_chroot, "/foo/../.."), 0);
+	expect("chroot(/etc/../..) -> 0 (identity)", G(TAWC_SYS_chroot, "/etc/../.."), 0);
 	expect_content("/etc/probe still reads", "/etc/probe", "hello-from-rootfs");
 	expect_content("/lib memo rebuilt", "/lib/probe.so", "libprobe-data");
 

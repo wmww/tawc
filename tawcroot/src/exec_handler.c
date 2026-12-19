@@ -757,13 +757,7 @@ static long exec_path(struct exec_scratch *s, int dirfd,
 		return 0;
 	}
 	if (rn < 0) return rn;
-	size_t len = (size_t)rn;
-	long ar = 0;
-	if (len == 0) return TAWC_EINVAL;
-	if (s->resolved[len - 1] != '/')
-		ar = tawc_str_append(s->resolved, sizeof s->resolved, &len, "/");
-	if (!ar) ar = tawc_str_append(s->resolved, sizeof s->resolved, &len,
-	                              s->path);
+	long ar = tawcroot_path_join(s->resolved, sizeof s->resolved, s->path);
 	if (ar < 0) return ar;
 	*out = s->resolved;
 	return 0;

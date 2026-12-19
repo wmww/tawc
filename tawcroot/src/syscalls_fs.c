@@ -164,15 +164,8 @@ long tawcroot_fs_translate_local(struct tawcroot_path_scratch *scratch,
 		long al = tawcroot_fd_to_guest_abs(dirfd, abs,
 						   TAWCROOT_PATH_SCRATCH_SIZE);
 		if (al >= 0) {
-			size_t pos = (size_t)al;
-			long je = 0;
-			if (abs[pos - 1] != '/')
-				je = tawc_str_append(abs,
-						     TAWCROOT_PATH_SCRATCH_SIZE,
-						     &pos, "/");
-			if (!je) je = tawc_str_append(abs,
-						      TAWCROOT_PATH_SCRATCH_SIZE,
-						      &pos, path_buf);
+			long je = tawcroot_path_join(
+				abs, TAWCROOT_PATH_SCRATCH_SIZE, path_buf);
 			return je ? je : translate_abs(abs, mode, intent, out);
 		}
 		/* Only a dirfd outside the view (or closed: ENOENT) or a

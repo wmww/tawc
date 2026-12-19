@@ -165,7 +165,8 @@ What has worked for several agents editing tawcroot at once:
   repo. `deps/` checkouts are gitignored, so a fresh worktree has none:
   `ln -s <main checkout>/deps/cleat <worktree>/deps/cleat` avoids a
   network clone and satisfies `dep_ensure`'s pin check.
-- `tawcroot/test.sh` is safe to run concurrently across worktrees: the
+- `tawcroot/test.sh` is safe to run concurrently across worktrees (except
+  the native shm tests: issues/dev/tawcroot-native-shm-tests-collide.md): the
   build dir is per checkout, the scratch dir is
   `/tmp/tawcroot-test-<hash of checkout path>`, and a per-checkout lock
   serialises runs within one. `--device` runs serialise per device

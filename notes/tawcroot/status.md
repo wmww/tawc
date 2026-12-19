@@ -177,14 +177,9 @@ one.
   3–5 of the 128 slots while acquiring more, and acquire spins on
   exhaustion. Theoretical at realistic thread counts; build with
   `-DTAWCROOT_SCRATCH_DEBUG_SPIN_TRAP=<n>` to trap the spin.
-- **`..` after a symlink component resolves lexically.** The fold
-  collapses `..` before the walk can see that the preceding component is
-  a symlink, so `/a/sym/../x` (sym → /b/c) hits `/a/x` where the kernel
-  hits `/b/x`. Structural: post-fold suffixes contain no `..`, which is
-  what makes escape containment auditable. Kernel-faithful `..` would
-  need the walk to handle it with containment re-checked per step.
-- **Deep paths cap at 256 components** (`-ENAMETOOLONG` from the fold);
-  the kernel accepts ~2040 in 4096 bytes.
+- **`..` after a link that leaves the view is `-ENOENT`.** Links inside
+  a bind name host paths; when one leads outside the view, its parent
+  has no guest name (path-translation.md §"The walk").
 - **`/proc` magic links are contained.** Resolving *through* `root`,
   `cwd`, or another process's `fd`/`map_files` to a target outside the
   view is `-ENOENT` where the kernel would hand over the host inode, and

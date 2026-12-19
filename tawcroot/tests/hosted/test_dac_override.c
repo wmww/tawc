@@ -212,6 +212,17 @@ dac_test(dac_paths_through_unsearchable_dir)
 			   AT_SYMLINK_NOFOLLOW, 0, 0), 0);
 	test_int_eq(th_sys(TAWC_SYS_mkdirat, AT_FDCWD, "/run/d/e/made",
 			   0755, 0, 0, 0), 0);
+	/* `..` is a lookup in the directory too, in the rootfs or a bind. */
+	test_int_eq(th_sys(TAWC_SYS_fstatat, AT_FDCWD, "/run/d/../d/f", &st,
+			   0, 0, 0), 0);
+	const char *src = th_add_bind(&v, "/mnt");
+	char bd[4300];
+	snprintf(bd, sizeof bd, "%s/d", src);
+	test_int_eq(mkdir(bd, 0600), 0);
+	test_int_eq(th_sys(TAWC_SYS_fstatat, AT_FDCWD, "/mnt/d/../probe.txt",
+			   &st, 0, 0, 0), 0);
+	test_int_eq(stat(bd, &st), 0);
+	test_int_eq((long)(st.st_mode & 07777u), 0600);
 	test_int_eq((long)host_mode(test_ctx, &v, "/run/d"), 0600);
 
 	test_int_eq(chmod(hp(&v, "/run/d"), 0755), 0);

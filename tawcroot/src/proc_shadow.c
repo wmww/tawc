@@ -303,9 +303,10 @@ static int shadow_classify_rel(const char *p)
 }
 
 /* The one classifier behind all four surfaces. `//`, `.` and `..`
- * spellings are folded lexically, as the translator would, so
- * /proc/./stat can't reach the denied inode; a trailing '/' or '/.'
- * asks for a directory and never matches a shadowed file. */
+ * spellings are folded, so /proc/./stat can't reach the denied inode;
+ * a trailing '/' or '/.' asks for a directory and never matches a
+ * shadowed file. The fold is lexical, so `..` after a magic link
+ * (/proc/self/cwd/../maps) can match wrongly. */
 int tawcroot_proc_shadow_classify(const char *path)
 {
 	if (!tawc_starts_with(path, "/proc/"))

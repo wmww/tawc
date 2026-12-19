@@ -742,6 +742,57 @@ ls_test(linkstore_hardlink_of_symlink_relative_target)
 	test_int_eq((long)st.st_nlink, 2);
 }
 
+/* `..` and the trailing-slash rule through emulated names. The long
+ * first lookup leaves the scratch buffers dirty, so a target that is not
+ * NUL-terminated shows. */
+ls_test(linkstore_dotdot_and_dir_marker_through_tokens)
+{
+	test_int_eq(th_sys(TAWC_SYS_mkdirat, AT_FDCWD, "/run/d",
+			   0755, 0, 0, 0), 0);
+	test_int_eq(th_sys(TAWC_SYS_mkdirat, AT_FDCWD, "/run/d/sub",
+			   0755, 0, 0, 0), 0);
+	write_file(test_ctx, "/run/d/t", "in-d\n");
+	test_int_eq(th_sys(TAWC_SYS_symlinkat, "/run/d/sub",
+			   AT_FDCWD, "/run/ds", 0, 0, 0), 0);
+	make_pair(test_ctx, "/run/ds", "/run/ds2");
+	test_int_eq(th_sys(TAWC_SYS_symlinkat, "d/t",
+			   AT_FDCWD, "/run/fs", 0, 0, 0), 0);
+	make_pair(test_ctx, "/run/fs", "/run/fs2");
+	test_int_eq(th_sys(TAWC_SYS_symlinkat, "d/t/",
+			   AT_FDCWD, "/run/fm", 0, 0, 0), 0);
+	make_pair(test_ctx, "/run/fm", "/run/fm2");
+
+	char longt[1024];
+	memset(longt, '/', sizeof longt - 1);
+	longt[sizeof longt - 1] = 0;
+	memcpy(longt, "/run", 4);
+	test_int_eq(th_sys(TAWC_SYS_symlinkat, longt, AT_FDCWD, "/run/long",
+			   0, 0, 0), 0);
+	make_pair(test_ctx, "/run/long", "/run/long2");
+
+	struct stat st;
+	for (int dirty = 0; dirty < 2; dirty++) {
+		if (dirty)
+			test_int_eq(th_sys(TAWC_SYS_fstatat, AT_FDCWD,
+					   "/run/long2", &st, 0, 0, 0), 0);
+		check_content(test_ctx, "/run/fs2", "in-d\n");
+	}
+	check_content(test_ctx, "/run/ds2/../t", "in-d\n");
+	/* The marker in the object's own target asks for a directory. */
+	test_int_eq(th_sys(TAWC_SYS_fstatat, AT_FDCWD, "/run/fm2", &st,
+			   0, 0, 0), TAWC_ENOTDIR);
+
+	/* A file's name has no `..`, existing or not behind it. */
+	write_file(test_ctx, "/run/f", "x\n");
+	make_pair(test_ctx, "/run/f", "/run/f2");
+	test_int_eq(th_sys(TAWC_SYS_fstatat, AT_FDCWD, "/run/f2/../f2", &st,
+			   0, 0, 0), TAWC_ENOTDIR);
+	test_int_eq(th_sys(TAWC_SYS_fstatat, AT_FDCWD, "/run/f2/..", &st,
+			   0, 0, 0), TAWC_ENOTDIR);
+	test_int_eq(th_sys(TAWC_SYS_fstatat, AT_FDCWD, "/run/f2/x/../..", &st,
+			   0, 0, 0), TAWC_ENOTDIR);
+}
+
 ls_test(linkstore_nofollow_and_opath_opens_hit_object)
 {
 	write_file(test_ctx, "/run/f", "nf-data\n");

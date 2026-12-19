@@ -59,10 +59,9 @@ reserved (`include/fdtab.h`) so the guest can't close or reuse them.
   `fstatat(fd, "", AT_EMPTY_PATH)` with a non-NULL `""` stats the fd,
   not the cwd).
 
-**The walk** (`tawcroot_path_walk`): lexical fold (`.` dropped, `..`
-clamped at the root, slash runs collapsed) → bind routing → rootfs
-symlink walk → final bind routing → the read-only check (§"Read-only
-binds").
+**The walk** (`tawcroot_path_walk`): normalize (`.`, slash runs and
+leading `..` dropped) → rootfs symlink walk, with bind routing up front
+and after every rewrite → the read-only check (§"Read-only binds").
 
 - **Binds route first** by longest dst at a component boundary
   (`system` never takes `system_ext`). A path routed into a bind is
@@ -73,7 +72,7 @@ binds").
   chroots and the kernel would resolve `/etc/x → /etc/passwd` against
   the host root. `tawcroot_path_resolve_symlinks` readlinks each prefix
   left to right, splices targets (absolute ones rooted at the guest
-  `/`), re-folds, and resumes after the longest already-walked prefix,
+  `/`), and resumes after the already-walked prefix,
   so a leaf chain `libfoo.so → libfoo.so.1 → ...` re-probes only the new
   leaf. Bounded at 40 links (`-ELOOP`). It stops with success at a bind
   dst (the rootfs's entries under a mount point are shadowed), at a
@@ -81,6 +80,19 @@ binds").
   emulated-hardlink token, which rebases the route on the link store
   (link-emulation.md). `-EACCES` truncates the suffix to the denied
   prefix for the DAC rescue.
+- **`..` pops what the path before it resolves to**, as in the kernel:
+  gcc finds libstdc++ through `lib/gcc/<t>/<v>/../../../../include` with
+  `lib → usr/lib`. It stays in the path until the walk gets there, and
+  then removes a walked, symlink-free component, clamped at the root. A
+  readlink of `<dir>/.` first checks that `dir` is a searchable
+  directory (so `missing/../x` is `-ENOENT`); a run of `..` needs one
+  check. `..` out of a bind's root goes to the parent of its dst.
+  Inside a bind only the kernel can follow what precedes `..`, so
+  `rewrite_bind_dotdot` opens it `O_PATH`, names it in the view through
+  `/proc`, pops, and walks again. Containment: a final suffix never
+  holds a `..`. Leading `..` relative to the cwd or a dirfd pop its
+  canonical path directly (`tawcroot_path_join`), so they also work from
+  a deleted cwd or dirfd.
 - **No `openat2(RESOLVE_IN_ROOT)` shortcut.** Re-rooting at `base_fd`
   breaks cross-bind absolute symlinks (a bind's `/apex/...` target got
   re-rooted at the bind src, breaking libhybris's bionic load), so the
@@ -101,11 +113,11 @@ the host syscall and its flags.
 Two-path calls (linkat, renameat2) translate each operand with its own
 mode. **Trailing slash:** the kernel treats a trailing `/` or `/.` as
 "follow the leaf, require a directory", even under NOFOLLOW, while the
-PARENT modes keep the leaf verbatim. The fold erases those bytes, so
-the walk detects them on the raw string, upgrades NOFOLLOW to FOLLOW,
-and re-appends one `/` so the kernel applies the directory rule with
-its own errnos. A trailing `..` folds away, like every `..` (status.md
-§"Accepted syscall-fidelity divergences").
+PARENT modes keep the leaf verbatim. Normalizing erases those bytes, so
+the walk detects them on the raw string (and on a followed leaf's
+target), upgrades NOFOLLOW to FOLLOW, and re-appends one `/` so the
+kernel applies the directory rule with its own errnos. A trailing `..`
+needs no marker: it always resolves to a directory.
 
 **The root itself.** An empty suffix means `base_fd` itself (guest `/`
 or a bind dst). Handlers issue `"."` (`tawcroot_fs_arg`), so the kernel

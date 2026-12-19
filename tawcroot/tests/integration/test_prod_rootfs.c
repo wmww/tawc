@@ -289,6 +289,29 @@ test(prod_rootfs_dotdot_clamps_at_root)
 	rh_rmrf(FAKE_ROOTFS);
 }
 
+/* exec and the interpreter lookup resolve `..` after a link too. */
+test(prod_rootfs_exec_dotdot_after_symlink)
+{
+	rh_rmrf(FAKE_ROOTFS);
+	test_true(build_rootfs());
+	test_true(rh_mkdir_p(FAKE_ROOTFS "/opt/pkg/libexec", 0755));
+	test_int_eq(symlink("opt/pkg/libexec", FAKE_ROOTFS "/lx"), 0);
+	test_int_eq(symlink("/bin/static_exit42", FAKE_ROOTFS "/opt/pkg/prog"), 0);
+	const char *args[] = {
+		"-r", FAKE_ROOTFS, "--", "/lx/../prog", NULL
+	};
+	test_int_eq(rh_run(TAWCROOT_PROD_BIN, args), 42);
+
+	test_true(rh_write_text(FAKE_ROOTFS "/opt/pkg/script",
+				"#!/lx/../prog\n"));
+	test_int_eq(chmod(FAKE_ROOTFS "/opt/pkg/script", 0755), 0);
+	const char *script[] = {
+		"-r", FAKE_ROOTFS, "--", "/lx/../script", NULL
+	};
+	test_int_eq(rh_run(TAWCROOT_PROD_BIN, script), 42);
+	rh_rmrf(FAKE_ROOTFS);
+}
+
 /* Cross-bind absolute symlink: a symlink that lives in bind A whose
  * absolute target is a real host path must follow through to that
  * host file. This is the Pixel-10-Pro-Fold libhybris regression:
