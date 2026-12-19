@@ -1353,7 +1353,8 @@ test(hosted_proc_magic_link_dotdot)
 	long gfd = th_sys(TAWC_SYS_openat, AT_FDCWD, "/etc/sub",
 			  O_RDONLY | O_DIRECTORY, 0, 0, 0);
 	test_true(gfd >= 0);
-	int hfd = open("/usr", O_PATH | O_DIRECTORY | O_CLOEXEC);
+	/* Out of view, on any host; its `..` has an etc too. */
+	int hfd = open("/sys", O_PATH | O_DIRECTORY | O_CLOEXEC);
 	test_true(hfd >= 0);
 	int pp[2];
 	test_int_eq(pipe(pp), 0);
