@@ -390,22 +390,27 @@ class CustomImportTest {
         val root = tmp.newFolder("rfs")
         File(root, "etc").mkdirs()
         Files.createSymbolicLink(File(root, "etc/resolv.conf").toPath(), File("../run/systemd/stub").toPath())
-        DistroImporter.setupCustom(root, alpineFacts.copy(hasBash = true), {}, NioFsOps)
+        DistroImporter.setupCustom(root, alpineFacts.copy(hasBash = true), "pixel-alpine", {}, NioFsOps)
         assertEquals("nameserver 8.8.8.8\n", File(root, "etc/resolv.conf").readText())
         assertFalse(Files.isSymbolicLink(File(root, "etc/resolv.conf").toPath()))
         assertEquals(1023, NioFsOps.lstat(File(root, "tmp").path).perm)
         assertEquals(448, NioFsOps.lstat(File(root, "root").path).perm)
         assertEquals(ShellDefaults.BASHRC_STUB, File(root, "root/.bashrc").readText())
 
+        val hosts = "127.0.0.1 localhost\n::1 localhost\n127.0.1.1 pixel-alpine\n"
+        assertEquals("pixel-alpine\n", File(root, "etc/hostname").readText())
+        assertEquals(hosts, File(root, "etc/hosts").readText())
+
         // Idempotent, and leaves a working resolv.conf / user files alone.
         File(root, "etc/resolv.conf").writeText("nameserver 1.1.1.1\n")
         File(root, "root/.bashrc").writeText("mine\n")
-        DistroImporter.setupCustom(root, alpineFacts.copy(hasBash = true), {}, NioFsOps)
+        DistroImporter.setupCustom(root, alpineFacts.copy(hasBash = true), "pixel-alpine", {}, NioFsOps)
         assertEquals("nameserver 1.1.1.1\n", File(root, "etc/resolv.conf").readText())
         assertEquals("mine\n", File(root, "root/.bashrc").readText())
+        assertEquals(hosts, File(root, "etc/hosts").readText())
 
         val noBash = tmp.newFolder("rfs2")
-        DistroImporter.setupCustom(noBash, alpineFacts, {}, NioFsOps)
+        DistroImporter.setupCustom(noBash, alpineFacts, "pixel-alpine", {}, NioFsOps)
         assertFalse(File(noBash, "root/.bashrc").exists())
         assertTrue(File(noBash, "etc/resolv.conf").isFile)
     }

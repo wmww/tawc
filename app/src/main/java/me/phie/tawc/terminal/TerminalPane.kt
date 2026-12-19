@@ -345,7 +345,7 @@ internal class TerminalPane(
     }
 
     // A prompt can set the title twice in a row (a distro
-    // PROMPT_COMMAND's `root@localhost:~`, then ShellDefaults' `~`),
+    // PROMPT_COMMAND's `root@<hostname>:~`, then ShellDefaults' `~`),
     // and the two may land in separate output chunks; relabelling on
     // each would flash the long one. Settle first.
     override fun onTitleChanged(changedSession: TerminalSession) {

@@ -84,7 +84,10 @@ internal object TawcInstaller {
      *      (`COPY`) or symlink (`LINK`) `src` to `dest` inside the
      *      rootfs. Existing files at `dest` are unlinked first so we
      *      don't follow a leftover symlink and write through it.
-     *   4. Persist the new manifest + stamp via [InstallationStore.save].
+     *   4. Write the default `/etc/hostname` unless it has been already
+     *      ([Installation.hostnameSet]): fresh installs, and once for
+     *      installs older than the feature.
+     *   5. Persist the new manifest + stamp via [InstallationStore.save].
      *
      * Throws [IOException] on filesystem errors (caller wraps as a
      * stage failure during install; logs and skips the rootfs during
@@ -158,8 +161,13 @@ internal object TawcInstaller {
             applyToRootfs(rootfs, entry)
         }
 
-        // 4. Persist. We re-load inside [InstallationStore.update]'s
-        //    per-id lock and write only the two fields we own onto the
+        // 4. Hostname. Cosmetic, so a failure is only logged; the flag
+        //    stays unset and the next refresh retries.
+        val hostnameSet = installation.hostnameSet ||
+            writeHostname(context, installation, rootfs, log)
+
+        // 5. Persist. We re-load inside [InstallationStore.update]'s
+        //    per-id lock and write only the fields we own onto the
         //    *current* record — not the `installation` snapshot loaded at
         //    the top, which is minutes stale after the file copies above.
         //    A user toggling ando / editing binds in that window would
@@ -172,7 +180,11 @@ internal object TawcInstaller {
         //    the slot was uninstalled under us — the wipe already took
         //    the rootfs, so there's nothing to record.
         val saved = store.update(id) { current ->
-            current.copy(tawcStamp = currentStamp, tawcInstalls = newManifest)
+            current.copy(
+                tawcStamp = currentStamp,
+                tawcInstalls = newManifest,
+                hostnameSet = current.hostnameSet || hostnameSet,
+            )
         }
         if (saved == null) {
             log("tawc-installer: $id metadata gone mid-refresh — skipping save")
@@ -212,6 +224,22 @@ internal object TawcInstaller {
     }
 
     // --- internals ---------------------------------------------------
+
+    private fun writeHostname(
+        context: Context,
+        installation: Installation,
+        rootfs: File,
+        log: (String) -> Unit,
+    ): Boolean = try {
+        val hostname = GuestHostname.default(context, installation.id)
+        val r = InstallationMethod.forKey(context, installation.method)
+            ?.runOutside(GuestHostname.configureScript(rootfs.path, hostname), log)
+        log("tawc-installer: hostname $hostname" + if (r?.ok == true) "" else " not written (exit ${r?.exitCode})")
+        r?.ok == true
+    } catch (e: IOException) {
+        log("tawc-installer: hostname not written: $e")
+        false
+    }
 
     /**
      * Delete one manifest entry's `dest` from the rootfs. Robust to:

@@ -156,6 +156,7 @@ static const struct { const char *path; int kind; } shadow_paths[] = {
 	{ "/proc/sys/kernel/shmmax",         TAWCROOT_PROC_SHADOW_SHMMAX },
 	{ "/proc/sys/kernel/shmall",         TAWCROOT_PROC_SHADOW_SHMALL },
 	{ "/proc/sys/kernel/shmmni",         TAWCROOT_PROC_SHADOW_SHMMNI },
+	{ "/proc/sys/kernel/hostname",       TAWCROOT_PROC_SHADOW_HOSTNAME },
 };
 #define N_SHADOW_PATHS ((int)(sizeof shadow_paths / sizeof shadow_paths[0]))
 

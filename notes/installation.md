@@ -327,6 +327,12 @@ replaces them and rejoins at stage 5.
 5. **CONFIGURING** — writes the same files the legacy create scripts do, then
    strips the bootstrap of trees the chroot has no use for:
    - `/etc/resolv.conf` (8.8.8.8)
+   - `/etc/hostname`: `<device name>-<install id>`, e.g. `oneplus-9-arch`
+     (`GuestHostname`), plus a `127.0.1.1` line in `/etc/hosts`. Written
+     once by `TawcInstaller.installInto`, then the user's: metadata
+     `hostnameSet` records it, and installs from before the flag get
+     theirs (overwriting the file) on the next app upgrade. Only tawcroot applies it (uts.c); proot and
+     chroot keep Android's `localhost`.
    - `/etc/pacman.conf` (`DisableSandbox`, `#CheckSpace`, `IgnorePkg = linux …`,
      plus a `tawc-no-extract` block of `NoExtract` patterns — see *Slimming policy*
      below; **upstream `SigLevel` is left intact** — see *Bootstrap integrity* below)
@@ -670,7 +676,8 @@ GPU warning.
 
 **Setup** (`DistroImporter.setupCustom`, custom only, idempotent; a
 stand-in for `Distro.configure`): `/etc/resolv.conf` if missing or a
-dangling symlink (`docker export` of a systemd image), `/tmp` (01777),
+dangling symlink (`docker export` of a systemd image), `/etc/hostname`
+and its `/etc/hosts` line if missing or empty, `/tmp` (01777),
 `/root` (0700), the `ShellDefaults` stubs only if bash exists and they
 don't, a log line if `/etc/passwd` has no root. Nothing
 package-manager specific.

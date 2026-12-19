@@ -206,12 +206,12 @@ the vendored emulator, surfaced via `TerminalSession.getTitle()` /
 `onTitleChanged`), and apps that set their own title (vim, htop, ssh)
 show through while running. TAWC's shipped shell defaults
 (`ShellDefaults`) set a cwd-only title (user@host carries no info —
-always root@localhost) by embedding the escape in PS1, which is
+always root@ the same host) by embedding the escape in PS1, which is
 emitted after any distro PROMPT_COMMAND title each prompt, so it wins
 by default yet stays user-overridable like the rest of the defaults
 file. On rootfses without the defaults (pre-ShellDefaults installs,
 or sourcing opted out) the label is whatever the distro sets: Arch's
-`/etc/bash.bashrc` PROMPT_COMMAND gives `root@localhost:~` (needs
+`/etc/bash.bashrc` PROMPT_COMMAND gives `root@<hostname>:~` (needs
 `USER`, which `RootfsEnv` sets — login(1) never runs to set it),
 Debian-root sets nothing (its escape lives only in
 `/etc/skel/.bashrc`). A title of exactly `~` (the cwd default at
@@ -224,7 +224,7 @@ no ×, same selection styling). With no terminal tabs it is just
 `[≡] <distro> [⋮]` on the window background; with tabs it is a fixed
 dark palette (whichever tab is selected) matching the black terminal. The selected tab has a faint fill and a 2 dp accent
 strip along its top. Title changes are applied after 150 ms of quiet:
-Arch's `PROMPT_COMMAND` title (`root@localhost:~`) and ShellDefaults'
+Arch's `PROMPT_COMMAND` title (`root@<hostname>:~`) and ShellDefaults'
 `~` can arrive in separate output chunks, and relabelling on each
 flashed the long one on every new tab.
 

@@ -18,6 +18,7 @@
 #include "sysnr.h"
 #include "tawc_string.h"
 #include "tawc_uapi.h"
+#include "uts.h"
 
 /* 1 iff `n` is our TGID or one of our TIDs (the `Tgid:` line of
  * /proc/<n>/status). Our TGID costs no syscall; not cached otherwise. */
@@ -247,6 +248,7 @@ int tawcroot_proc_shadow_classify(const char *p)
 		{ "sys/kernel/shmmax",      TAWCROOT_PROC_SHADOW_SHMMAX },
 		{ "sys/kernel/shmall",      TAWCROOT_PROC_SHADOW_SHMALL },
 		{ "sys/kernel/shmmni",      TAWCROOT_PROC_SHADOW_SHMMNI },
+		{ "sys/kernel/hostname",    TAWCROOT_PROC_SHADOW_HOSTNAME },
 	};
 	for (size_t i = 0; i < sizeof files / sizeof files[0]; i++)
 		if (tawc_streq(p, files[i].name)) return files[i].kind;
@@ -723,6 +725,17 @@ static long open_ipc_limit_shadow(int kind)
 	return memfd_from_bytes("tawcroot-ipc-limit", buf, pos);
 }
 
+/* /proc/sys/kernel/hostname: what uname(2) reports. */
+static long open_hostname_shadow(void)
+{
+	char buf[TAWC_UTS_FIELD + 1];
+	long e = tawcroot_hostname_get(buf);
+	if (e) return e;
+	size_t n = strlen(buf);
+	buf[n++] = '\n';
+	return memfd_from_bytes("tawcroot-hostname", buf, n);
+}
+
 long tawcroot_proc_shadow_open(int kind)
 {
 	switch (kind) {
@@ -754,6 +767,8 @@ long tawcroot_proc_shadow_open(int kind)
 		return open_proc_uptime_shadow();
 	case TAWCROOT_PROC_SHADOW_LOADAVG:
 		return open_proc_loadavg_shadow();
+	case TAWCROOT_PROC_SHADOW_HOSTNAME:
+		return open_hostname_shadow();
 	default:
 		return TAWC_EINVAL;
 	}

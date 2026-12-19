@@ -108,6 +108,11 @@ one.
   `sockaddr_nl` and reports one from `getsockname()`. Consumers see zero
   devices and no hotplug events — truthful for an app uid. Covered by
   `test_prodenv_uevent_socket_stub` and a hosted test.
+- **The hostname is `/etc/hostname`** (uts.c). Android's kernel name is
+  always `localhost`, so `uname(2)` and `/proc/sys/kernel/hostname`
+  substitute the file's, read on every call (edits apply at once; a
+  guest chroot sees its own). Missing or invalid: the kernel's name.
+  `sethostname` stays denied; edit the file.
 - **NETLINK_ROUTE is emulated where Android denies it** (rtnl_emu.c).
   Apps get EACCES for rtnetlink `bind()` and `RTM_GETLINK`, which broke
   `getifaddrs()`/`if_nameindex()`, Go's `net.Interfaces`, Chromium and
@@ -238,7 +243,7 @@ profiled win.
   LibreOffice's `oosplash` only stats `/proc/version`). Shadowed today:
   `<pid>/maps`, `sys/kernel/overflow{uid,gid}`, `bus/pci/devices`,
   `stat` (synthesized btime and idle-only cpu line; procps needs
-  btime), `version`, `uptime`, `loadavg`. Denied and unshadowed, no one
+  btime), `version`, `uptime`, `loadavg`, `sys/kernel/hostname`. Denied and unshadowed, no one
   has asked: `cmdline`, `filesystems`, `sys/kernel/osrelease`,
   `kallsyms`, `modules`, `vmstat`.
 - **Path-component negative cache** (perf; profile first): remember

@@ -596,10 +596,16 @@ internal object DistroImporter {
 
     /**
      * Post-extract setup for a custom rootfs, a light idempotent stand-in
-     * for `Distro.configure`: DNS, `/tmp`, `/root`, the bash stubs. Nothing
-     * package-manager specific.
+     * for `Distro.configure`: DNS, [hostname] if the rootfs has none, `/tmp`,
+     * `/root`, the bash stubs. Nothing package-manager specific.
      */
-    fun setupCustom(rootfs: File, facts: RootfsFacts, log: (String) -> Unit, fs: FsOps = AndroidFsOps) {
+    fun setupCustom(
+        rootfs: File,
+        facts: RootfsFacts,
+        hostname: String,
+        log: (String) -> Unit,
+        fs: FsOps = AndroidFsOps,
+    ) {
         fun exists(f: File) = Files.exists(f.toPath(), LinkOption.NOFOLLOW_LINKS)
         // 0644: the app's umask would make new files owner-only.
         fun write(f: File, text: String) {
@@ -614,6 +620,22 @@ internal object DistroImporter {
             resolv.parentFile?.mkdirs()
             write(resolv, "nameserver 8.8.8.8\n")
             log("[import] wrote /etc/resolv.conf")
+        }
+        // Missing, or empty as `docker export` leaves them. Never through
+        // a symlink: the archive is untrusted.
+        fun blank(f: File) = !exists(f) ||
+            Files.isRegularFile(f.toPath(), LinkOption.NOFOLLOW_LINKS) && f.length() == 0L
+        val hostnameFile = File(rootfs, "etc/hostname")
+        if (blank(hostnameFile)) {
+            write(hostnameFile, "$hostname\n")
+            val hosts = File(rootfs, "etc/hosts")
+            if (blank(hosts)) {
+                write(hosts, GuestHostname.LOCALHOST_LINES + GuestHostname.hostsLine(hostname))
+            } else if (Files.isRegularFile(hosts.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                val old = hosts.readText()
+                write(hosts, old + (if (old.endsWith("\n")) "" else "\n") + GuestHostname.hostsLine(hostname))
+            }
+            log("[import] set hostname $hostname")
         }
         val tmp = File(rootfs, "tmp")
         if (!exists(tmp)) {
@@ -743,7 +765,9 @@ internal object DistroImporter {
         }
         val rootfs = store.rootfsDir(newId)
         if (record.distro == Installation.DISTRO_CUSTOM) {
-            setupCustom(rootfs, facts ?: RootfsFacts.probe(rootfs), log)
+            setupCustom(rootfs, facts ?: RootfsFacts.probe(rootfs), GuestHostname.default(context, newId), log)
+            // A custom rootfs keeps the hostname it came with.
+            store.update(newId) { it.copy(hostnameSet = true) }
         }
         val tmp = File(rootfs, "tmp")
         if (!tmp.isDirectory) {

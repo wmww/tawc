@@ -49,7 +49,8 @@ struct statx;
 #define TAWCROOT_PROC_SHADOW_SHMMAX      16
 #define TAWCROOT_PROC_SHADOW_SHMALL      17
 #define TAWCROOT_PROC_SHADOW_SHMMNI      18
-#define TAWCROOT_PROC_SHADOW_KIND_MAX    18
+#define TAWCROOT_PROC_SHADOW_HOSTNAME    19 /* /proc/sys/kernel/hostname (uts.h) */
+#define TAWCROOT_PROC_SHADOW_KIND_MAX    19
 int tawcroot_proc_shadow_classify(const char *rel);
 
 /* Synthesize the shadow fd for a classified kind. Returns the new fd or

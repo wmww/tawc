@@ -84,6 +84,13 @@ data class Installation(
      */
     val andoEnabled: Boolean = false,
     /**
+     * Whether `/etc/hostname` has had its [GuestHostname] default, so it
+     * is written only once and then the user's. Absent (false) on records
+     * from before tawcroot honoured the file; [TawcInstaller.installInto]
+     * writes it for those on app upgrade.
+     */
+    val hostnameSet: Boolean = false,
+    /**
      * Which [me.phie.tawc.install.distro.BootstrapFlavor] built this
      * rootfs (`"tarball"` / `"packages"`). Records written before the
      * field existed parse as [FLAVOR_TARBALL] — the only flavor that
@@ -139,6 +146,7 @@ data class Installation(
             put("entryPointerEmulation", JSONObject(legacyEntryPointerEmulation.toSortedMap()))
         }
         if (andoEnabled) put("andoEnabled", true)
+        if (hostnameSet) put("hostnameSet", true)
         if (importedAtMillis != null) put("importedAtMillis", importedAtMillis)
         if (importedFromPackage != null) put("importedFromPackage", importedFromPackage)
         if (osName != null) put("osName", osName)
@@ -300,6 +308,7 @@ data class Installation(
                     buildMap { for (k in o.keys()) put(k, o.getString(k)) }
                 } ?: emptyMap(),
                 andoEnabled = obj.optBoolean("andoEnabled", false),
+                hostnameSet = obj.optBoolean("hostnameSet", false),
                 bootstrapFlavor = obj.optString("bootstrapFlavor", FLAVOR_TARBALL),
                 importedAtMillis = if (obj.has("importedAtMillis")) obj.getLong("importedAtMillis") else null,
                 importedFromPackage = if (obj.has("importedFromPackage") && !obj.isNull("importedFromPackage"))
